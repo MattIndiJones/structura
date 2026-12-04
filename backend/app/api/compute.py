@@ -121,6 +121,7 @@ def get_batch(
     batch_id: int,
     current: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_session)],
+    include_jobs: bool = True,
 ):
     batch = session.get(ComputeBatch, batch_id)
     if not batch or batch.user_id != current.id:
@@ -128,6 +129,8 @@ def get_batch(
     if not research_batch_readable(session, batch, current):
         raise HTTPException(404, "Batch introuvable")
     row = _batch_row(batch)
+    if not include_jobs:
+        return row
     jobs = session.exec(
         select(ComputeJob).where(ComputeJob.batch_id == batch_id)
         .order_by(ComputeJob.job_index)

@@ -151,7 +151,8 @@ def _auto_yahoo_event_values(
         spots[name] = round(value, 8)
         used_dates[name] = used_date
         from ...core.fixing_finality import qualify_close
-        finality = qualify_close(used_date, (reference_data.get("sources") or {}).get(ticker) or {})
+        finality = qualify_close(
+            used_date, (reference_data.get("sources") or {}).get(ticker) or {}, ticker=ticker)
         if not finality["qualified"]:
             waiting = finality["status"] == "WAITING_SESSION_CLOSE"
             waiting_for_close = waiting_for_close or waiting
@@ -231,7 +232,9 @@ def _auto_yahoo_evidence(
             "unadjusted_close": spots[name],
             "currency": underlying.get("ccy") or deal.devise,
             "provider_currency": provider_currencies.get(underlying["ticker"]),
-            "finality": qualify_close(used_dates[name], (provider_sources or {}).get(underlying["ticker"]) or {}),
+            "finality": qualify_close(
+                used_dates[name], (provider_sources or {}).get(underlying["ticker"]) or {},
+                ticker=underlying["ticker"]),
         })
     evidence = {
         "provider": "YAHOO_FINANCE",

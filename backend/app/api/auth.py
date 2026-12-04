@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Optional
 import bcrypt
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 import jwt
 from jwt import PyJWTError as JWTError
@@ -308,10 +308,21 @@ def login_identity():
     return {"installation": config.public_descriptor() if config else None}
 
 
+def _schedule_admin_pricing_warmup(background_tasks: BackgroundTasks) -> None:
+    if (os.getenv("STRUCTURA_BOOTSTRAP_PROFILE") == "admin_workbench"
+            and not os.getenv("PYTEST_CURRENT_TEST") and not consultation_mode()):
+        # Send the login response before the pricing processes compete with
+        # startup. A first job can still start the same runner on demand.
+        from ..core.compute.interactive import warm_runner
+        background_tasks.add_task(warm_runner)
+
+
 @router.post("/development-admin-session", include_in_schema=False)
-def development_admin_session(request: Request):
+def development_admin_session(request: Request, background_tasks: BackgroundTasks):
     from ..hybrid.admin_workbench import login
-    return login(request)
+    result = login(request)
+    _schedule_admin_pricing_warmup(background_tasks)
+    return result
 
 
 @router.post("/development-portal", include_in_schema=False)
@@ -323,6 +334,7 @@ def development_portal(request: Request):
 @router.post("/login")
 def login(
     request: Request,
+    background_tasks: BackgroundTasks,
     form: Annotated[OAuth2PasswordRequestForm, Depends()],
     session: Annotated[Session, Depends(get_session)],
 ):
@@ -354,6 +366,7 @@ def login(
     identity = (user.id, user.role, user.entity_id, user.auth_version)
     _session_audit(session, "LOGIN", user, request)
     session.commit()
+    _schedule_admin_pricing_warmup(background_tasks)
     return {
         "access_token": _make_token(*identity[:3], auth_version=identity[3]),
         "token_type": "bearer",

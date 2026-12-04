@@ -1,4 +1,6 @@
 """Small vector widgets for the desktop launcher; no additional dependency."""
+import os
+import time
 import tkinter as tk
 
 BACKGROUND = "#f7f6f2"
@@ -7,6 +9,58 @@ MUTED = "#6c7b86"
 BORDER = "#e0e4e3"
 NAVY = "#173247"
 COPPER = "#bf9563"
+
+
+def motion_enabled():
+    if os.name == "nt":
+        import ctypes
+
+        enabled = ctypes.c_int(1)
+        try:
+            if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
+                return bool(enabled.value)
+        except (AttributeError, OSError):
+            pass
+    return True
+
+
+class LaunchTrace(tk.Canvas):
+    """Reveal two Structura payoff lines beside the title without delaying access."""
+
+    def __init__(self, parent, motion):
+        super().__init__(parent, width=156, height=42, background=BACKGROUND, highlightthickness=0)
+        self.started_at = time.monotonic() if motion else None
+        self.animation = self.after_idle(self.draw)
+
+    def draw(self):
+        self.animation = None
+        elapsed = (time.monotonic() - self.started_at) if self.started_at else 1.0
+        progress = min(1.0, elapsed / 1.0)
+        visible = 150 * progress * (2 - progress)
+        self.delete("all")
+        for y in (10, 23, 36):
+            self.create_line(5, y, 150, y, fill=BORDER, dash=(2, 3))
+        lines = (
+            ("#89a2ad", ((5, 33), (28, 27), (49, 30), (82, 15), (103, 19), (150, 7))),
+            (COPPER, ((5, 37), (38, 37), (64, 25), (97, 25), (117, 13), (150, 13))),
+        )
+        for color, points in lines:
+            if visible <= points[0][0]:
+                continue
+            coords = list(points[0])
+            for (x1, y1), (x2, y2) in zip(points, points[1:]):
+                fraction = min(1, (visible - x1) / (x2 - x1))
+                coords.extend((x1 + (x2 - x1) * fraction, y1 + (y2 - y1) * fraction))
+                if fraction < 1:
+                    break
+            self.create_line(*coords, fill=color, width=2, capstyle="round", joinstyle="round")
+        if progress < 1:
+            self.animation = self.after(25, self.draw)
+
+    def destroy(self):
+        if self.animation is not None:
+            self.after_cancel(self.animation)
+        super().destroy()
 
 
 def rounded(canvas, x, y, box_width, box_height, radius, **options):

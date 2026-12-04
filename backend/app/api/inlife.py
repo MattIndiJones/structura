@@ -49,6 +49,7 @@ from ..core.valuation_context import (
 )
 from ..db.models import User
 from ..services.market_data import load_hist_prices
+from ..core.compute.pricing_progress import report_pricing_progress
 from .auth import get_current_pricer
 from .auth import receipt_signing_secret
 from ..services.product_receipts import signed_receipt
@@ -331,6 +332,8 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
     debut = (min(req.strike_date, valuation) - timedelta(days=7)).isoformat()
     # No contractual fixing exists before StartDate. Market assumptions are
     # supplied by the request; an unavailable historical feed cannot block it.
+    if not pre_strike:
+        report_pricing_progress("history")
     px = ({"dates": [], "prices": {}} if pre_strike else
           load_hist_prices(tickers, debut, valuation.isoformat()))
     if "error" in px:
@@ -393,6 +396,7 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
     # Negative before the strike: build_residual shifts the constatations later
     # by the gap and returns the step at which each path fixes its strike.
     T_elapsed = (valuation - req.strike_date).days / 365.25
+    report_pricing_progress("preparing" if pre_strike else "replay")
     try:
         residuel = build_residual(produit, prices, dates_list, T_elapsed,
                                   valuation, variant=variant, retain_terminated=retain_terminated)
@@ -463,6 +467,7 @@ def price_in_life(
         ensure_budget(calculation_budget)
         from ..core.valuation_context import valuation_context_from_request
         valuation_context = valuation_context_from_request(req, residuel.residual_script, residual=ctx)
+        report_pricing_progress("lsv_pricing" if req.model == "lsv" else "pricing")
         res = run_valuation(residuel.residual_script, valuation_context)
     except ValueError as exc:
         raise HTTPException(422, f"Monte Carlo résiduel impossible : {exc}")
@@ -476,6 +481,7 @@ def price_in_life(
     # où il traite, pas de son niveau d'émission.
     greeks: dict = {}
     if req.compute_greeks and req.selected_greeks:
+        report_pricing_progress("greeks")
         try:
             greeks = compute_greeks(
                 residuel.residual_script, residuel.engine_uls, req.corr_matrix,

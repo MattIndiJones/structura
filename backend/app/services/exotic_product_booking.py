@@ -10,10 +10,10 @@ from ..core.access import require_booking_permission
 from ..core.audit import record_audit_event
 from ..core.ccr.service import enforce_booking, enforce_otc_documentation
 from ..core.product.models import ExoticTerms, FrozenModel, FrozenObject, Product
-from ..core.references import next_audited_id
+from ..core.references import next_audited_id, next_reference
 from ..core.valuation_context import canonical_json, json_transport_fingerprint
 from ..core.workflow import FixingPolicy
-from ..db.models import Deal, DealContractVersion, Entity, User
+from ..db.models import Deal, DealContractVersion, Entity, ProductRecord, User
 from .booking_commands import booking_intent, stage_booking_command
 from .exotic_product import booking_diagnostics, economic_value, read_exotic_calculation
 from .exotic_valuation import price_exotic_scenario, read_scenario, result_payload
@@ -137,7 +137,8 @@ def stage_exotic_booking(session: Session, user: User, product_id: int, body: Ex
 
 
 def stage_frozen_deal(session: Session, user: User, product: Product, body: ExoticBookingRequest, *,
-                      key: str, digest: str, form: str, fair_value: float, evidence: dict) -> tuple[Product, Deal]:
+                      key: str, digest: str, form: str, fair_value: float, evidence: dict,
+                      uat_reference_prefix: str | None = None) -> tuple[Product, Deal]:
     from ..api.deals.serializers import _contract_snapshot, _gen_ref
 
     product_id, terms, schedule = product.product_id, product.terms, product.native_schedule
@@ -168,8 +169,12 @@ def stage_frozen_deal(session: Session, user: User, product: Product, body: Exot
         "execution_price_eur": body.execution_price_eur, "booking_scope": native_write_scope(user, session),
     }
     entity = session.get(Entity, user.entity_id) if user.entity_id is not None else None
+    record = session.get(ProductRecord, product_id)
     deal = Deal(
-        id=next_audited_id(session, Deal, "DEAL"), reference=_gen_ref(entity.name if entity else None, session),
+        id=next_audited_id(session, Deal, "DEAL"),
+        reference=(next_reference(session, Deal, uat_reference_prefix) if uat_reference_prefix
+                   else _gen_ref(entity.name if entity else None, session)),
+        uat_batch_id=record.uat_batch_id,
         product_id=product_id, product_terms_version=product.terms_version, entity_id=user.entity_id, user_id=user.id,
         counterparty_id=counterparty.id, contrepartie=counterparty.name, devise=terms.currency, sens=sign, nominal=nominal,
         fair_value=fair_per_100, price_traded=trade_per_100, product_type=terms.instrument_type,

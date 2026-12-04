@@ -55,18 +55,22 @@ def enqueue_batch(
 
 
 def claim_next_batch(session: Session, worker_name: str,
-                     stale_after_seconds: int = DEFAULT_LEASE_SECONDS) -> Optional[ComputeBatch]:
+                     stale_after_seconds: int = DEFAULT_LEASE_SECONDS, *,
+                     kind: str | None = None) -> Optional[ComputeBatch]:
     """Atomically claims the oldest queued batch — or a 'running' one whose
     claim has gone stale (the worker that had it presumably crashed) — so a
     dead worker never permanently strands a batch. Returns None if nothing
     is claimable."""
     stale_before = datetime.utcnow() - timedelta(seconds=stale_after_seconds)
-    candidates = session.exec(
+    query = (
         select(ComputeBatch.id, ComputeBatch.status, ComputeBatch.claimed_at,
                ComputeBatch.lease_expires_at)
         .where(ComputeBatch.status.in_(["queued", "running"]))
         .order_by(ComputeBatch.created_at)
-    ).all()
+    )
+    if kind is not None:
+        query = query.where(ComputeBatch.kind == kind, ComputeBatch.total_jobs > 0)
+    candidates = session.exec(query).all()
     now = datetime.utcnow()
     for batch_id, status, claimed_at, lease_expires_at in candidates:
         stale = status == "running" and (
@@ -118,6 +122,26 @@ def claim_next_batch(session: Session, worker_name: str,
             session.refresh(batch)
         return batch
     return None
+
+
+def release_batch(session: Session, batch_id: int, lease_token: str) -> None:
+    """Return unfinished work to the queue when its worker shuts down."""
+    released = session.exec(
+        update(ComputeBatch)
+        .where(ComputeBatch.id == batch_id, ComputeBatch.status == "running",
+               ComputeBatch.lease_token == lease_token)
+        .values(status="queued", lease_token=None, lease_expires_at=None)
+        .execution_options(synchronize_session=False)
+    )
+    if released.rowcount:
+        session.exec(
+            update(ComputeJob)
+            .where(ComputeJob.batch_id == batch_id, ComputeJob.status == "running",
+                   ComputeJob.lease_token == lease_token)
+            .values(status="queued", lease_token=None, started_at=None)
+            .execution_options(synchronize_session=False)
+        )
+    session.commit()
 
 
 def renew_lease(session: Session, batch_id: int, lease_token: str,

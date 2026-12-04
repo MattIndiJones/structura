@@ -6,7 +6,7 @@ import bcrypt
 from datetime import datetime, date
 from typing import Annotated, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session, select
 from ..db.database import get_session
 from ..db.models import RfqProvider, RfqProviderContact, RfqOwnership, User, Entity, Counterparty, Underlying
@@ -827,6 +827,64 @@ def market_data_catalog(admin: Annotated[User, Depends(get_current_admin)],
     return result
 
 
+@router.get("/market-data/scenarios")
+def market_scenario_catalogue(admin: Annotated[User, Depends(get_current_admin)]):
+    from ..services.common_market import configured_root, scenario_catalogue
+
+    try:
+        root = configured_root()
+        return {"items": scenario_catalogue(root) if root else []}
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.get("/market-data/scenarios/observations")
+def market_scenario_observations(
+    scenario_id: str, version: str, day: date, admin: Annotated[User, Depends(get_current_admin)],
+):
+    import pandas as pd
+
+    from ..services.common_market import configured_root, read_scenario, read_series
+
+    root = configured_root()
+    if root is None:
+        raise HTTPException(503, "Configurez le référentiel commun de recette.")
+    try:
+        scenario = read_scenario(root, scenario_id, version)
+        values = {}
+        for series, series_version in scenario["series_versions"].items():
+            manifest, history = read_series(root, series, series_version)
+            observed = history.get(pd.Timestamp(day))
+            if observed is not None:
+                values[series] = {"value": float(observed), "unit": manifest["metadata"]["unit"]}
+        return {"day": day, "values": values}
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+class MarketPeriodRefreshRequest(BaseModel):
+    ticker: str = Field(min_length=1, max_length=60)
+    start_date: date
+    end_date: date | None = None
+
+
+@router.get("/market-data/refresh-period")
+def market_period_refresh_options(admin: Annotated[User, Depends(get_current_admin)]):
+    from ..services.common_market import period_refresh_options
+
+    return period_refresh_options()
+
+
+@router.post("/market-data/refresh-period")
+def refresh_market_period(body: MarketPeriodRefreshRequest, admin: Annotated[User, Depends(get_current_admin)]):
+    from ..services.common_market import refresh_period
+
+    try:
+        return refresh_period(body.ticker, body.start_date, body.end_date)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
 class MarketDataFetchRequest(BaseModel):
     key: str
     ticker: str
@@ -838,8 +896,12 @@ def market_data_fetch(
     admin: Annotated[User, Depends(get_current_admin)],
 ):
     try:
+        from ..services.common_market import configured_root, request_refresh
         from ..services.market_history import storage_status
         from ..runtime import business_today
+        if configured_root():
+            request_refresh()
+            return {**storage_status(body.ticker, business_today().isoformat()), "refresh_requested": True}
         result = _fetch_prices(body.key, body.ticker)
         return {**result, **storage_status(body.ticker, business_today().isoformat())}
     except ValueError as e:

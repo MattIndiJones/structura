@@ -25,6 +25,7 @@ from concurrent.futures import (
     FIRST_COMPLETED, BrokenExecutor, ThreadPoolExecutor, ProcessPoolExecutor, wait,
 )
 from itertools import chain
+from multiprocessing.context import BaseContext
 import time
 from typing import Callable, Optional
 
@@ -64,6 +65,7 @@ def run_batch(
     job_timeout_seconds: float = 300.0,
     window_size: int | None = None,
     more_jobs: Optional[Callable[[int], list[tuple[int, dict]]]] = None,
+    process_context: BaseContext | None = None,
 ) -> list[JobResult]:
     """Runs every (job_id, payload) pair independently and in parallel,
     isolating failures per job — one bad scenario/deal must never abort the
@@ -85,11 +87,11 @@ def run_batch(
         return []
     if should_cancel is None:
         should_cancel = ambient_cancel.get()
-    Executor = ProcessPoolExecutor if use_processes else ThreadPoolExecutor
     results: list[JobResult] = []
     workers = max(1, min(max_workers, len(jobs)))
     window = max(workers, min(window_size or workers * 2, len(jobs)))
-    ex = Executor(max_workers=workers)
+    ex = (ProcessPoolExecutor(max_workers=workers, mp_context=process_context)
+          if use_processes else ThreadPoolExecutor(max_workers=workers))
     remaining = iter(jobs)
     active = {}
     stopped = False

@@ -124,6 +124,11 @@ const routes = [
     meta: { title: 'Analyse AMC' },
   },
   {
+    path: '/etudes/couverture',
+    component: () => import('../views/HedgeStudyView.vue'),
+    meta: { title: 'Backtest de couverture', requiresPricing: true },
+  },
+  {
     path: '/fifo',
     component: () => import('../views/FifoView.vue'),
     meta: { title: "Carnet d'ordres — FIFO" },
@@ -263,7 +268,7 @@ router.beforeEach(async (to) => {
   if (auth.isPlatformAdmin && !['/platform', '/admin', '/agent-workshop', '/admin/agent-workshop', '/account/security'].includes(to.path)) return '/platform'
   if (auth.isPlatformAdmin && to.path === '/admin') return '/platform'
   if (to.meta.requiresPlatformAdmin && !auth.isPlatformAdmin) return '/'
-  if ((to.path.includes('pricer') || to.path.startsWith('/structuring/')) && !auth.canPrice) return '/'
+  if ((to.meta.requiresPricing || to.path.includes('pricer') || to.path.startsWith('/structuring/')) && !auth.canPrice) return '/'
   if (to.meta.requiresBooking && !auth.canBook) return '/'
   if (to.meta.requiresAdmin && !auth.canAdministerOrganization) return '/'
   if (to.meta.requiresTechnicalAdmin && !(to.path.includes('agent-workshop') ? auth.canManageSimulation : auth.isAdmin)) return '/'

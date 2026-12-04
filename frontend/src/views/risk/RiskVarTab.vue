@@ -1,11 +1,7 @@
 <template>
   <div class="text-sm font-bold text-slate-100">
     📉 VaR/ES — {{ pf.view === 'global' ? 'Tous portefeuilles' : pf.label }}
-    <HelpTip width="w-80" text="Rejoue le book sous des centaines de scénarios de marché (historique ET paramétrique, affichés côte à côte, jamais fusionnés en un seul chiffre) via le module de calcul générique — asynchrone : rien ne s'exécute tant que le worker de calcul n'est pas démarré (voir l'avertissement ci-dessous)." />
-  </div>
-
-  <div class="text-xs text-amber-400 bg-amber-950/30 border border-amber-900/50 rounded-lg px-3 py-2">
-    ⚠ Nécessite que <code class="font-mono">backend\scripts\run_compute_worker.py</code> tourne en parallèle du serveur — sinon l'étude reste "en attente" indéfiniment.
+    <HelpTip width="w-80" text="Revalorise le portefeuille sous des scénarios historiques ou paramétriques. Le calcul démarre automatiquement et les résultats sont affichés par méthode." />
   </div>
 
   <div class="flex flex-wrap gap-3 items-end">
@@ -122,10 +118,29 @@
           <div class="text-[10px] text-slate-500 font-mono flex flex-wrap gap-x-3">
             <span v-for="(v, p) in varPublishedScope?.[m]?.distribution_summary" :key="p">{{ p }}: {{ formatNominal(v) }}</span>
           </div>
+          <div v-if="varPublishedScope?.[m]?.es_contributions?.length" class="overflow-x-auto table-shell">
+            <table class="w-full text-xs">
+              <caption class="text-left py-1 font-semibold">Contributions à l’ES
+                <HelpTip text="Perte moyenne du deal dans les scénarios retenus pour l’ES du portefeuille. Une valeur négative réduit l’ES." />
+              </caption>
+              <thead><tr><th class="text-left">Deal</th><th class="text-right">Contribution (EUR)</th></tr></thead>
+              <tbody>
+                <tr v-for="(deal, index) in varPublishedScope[m].es_contributions" :key="deal.deal_id">
+                  <td class="py-1 pr-3 break-all"><SensitiveValue :placeholder="`Deal ${index + 1}`">
+                    <DealReferenceLink :deal-id="deal.deal_id" :reference="deal.reference" />
+                  </SensitiveValue></td>
+                  <td class="py-1 text-right whitespace-nowrap font-mono"><SensitiveValue>{{ formatNumber(deal.loss_eur) }}</SensitiveValue></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
-      <div v-if="varPublishedScope?.worst_scenarios?.length" class="overflow-x-auto table-shell" tabindex="0" role="region">
+      <RiskVarEsComparison :key="pf.varStudy.batch_id" :batch-id="pf.varStudy.batch_id"
+        :historical="varPublishedScope?.historical" :parametric="varPublishedScope?.parametric" />
+
+      <div v-if="worstScenarios.length" class="overflow-x-auto table-shell" tabindex="0" role="region" aria-label="Pires scénarios">
         <div class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1 mt-1">Pires scénarios</div>
         <table class="w-full text-xs border-collapse">
           <thead>
@@ -136,12 +151,26 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="w in varPublishedScope.worst_scenarios" :key="w.scenario_key"
-              class="border-b border-slate-800/50">
-              <td class="py-1 pr-3 font-mono text-slate-300">{{ w.scenario_key }}</td>
-              <td class="py-1 pr-3 text-slate-500">{{ w.method === 'historical' ? 'Historique' : 'Paramétrique' }}</td>
-              <td class="py-1 text-right font-mono text-red-400">{{ formatNominal(w.delta_eur) }}</td>
-            </tr>
+            <template v-for="(scenario, index) in worstScenarios" :key="scenarioKey(scenario)">
+              <tr class="border-b border-slate-800/50" :class="{ 'cursor-pointer': scenario.deal_impacts }"
+                @click="toggleScenario(scenario)">
+                <td class="py-1 pr-3 font-mono">
+                  <button v-if="scenario.deal_impacts" type="button" class="underline"
+                    :aria-expanded="openScenario === scenarioKey(scenario)" @click.stop="toggleScenario(scenario)">
+                    <span aria-hidden="true">{{ openScenario === scenarioKey(scenario) ? '▾' : '▸' }}</span>
+                    <SensitiveValue :placeholder="`Scénario ${index + 1}`">{{ scenario.scenario_key }}</SensitiveValue>
+                  </button>
+                  <SensitiveValue v-else :placeholder="`Scénario ${index + 1}`">{{ scenario.scenario_key }}</SensitiveValue>
+                </td>
+                <td class="py-1 pr-3 text-slate-500">{{ scenario.method === 'historical' ? 'Historique' : 'Paramétrique' }}</td>
+                <td class="py-1 text-right font-mono"><SensitiveValue>{{ formatNumber(scenario.delta_eur) }}</SensitiveValue></td>
+              </tr>
+              <tr v-if="openScenario === scenarioKey(scenario)">
+                <td colspan="3" class="py-2">
+                  <RiskVarScenarioDetail :scenario="scenario" />
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -185,15 +214,36 @@
 // view; this panel reads it through useRiskContext().
 import DealReferenceLink from '../../components/DealReferenceLink.vue'
 import HelpTip from '../../components/HelpTip.vue'
-import { formatDateTime } from '../../utils/format.js'
+import SensitiveValue from '../../components/SensitiveValue.vue'
+import { computed, ref } from 'vue'
+import { formatDateTime, formatNumber } from '../../utils/format.js'
 import { riskScopeLabel } from '../../utils/riskScope.js'
 import { runTimestamp } from '../../composables/useBookingMtm.js'
 import { useRiskContext } from './context.js'
+import RiskVarEsComparison from './RiskVarEsComparison.vue'
+import RiskVarScenarioDetail from './RiskVarScenarioDetail.vue'
 
 const {
   calculationActive, formatNominal, launchVarStudy, pf, varAdvancedOpen, varExcludedDeals, varForm,
   varLaunchError, varPublishedScope, varPublishedScopeLabel,
 } = useRiskContext()
+
+const openScenario = ref(null)
+const worstScenarios = computed(() => {
+  const result = varPublishedScope.value
+  return ['historical', 'parametric'].flatMap(method => result?.[method]?.worst_scenarios
+    ?? result?.worst_scenarios?.filter(scenario => scenario.method === method) ?? [])
+})
+
+function scenarioKey(scenario) {
+  return `${pf.varStudy?.batch_id}:${scenario.method}:${scenario.scenario_key}`
+}
+
+function toggleScenario(scenario) {
+  if (!scenario.deal_impacts) return
+  const key = scenarioKey(scenario)
+  openScenario.value = openScenario.value === key ? null : key
+}
 </script>
 
 <style scoped>

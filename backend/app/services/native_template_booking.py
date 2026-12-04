@@ -127,7 +127,10 @@ def _replay(product, receipt, context):
                           funding_bps=market["funding_bps"])[0]
 
 
-def stage_template_booking(session: Session, user: User, product_id: int, body: ExoticBookingRequest, *, secret: str) -> tuple[Product, Deal]:
+def stage_template_booking(
+    session: Session, user: User, product_id: int, body: ExoticBookingRequest, *,
+    secret: str, uat_reference_prefix: str | None = None,
+) -> tuple[Product, Deal]:
     key, digest, product, previous = begin_native_booking(session, user, product_id, body)
     if previous is not None:
         return product, previous
@@ -158,4 +161,5 @@ def stage_template_booking(session: Session, user: User, product_id: int, body: 
         evidence["initial_settlement_eur"] = body.execution_price_eur
         evidence["initial_settlement_pv_eur"] = body.execution_price_eur * settlement_discount
     return stage_frozen_deal(session, user, product, body, key=key, digest=digest,
-                             form=preview.transaction_format, fair_value=preview.fair_value_eur, evidence=evidence)
+                             form=preview.transaction_format, fair_value=preview.fair_value_eur, evidence=evidence,
+                             uat_reference_prefix=uat_reference_prefix)

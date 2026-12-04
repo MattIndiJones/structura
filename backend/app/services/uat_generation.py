@@ -17,6 +17,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from typing import Literal
 
+from dateutil.relativedelta import relativedelta
 from fastapi import HTTPException
 
 from ..core.calendars import (
@@ -40,6 +41,10 @@ from ..db.models import (
     ValuationNote, ValuationNoteVersion, ArchivedDocument,
 )
 from .product_receipts import signed_receipt
+from .uat_native_templates import (
+    NATIVE_UAT_MODE, NATIVE_UAT_PRODUCTS, build_native_specs, check_native_pricing,
+    stage_native_uat_deal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +113,7 @@ MODES = (
     "PRICER_RFQ_CHAIN",
     "SAVED_PRODUCT_RFQ_CHAIN",
     "BOOKED_ONLY",
+    NATIVE_UAT_MODE,
 )
 RFQ_MODES = {
     "RFQ_ONLY", "FULL_CHAIN", "PRICER_RFQ_CHAIN", "SAVED_PRODUCT_RFQ_CHAIN",
@@ -139,6 +145,7 @@ class UatGenerationRequest(BaseModel):
     mode: Literal[
         "RFQ_ONLY", "FULL_CHAIN", "PRICER_RFQ_CHAIN",
         "SAVED_PRODUCT_RFQ_CHAIN", "BOOKED_ONLY",
+        "NATIVE_BOOKED",
     ] = "FULL_CHAIN"
     count: int = Field(default=5, ge=1, le=100)
     seed: int = Field(default=42, ge=0, le=2_147_483_647)
@@ -249,6 +256,7 @@ def generator_config(session: Session) -> dict:
                   for user in users],
         "providers": provider_rows,
         "products": [{"key": key, "label": label} for key, label in PRODUCTS.items()],
+        "native_products": [{"key": key, "label": label} for key, label in NATIVE_UAT_PRODUCTS.items()],
         "underlyings": UNDERLYINGS,
         "lifecycle_profiles": [
             {"key": key, "label": label}
@@ -262,12 +270,16 @@ def _validate_request(body: UatGenerationRequest, session: Session) -> tuple[Use
     target = session.get(User, body.target_user_id)
     if not target or not target.is_active:
         raise HTTPException(422, "Le compte destinataire est introuvable ou inactif.")
+    if body.nominal_min > body.nominal_max:
+        raise HTTPException(422, "Le nominal minimum dépasse le nominal maximum.")
+    if body.mode == NATIVE_UAT_MODE:
+        if not body.product_types or set(body.product_types) - NATIVE_UAT_PRODUCTS.keys():
+            raise HTTPException(422, "Sélectionnez des templates natifs parmi FRN, IRS, CDS et CLN.")
+        return target, []
     if body.min_underlyings > body.max_underlyings:
         raise HTTPException(422, "Le minimum de sous-jacents dépasse le maximum.")
     if body.maturity_min_years > body.maturity_max_years:
         raise HTTPException(422, "La maturité minimale dépasse la maturité maximale.")
-    if body.nominal_min > body.nominal_max:
-        raise HTTPException(422, "Le nominal minimum dépasse le nominal maximum.")
     unknown_products = sorted(set(body.product_types) - set(PRODUCTS))
     if not body.product_types or unknown_products:
         detail = ("Sélectionnez au moins une famille de produit." if not body.product_types
@@ -389,7 +401,7 @@ def _to_business_day(value: date, currency: str = "EUR") -> date:
     return adjust(value, currency, BusinessDayConvention.PRECEDING)
 
 
-def _profile_dates(profile: str, tenor: float, today: date) -> tuple[date, date, date]:
+def _profile_dates(profile: str, tenor: float, today: date, currency: str) -> tuple[date, date, date]:
     # Historical anchors are pushed a few days past the round anniversary. An
     # exact multiple of 365 makes the annual observation schedule land back on
     # today's date, and today has no close published yet — so that observation
@@ -427,9 +439,13 @@ def _profile_dates(profile: str, tenor: float, today: date) -> tuple[date, date,
     else:
         strike = today
         trade = today
-    strike = _to_business_day(strike)
-    trade = _to_business_day(trade)
-    maturity = _to_business_day(strike + timedelta(days=round(tenor * 365.25)))
+    strike = _to_business_day(strike, currency)
+    trade = _to_business_day(trade, currency)
+    # CONSTAT rolls following on the settlement currency calendar. Freeze
+    # that same date before computing the horizon and final payment.
+    maturity = adjust(
+        strike + timedelta(days=round(tenor * 365.25)),
+        currency, BusinessDayConvention.FOLLOWING)
     return trade, strike, maturity
 
 
@@ -461,8 +477,6 @@ def _build_specs(body: UatGenerationRequest) -> list[dict]:
         maturity_years = _quarter_year(
             rng, max(body.maturity_min_years, tenor_floor),
             body.maturity_max_years)
-        trade, strike, maturity = _profile_dates(
-            lifecycle_profile, maturity_years, today)
         if family in {"ATHENA", "PHOENIX"}:
             frequency_choices = (3, 6) if lifecycle_profile == "ACTIVE_1Y_PENDING" \
                 else (3, 6, 12)
@@ -471,17 +485,15 @@ def _build_specs(body: UatGenerationRequest) -> list[dict]:
                 if months / 12 < maturity_years
             ])
             frequency = {3: "3M", 6: "6M", 12: "1Y"}[frequency_months]
-            from dateutil.relativedelta import relativedelta
-            first = strike + relativedelta(months=frequency_months)
         else:
             frequency_months = 12
             frequency = "1Y"
-            first = maturity
         period_years = frequency_months / 12
         count_underlyings = rng.randint(body.min_underlyings, body.max_underlyings)
         selected_underlyings = [dict(item) for item in rng.sample(universe, count_underlyings)]
         nominal = round(rng.uniform(body.nominal_min, body.nominal_max) / 10_000) * 10_000
         currency = rng.choice(body.currencies).upper()
+        trade, strike, maturity = _profile_dates(lifecycle_profile, maturity_years, today, currency)
         coupon = round(rng.uniform(5.0, 12.0), 2)
         ac_bar = float(rng.choice([90, 95, 100, 105]))
         coupon_bar = float(rng.choice([60, 70, 80]))
@@ -510,11 +522,9 @@ def _build_specs(body: UatGenerationRequest) -> list[dict]:
             }
         else:
             user_params = {"PART": participation / 100, "STRIKE": 1.0}
-        # Deux jours ouvrés pour le règlement initial, cinq pour le final :
-        # les usages les plus courants sur notes structurées EUR et CHF.
         value_date = add_business_days(strike, 2, currency)
-        # Trois jours ouvres apres la derniere constatation : l usage courant.
         payment_date = add_business_days(maturity, 3, currency)
+        first = min(maturity, strike + relativedelta(months=frequency_months))
         constat_value = ({
             "first_observation_date": first.isoformat(),
             "end_date": maturity.isoformat(),
@@ -554,7 +564,7 @@ def _build_specs(body: UatGenerationRequest) -> list[dict]:
         }
         fixing_policy = "AUTO_YAHOO"
         profile_label = LIFECYCLE_PROFILES[lifecycle_profile]
-        ao_date = _to_business_day(min(today, trade - timedelta(days=2)))
+        ao_date = _to_business_day(min(today, trade - timedelta(days=2)), currency)
         specs.append({
             "index": index,
             "family": family,
@@ -740,6 +750,8 @@ def _pricing_scenarios(count: int) -> list[dict]:
 
 
 def _retained_pricing_count(body: UatGenerationRequest) -> int:
+    if body.mode == NATIVE_UAT_MODE:
+        return 1
     return 0 if body.mode == "RFQ_ONLY" else body.product_calculations
 
 
@@ -751,11 +763,27 @@ def _workflow_label(mode: str) -> str:
         "SAVED_PRODUCT_RFQ_CHAIN": (
             "Pricer → Product conservé → RFQ → Pricer → Booking → Risk"),
         "BOOKED_ONLY": "Pricer → Product interne → Booking direct → Risk",
+        NATIVE_UAT_MODE: "Pricer natif → Product interne → Booking direct",
     }[mode]
 
 
 def preview_generation(body: UatGenerationRequest, session: Session) -> dict:
-    _validate_request(body, session)
+    target, _ = _validate_request(body, session)
+    if body.mode == NATIVE_UAT_MODE:
+        native_specs = build_native_specs(
+            session, target, body.product_types, count=body.count, seed=body.seed,
+            nominal_min=body.nominal_min, nominal_max=body.nominal_max,
+        )
+        return {
+            "seed": body.seed, "mode": body.mode, "workflow": _workflow_label(body.mode),
+            "product_count": len(native_specs), "calculation_count": len(native_specs),
+            "rfq_count": 0, "deal_count": len(native_specs),
+            "valuation_count_estimate": 0, "risk_count_estimate": 0,
+            "samples": [spec.sample() for spec in native_specs[:8]],
+            "warnings": ["Échéanciers pilotes EUR et marché synthétique. Le booking ouvre le registre "
+                         "contractuel à quatre yeux. Le MtM résiduel et les Greeks Risk des templates "
+                         "ne sont pas disponibles dans ce parcours."],
+        }
     specs = _build_specs(body)
     rfq_count = body.count if body.mode in RFQ_MODES else 0
     deal_count = body.count if body.mode in BOOKING_MODES else 0
@@ -1038,8 +1066,9 @@ def _assert_product_continuity(
     if rfq is not None and deal is not None and deal.rfq_id != rfq.id:
         failures.append("le Deal ne référence pas la RFQ d'origine")
 
-    loaded = products_api.load_product(session, product_id).to_dict()
-    expected_calculations = 0 if body.mode == "RFQ_ONLY" else body.product_calculations
+    loaded = products_api.load_product(
+        session, product_id, allow_native=body.mode == NATIVE_UAT_MODE).to_dict()
+    expected_calculations = _retained_pricing_count(body)
     if len(loaded["calculations"]) != expected_calculations:
         failures.append(
             f"{len(loaded['calculations'])} calcul(s) Product au lieu de "
@@ -1071,6 +1100,14 @@ def _load_yahoo_fixings(deal: Deal, target: User, session: Session,
         return result
     result["official_fixings"] = int(outcome.get("officialized") or 0)
     result["pending_exceptions"] = len(outcome.get("exceptions") or [])
+    details = [
+        {"date": pending["event_date"], "code": failure["code"],
+         "field": failure["field"], "message": failure["message"]}
+        for pending in outcome.get("exceptions") or []
+        for failure in pending.get("failures", [])
+    ]
+    if details:
+        result["fixings_diagnostics"] = details
     if outcome.get("monitoring_error"):
         result["fixings_error"] = str(outcome["monitoring_error"])[:200]
     evaluation = outcome.get("evaluation") or {}
@@ -1178,7 +1215,8 @@ def _age_generated_records(
     # Un trade passé au dernier close est le trade COURANT : il n'a rien
     # d'historique, et rien à vieillir. En semaine, la référence vaut le jour
     # même et le comportement ne change pas.
-    if date.fromisoformat(spec["trade_date"]) >= _to_business_day(date.today()):
+    if date.fromisoformat(spec["trade_date"]) >= _to_business_day(
+            date.today(), spec["params"]["currency"]):
         return
     ao_at = datetime.combine(date.fromisoformat(spec["ao_date"]), datetime.min.time()) \
         + timedelta(hours=9)
@@ -1323,12 +1361,19 @@ def _materialize_post_booking_runs(
 def generate_batch(body: UatGenerationRequest, admin: User, session: Session) -> dict:
     _require_workflows()
     target, providers = _validate_request(body, session)
-    specs = _build_specs(body)
-    # Before any row is written: a batch that cannot be priced must fail whole
-    # rather than book deals carrying an invented fair value.
-    # An abandoned RFQ still needs one model price for quote comparison, but
-    # it must not retain a calculation on its hidden Product.
-    _price_specs(specs, max(1, _retained_pricing_count(body)))
+    native_specs = []
+    specs = []
+    if body.mode == NATIVE_UAT_MODE:
+        native_specs = build_native_specs(
+            session, target, body.product_types, count=body.count, seed=body.seed,
+            nominal_min=body.nominal_min, nominal_max=body.nominal_max,
+        )
+        check_native_pricing(native_specs, target, session)
+    else:
+        specs = _build_specs(body)
+        # Price every spec before writing rows. An unprocessed RFQ needs a
+        # model price for quote comparison but retains no Product calculation.
+        _price_specs(specs, max(1, _retained_pricing_count(body)))
     batch_key = datetime.utcnow().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6].upper()
     batch = UatGenerationBatch(
         batch_key=batch_key,
@@ -1354,6 +1399,24 @@ def generate_batch(body: UatGenerationRequest, admin: User, session: Session) ->
     calculation_skips: list[dict] = []
     created_scenarios: list[dict] = []
     try:
+        for spec in native_specs:
+            product, deal = stage_native_uat_deal(spec, target, batch, session)
+            dossier = _assert_product_continuity(
+                product=product.to_dict(), body=body, batch=batch, rfq=None, deal=deal, session=session,
+            )
+            sample = {
+                **spec.sample(), "workflow": _workflow_label(body.mode),
+                "product_id": product.product_id, "product_reference": product.reference,
+                "product_listed": product.listed, "product_terms_version": product.terms_version,
+                "product_calculation_count": len(dossier["calculations"]),
+                "deal_reference": deal.reference, "rfq_reference": None,
+                "value_date": deal.value_date,
+            }
+            session.commit()
+            created_products.append(sample["product_reference"])
+            created_deals.append(sample["deal_reference"])
+            created_scenarios.append(sample)
+
         for spec in specs:
             product = None
             rfq = None
@@ -1463,7 +1526,7 @@ def generate_batch(body: UatGenerationRequest, admin: User, session: Session) ->
         batch.completed_at = datetime.utcnow()
         batch.result_json = json.dumps({
             "product_references": created_products,
-            "pricing_scenarios": _pricing_scenarios(_retained_pricing_count(body)),
+            "pricing_scenarios": ([] if native_specs else _pricing_scenarios(_retained_pricing_count(body))),
             "rfq_references": created_rfqs,
             "deal_references": created_deals,
             "valuation_runs": valuation_runs,
@@ -1508,7 +1571,7 @@ def generate_batch(body: UatGenerationRequest, admin: User, session: Session) ->
             batch.error_message = str(exc)[:4000]
             batch.result_json = json.dumps({
                 "product_references": created_products,
-                "pricing_scenarios": _pricing_scenarios(_retained_pricing_count(body)),
+                "pricing_scenarios": ([] if native_specs else _pricing_scenarios(_retained_pricing_count(body))),
                 "rfq_references": created_rfqs,
                 "deal_references": created_deals,
                 "valuation_runs": valuation_runs,

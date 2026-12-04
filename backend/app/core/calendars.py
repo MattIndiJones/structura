@@ -45,7 +45,7 @@ _NAMED = {
     'SGX': ('financial', 'SGX', None),
     'SIX': ('financial', 'SIX', None),
 }
-EXCHANGE_CALENDARS = {'XMIL', 'XPAR'}
+EXCHANGE_CALENDARS = {'XAMS', 'XBRU', 'XEUR', 'XLIS', 'XMAD', 'XMIL', 'XPAR'}
 CALENDAR_CODES = tuple(sorted({*_SPECS, *_NAMED, *EXCHANGE_CALENDARS}))
 OBSERVATION_CODES = CALENDAR_CODES
 SETTLEMENT_CODES = tuple(sorted({*_SPECS, 'TARGET'}))

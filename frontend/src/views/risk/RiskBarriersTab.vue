@@ -24,7 +24,7 @@
   </div>
 
   <template v-else-if="pf.barriers">
-    <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
       <div class="stat-box">
         <div class="text-xs text-slate-500 mb-1">Critique — ≤ 5 pts (KI)</div>
         <div class="text-lg font-bold font-mono text-red-400">{{ pf.barriers.counts.critique }}</div>
@@ -38,6 +38,11 @@
       <div class="stat-box">
         <div class="text-xs text-slate-500 mb-1">Sous contrôle</div>
         <div class="text-lg font-bold font-mono text-emerald-400">{{ pf.barriers.counts.ok }}</div>
+        <div class="text-[10px] text-slate-600">deal(s)</div>
+      </div>
+      <div class="stat-box">
+        <div class="text-xs text-slate-500 mb-1">Écart indisponible</div>
+        <div class="text-lg font-bold font-mono">{{ pf.barriers.counts.unavailable ?? 0 }}</div>
         <div class="text-[10px] text-slate-600">deal(s)</div>
       </div>
     </div>
@@ -88,7 +93,7 @@
               <template v-if="w.wof != null">
                 <span :class="w.wof >= 1 ? 'text-emerald-400' : 'text-red-400'">{{ formatPercent(w.wof * 100, 1) }}</span>
               </template>
-              <span v-else class="text-slate-600" title="S₀ manquant">n/d</span>
+              <span v-else class="text-slate-600">{{ w.strike_pending ? 'En attente du strike' : 'Indisponible' }}</span>
             </td>
             <td class="py-2 pr-3">
               <div class="flex gap-1.5 flex-wrap">

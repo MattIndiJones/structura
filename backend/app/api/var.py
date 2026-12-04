@@ -2,39 +2,42 @@
 'var_scenario') covering every active deal in scope × every generated market
 scenario (historical and/or parametric — both run side by side in the same
 study, never blended, per the VaR chantier discussion), and lets the caller
-poll it. Nothing here executes synchronously: a batch sits `queued` until
-the worker daemon (backend/scripts/run_compute_worker.py, started
-separately by Philippe) drains it — see core/compute/'s own docstring for
-why this whole feature exists as an async module rather than a blocking
-endpoint like /shock.
+poll it. The API prepares and commits the study, then wakes the
+installation's VaR worker to reprice the scenarios asynchronously.
 
 Aggregation (VaR/ES/percentiles per method) happens lazily on first poll
 after the batch reaches a terminal state, then gets cached onto the batch
 row (result_summary_json) — the worker itself stays completely
 VaR-agnostic, it only knows about generic jobs (see queue_store.py)."""
 from __future__ import annotations
+from collections.abc import Collection
 import json
 import math
+import re
 from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 from ..db.database import get_session
+from ..runtime import consultation_mode
 from ..core.risk_scope import HistoryDataScope, archived_data_scope
 from ..db.models import Deal, Portfolio, ComputeBatch, ComputeJob, User, position_sign
 from .auth import get_current_user
 from ..services.market_data import load_hist_prices
 from ..core.amc_prices import fx_rate_to
+from ..core.compute.batch_worker import VAR_JOB_KIND
 from ..core.compute.queue_store import enqueue_batch
 from ..core.var_engine import (
-    MarketScenario, build_deal_scenario_base, apply_scenario_to_deal_base,
-    generate_historical_scenarios, generate_parametric_scenarios, aggregate_var,
+    PARAMETRIC_VOL_MODEL, MarketScenario, build_deal_scenario_base, apply_scenario_to_deal_base,
+    generate_historical_scenarios, generate_parametric_scenarios, aggregate_var, average_var_tail, var_tail_weights,
 )
 from ..core.compute_budget import estimate_var_portfolio
 from ..core.valuation_context import canonical_fingerprint
 
 router = APIRouter(prefix="/api/portfolios", tags=["var"])
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 class VarRequest(BaseModel):
@@ -61,13 +64,40 @@ def _deal_descriptor(deal: Deal) -> dict:
     }
 
 
-def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict) -> dict:
+def _scenario_shocks(jobs: list[ComputeJob]) -> list[dict] | None:
+    """Recover the adjusted shock vectors in their archived underlying order."""
+    shocks = {}
+    for job in jobs:
+        payload = json.loads(job.payload_json)
+        if payload.get("settlement_claim"):
+            continue
+        assets = (payload.get("valuation_context") or {}).get("underlyings") or payload.get("engine_uls")
+        spots, vols = payload.get("spot_mult"), payload.get("vol_add")
+        if not assets or not spots or not vols or len(assets) != len(spots) or len(assets) != len(vols):
+            return None
+        for asset, spot, vol in zip(assets, spots, vols, strict=True):
+            ticker = asset.get("ticker") or asset.get("name")
+            if not ticker or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (spot, vol)):
+                return None
+            row = {
+                "ticker": ticker, "name": asset.get("name") or ticker,
+                "spot_pct": 100 * (spot - 1), "vol_pts": 100 * vol,
+            }
+            known = shocks.setdefault(ticker, row)
+            if any(not math.isclose(known[key], row[key], abs_tol=1e-9) for key in ("spot_pct", "vol_pts")):
+                return None
+    return [shocks[ticker] for ticker in sorted(shocks)]
+
+
+def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict, *, tail_deal_ids: Collection[int] | None = ()) -> dict:
     """Build a publishable VaR result only on a scenario-complete scope.
 
     The requested book and the automatically reduced book are two separate
     statements.  The first never publishes a number after any exclusion or
     failed job.  The second removes the UNION of failed deals from every
     scenario, then publishes only if that fixed reduced universe is complete.
+
+    Pass None for tail_deal_ids to include tails for all deals in that scope.
     """
     confidence = params.get("confidence", 0.95)
     preflight = [dict(item, phase="preflight")
@@ -113,6 +143,7 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict) -> dict:
     included_by_id = {item.get("deal_id"): item for item in included
                       if item.get("deal_id") is not None}
     records = {}
+    priced_jobs = {}
     failures_by_deal: dict[int, list[dict]] = {}
     unattributed_errors = []
 
@@ -154,6 +185,7 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict) -> dict:
             records[pair] = None
             continue
         records[pair] = delta_eur
+        priced_jobs[pair] = job
 
     # A missing matrix cell is just as incomplete as an explicitly failed job.
     for scenario in scenarios:
@@ -189,11 +221,53 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict) -> dict:
                 "method": scenario.get("method"),
                 "delta_eur": sum(values),
             })
-        hist = [b["delta_eur"] for b in buckets if b["method"] == "historical"]
-        param = [b["delta_eur"] for b in buckets if b["method"] == "parametric"]
+        references = {deal_id: included_by_id[deal_id].get("reference") or str(deal_id)
+                      for deal_id in deal_ids}
+        explained_ids = deal_ids if tail_deal_ids is None else [deal_id for deal_id in deal_ids if deal_id in tail_deal_ids]
+
+        def summarize_method(method):
+            ranked = sorted((b for b in buckets if b["method"] == method), key=lambda b: b["delta_eur"])
+            if not ranked:
+                return None
+            summary = aggregate_var([b["delta_eur"] for b in ranked], confidence)
+            contribution_rows = [
+                {"deal_id": deal_id, "reference": references[deal_id],
+                 "loss_eur": round(-average_var_tail(
+                     [records[(b["scenario_key"], deal_id)] for b in ranked], confidence), 2)}
+                for deal_id in deal_ids
+            ]
+            summary["es_contributions"] = sorted(contribution_rows, key=lambda row: -row["loss_eur"])
+            if explained_ids:
+                tails = {deal_id: [] for deal_id in explained_ids}
+                sign = 1 if method == "parametric" else -1
+                for rank, (bucket, weight) in enumerate(zip(ranked, var_tail_weights(len(ranked), confidence)), start=1):
+                    key = bucket["scenario_key"]
+                    for deal_id, tail in tails.items():
+                        loss = -records[(key, deal_id)]
+                        tail.append({
+                            "scenario_key": key, "rank": rank, "weight": weight,
+                            "portfolio_loss_eur": -bucket["delta_eur"], "deal_loss_eur": loss,
+                            "gap_impact_eur": weight * loss * sign,
+                            "shocks": _scenario_shocks([priced_jobs[(key, deal_id)]]),
+                        })
+                summary["es_tails"] = tails
+            summary["worst_scenarios"] = []
+            for bucket in ranked[:10]:
+                key = bucket["scenario_key"]
+                summary["worst_scenarios"].append({
+                    **bucket, "delta_eur": round(bucket["delta_eur"], 2),
+                    "deal_impacts": [
+                        {"deal_id": deal_id, "reference": references[deal_id],
+                         "delta_eur": round(records[(key, deal_id)], 2)}
+                        for deal_id in deal_ids
+                    ],
+                    "shocks": _scenario_shocks([priced_jobs[(key, deal_id)] for deal_id in deal_ids]),
+                })
+            return summary
+
         return {
-            "historical": aggregate_var(hist, confidence) if hist else None,
-            "parametric": aggregate_var(param, confidence) if param else None,
+            "historical": summarize_method("historical"),
+            "parametric": summarize_method("parametric"),
             "worst_scenarios": sorted(
                 [{**b, "delta_eur": round(b["delta_eur"], 2)} for b in buckets],
                 key=lambda item: item["delta_eur"],
@@ -229,6 +303,7 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict) -> dict:
         ),
     }
     return {
+        "details_version": 1,
         "publication_status": "complete" if global_complete else "incomplete",
         "global_status": "complete" if global_complete else "incomplete",
         # Backwards-compatible locations intentionally stay empty when the
@@ -243,6 +318,24 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict) -> dict:
         "job_errors": job_errors[:20],
         "unattributed_errors": unattributed_errors,
     }
+
+
+def _add_archived_details(cached: dict, rebuilt: dict) -> None:
+    """Enrich an existing published report when its numbers reconcile exactly."""
+    reduced = cached.get("global_status") == "incomplete"
+    published = cached.get("reduced_scope") if reduced else cached
+    detailed = rebuilt.get("reduced_scope") if reduced else rebuilt
+    if published and detailed:
+        for method in ("historical", "parametric"):
+            before, after = published.get(method), detailed.get(method)
+            if before and after and _same_var_measures(before, after):
+                for field in ("es_contributions", "worst_scenarios"):
+                    before[field] = after[field]
+    cached["details_version"] = rebuilt["details_version"]
+
+
+def _same_var_measures(before: dict, after: dict) -> bool:
+    return all(before.get(key) == after.get(key) for key in ("var_eur", "es_eur", "n_scenarios"))
 
 
 def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
@@ -305,7 +398,7 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
             "scenarios": [],
         })
         batch = enqueue_batch(
-            session, user_id, "var_scenario", label,
+            session, user_id, VAR_JOB_KIND, label,
             job_payloads=[], job_labels=[], params=common_params,
         )
         result_summary = _aggregate_var_jobs([], common_params)
@@ -343,9 +436,14 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
                 prices, dates_list, ticker_list, lookback_years=body.lookback_years,
                 horizon_days=body.horizon_days)
         if body.method in ("parametric", "both"):
-            scenarios += generate_parametric_scenarios(
+            parametric = generate_parametric_scenarios(
                 prices, dates_list, ticker_list, n_scenarios=body.n_parametric,
-                horizon_days=body.horizon_days)
+                horizon_days=body.horizon_days, lookback_years=body.lookback_years)
+            if not parametric:
+                raise HTTPException(422, "Historique de prix insuffisant pour calibrer les chocs "
+                                         "de volatilité de la VaR paramétrique.")
+            scenarios += parametric
+            common_params["parametric_vol_model"] = PARAMETRIC_VOL_MODEL
     else:
         # A book made only of fixed receivables has exactly zero market VaR.
         # Materialize one scenario per requested method so the usual complete
@@ -413,7 +511,7 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
             job_labels.append(f"{scenario.label} / {base['reference']}")
 
     batch = enqueue_batch(
-        session, user_id, "var_scenario", label,
+        session, user_id, VAR_JOB_KIND, label,
         job_payloads=job_payloads, job_labels=job_labels,
         params={
             **common_params,
@@ -434,8 +532,15 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
     }
 
 
+def _dispatch_var(request: Request, result: dict) -> None:
+    if result["status"] == "queued":
+        worker = request.app.state.var_worker
+        worker.wake()
+
+
 @router.post("/var-global", status_code=202)
 def launch_var_global(
+    request: Request,
     body: VarRequest,
     current: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_session)],
@@ -444,6 +549,7 @@ def launch_var_global(
     from ..services.business_access import visible_deals
     deals = visible_deals(session, session.exec(statement).all(), current)
     result = _launch_var_study(list(deals), session, current.id, "VaR — tous portefeuilles", body)
+    _dispatch_var(request, result)
     result["scope"] = "global"
     return result
 
@@ -451,6 +557,7 @@ def launch_var_global(
 @router.post("/{portfolio_id}/var", status_code=202)
 def launch_var_portfolio(
     portfolio_id: int,
+    request: Request,
     body: VarRequest,
     current: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_session)],
@@ -463,6 +570,7 @@ def launch_var_portfolio(
     deals = _portfolio_deals(session, portfolio_id, ("actif", "en_reglement"), current=current)
     result = _launch_var_study(list(deals), session, current.id, f"VaR — {p.name}", body,
                                scope="portfolio", portfolio_id=portfolio_id)
+    _dispatch_var(request, result)
     result["scope"] = "portfolio"
     result["portfolio_id"] = portfolio_id
     return result
@@ -480,7 +588,7 @@ def list_var_history(
 ):
     """Classify archived params only; never relabel an old mixed study."""
     rows = session.exec(select(ComputeBatch).where(
-        ComputeBatch.user_id == current.id, ComputeBatch.kind == "var_scenario")
+        ComputeBatch.user_id == current.id, ComputeBatch.kind == VAR_JOB_KIND)
         .order_by(ComputeBatch.created_at.desc(), ComputeBatch.id.desc())).all()
     result = []
     for batch in rows:
@@ -498,15 +606,20 @@ def list_var_history(
     return result[:max(1, min(limit, 100))]
 
 
+def _owned_var_batch(batch_id: int, current: User, session: Session) -> ComputeBatch:
+    batch = session.get(ComputeBatch, batch_id)
+    if not batch or batch.user_id != current.id or batch.kind != VAR_JOB_KIND:
+        raise HTTPException(404, "Étude VaR introuvable")
+    return batch
+
+
 @router.get("/var/{batch_id}")
 def get_var_result(
     batch_id: int,
     current: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_session)],
 ):
-    batch = session.get(ComputeBatch, batch_id)
-    if not batch or batch.user_id != current.id or batch.kind != "var_scenario":
-        raise HTTPException(404, "Étude VaR introuvable")
+    batch = _owned_var_batch(batch_id, current, session)
 
     row = {
         "batch_id": batch.id, "label": batch.label, "status": batch.status,
@@ -520,22 +633,98 @@ def get_var_result(
     if batch.status in ("queued", "running"):
         return row
 
+    cached = None
     if batch.result_summary_json and batch.result_summary_json != "{}":
         cached = json.loads(batch.result_summary_json)
         # A legacy partial summary has no publication status.  Rebuild it when
         # failures are known so it can no longer leak a partial portfolio VaR.
-        if cached.get("publication_status") or batch.failed_jobs == 0:
+        if not cached.get("publication_status") and batch.failed_jobs:
+            cached = None
+        elif cached.get("details_version") == 1:
             row["result"] = cached
             return row
 
     jobs = session.exec(select(ComputeJob).where(ComputeJob.batch_id == batch_id)).all()
     result_summary = _aggregate_var_jobs(jobs, row["params"])
-    if result_summary["publication_status"] == "incomplete" and batch.status != "cancelled":
-        batch.status = "failed"
-    batch.result_summary_json = json.dumps(result_summary)
-    session.add(batch)
-    session.commit()
+    if cached is not None:
+        _add_archived_details(cached, result_summary)
+        result_summary = cached
+    elif result_summary["publication_status"] == "incomplete" and batch.status != "cancelled":
+        row["status"] = "failed"
+    if not consultation_mode():
+        batch.status = row["status"]
+        batch.result_summary_json = json.dumps(result_summary)
+        session.add(batch)
+        session.commit()
 
-    row["status"] = batch.status
     row["result"] = result_summary
     return row
+
+
+def _archived_es_details(batch: ComputeBatch, session: Session, tail_deal_ids: Collection[int] | None):
+    if batch.status in ("queued", "running"):
+        raise HTTPException(409, "L’étude VaR est encore en cours.")
+
+    params = json.loads(batch.params_json or "{}")
+    jobs = session.exec(select(ComputeJob).where(ComputeJob.batch_id == batch.id)).all()
+    rebuilt = _aggregate_var_jobs(jobs, params, tail_deal_ids=tail_deal_ids)
+    reduced = rebuilt.get("global_status") == "incomplete"
+    detailed = (rebuilt.get("reduced_scope") if reduced else rebuilt) or {}
+    cached = json.loads(batch.result_summary_json or "{}")
+    published = (cached.get("reduced_scope") if reduced else cached) or {}
+    has_publication = bool(cached.get("publication_status"))
+    if has_publication and cached.get("global_status") != rebuilt.get("global_status"):
+        raise HTTPException(409, "Le périmètre archivé diffère de celui de l’ES publié.")
+
+    for method in ("historical", "parametric"):
+        after = detailed.get(method)
+        if not after or not after.get("es_tails"):
+            raise HTTPException(404, "Le détail des scénarios doit être disponible pour les deux méthodes.")
+        before = published.get(method)
+        if has_publication:
+            if not before or not _same_var_measures(before, after):
+                raise HTTPException(409, "Les scénarios archivés ne se réconcilient pas avec l’ES publié.")
+            previous = {row["deal_id"]: row["loss_eur"] for row in before.get("es_contributions", [])}
+            if any(row["loss_eur"] != previous.get(row["deal_id"], row["loss_eur"])
+                   for row in after["es_contributions"] if row["deal_id"] in after["es_tails"]):
+                raise HTTPException(409, "Les scénarios archivés ne se réconcilient pas avec l’ES publié.")
+    return params, detailed, reduced
+
+
+@router.get("/var/{batch_id}/deals/{deal_id}/es-scenarios")
+def get_var_deal_es_scenarios(
+    batch_id: int,
+    deal_id: int,
+    current: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_session)],
+):
+    batch = _owned_var_batch(batch_id, current, session)
+    _, detailed, _ = _archived_es_details(batch, session, (deal_id,))
+    return {
+        method: {
+            "loss_eur": next(row["loss_eur"] for row in detailed[method]["es_contributions"] if row["deal_id"] == deal_id),
+            "scenarios": detailed[method]["es_tails"][deal_id],
+        }
+        for method in ("historical", "parametric")
+    }
+
+
+@router.get("/var/{batch_id}/es-export", response_class=Response, responses={
+    200: {"content": {XLSX_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}},
+})
+def export_var_es(
+    batch_id: int,
+    current: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_session)],
+):
+    from ..core.var_export import build_var_es_workbook
+
+    batch = _owned_var_batch(batch_id, current, session)
+    params, detailed, reduced = _archived_es_details(batch, session, None)
+    label = re.sub(r"[^A-Za-z0-9-]+", "-", batch.label.removeprefix("VaR — ")).strip("-")[:80]
+    filename = f"VaR-ES-{label or 'portefeuille'}-{batch_id}.xlsx"
+    return Response(
+        build_var_es_workbook(batch.label, batch_id, params, detailed, reduced),
+        media_type=XLSX_MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+    )

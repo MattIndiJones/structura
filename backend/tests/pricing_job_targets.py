@@ -1,5 +1,6 @@
 """Calculations for test_pricing_jobs.py, importable by a spawned worker."""
 import os
+from pathlib import Path
 import time
 
 
@@ -16,3 +17,19 @@ def run(kind, request):
     if kind == "crash":
         os._exit(3)
     raise RuntimeError("calcul cassé")
+
+
+def stall_first_worker(connection, target, warm_modules):
+    marker = Path(os.environ["STRUCTURA_TEST_WORKER_STARTED"])
+    try:
+        marker.touch(exist_ok=False)
+    except FileExistsError:
+        from backend.app.core.compute.interactive import _worker_main
+
+        _worker_main(connection, target, warm_modules)
+    else:
+        time.sleep(30)
+
+
+def stall_worker(connection, target, warm_modules):
+    time.sleep(30)

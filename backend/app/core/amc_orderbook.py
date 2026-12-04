@@ -23,8 +23,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import yfinance as yf
 import pandas as pd
+
+from . import yahoo_feed as yf
 
 
 # ── Raw data loading ───────────────────────────────────────────────────

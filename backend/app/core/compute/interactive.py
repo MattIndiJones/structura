@@ -23,6 +23,8 @@ import collections
 import logging
 import multiprocessing
 import os
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -30,7 +32,10 @@ import uuid
 from dataclasses import dataclass, field
 from importlib import import_module
 from multiprocessing.connection import wait as wait_for_connections
+from pathlib import Path
 from typing import Any, Callable
+
+from .pricing_progress import progress_sink
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +45,7 @@ _PACKAGE = __name__.rsplit(".core.", 1)[0]
 
 DEFAULT_WORKERS = 2
 DEFAULT_TIMEOUT_SECONDS = 600.0
+WORKER_STARTUP_SECONDS = 20.0
 # A job nobody has asked about for this long is stopped: the Pricer polls
 # about twice a second, and a background tab is throttled to once a minute.
 DEFAULT_ABANDON_SECONDS = 120.0
@@ -136,12 +142,15 @@ def _worker_main(connection, target, warm_modules) -> None:
         if message is None:
             return
         job_id, kind, request = message
+        token = progress_sink.set(lambda phase: connection.send(("progress", job_id, phase)))
         try:
             outcome = target(kind, request)
         except BaseException as error:       # noqa: BLE001 — must answer
             outcome = dict(ok=False, status_code=500,
                            detail=f"Erreur interne du calcul ({type(error).__name__}).",
                            traceback=traceback.format_exc())
+        finally:
+            progress_sink.reset(token)
         try:
             connection.send(("result", job_id, outcome))
         except (EOFError, OSError):
@@ -158,6 +167,7 @@ class Job:
     request: Any
     created: float = field(default_factory=time.monotonic)
     status: str = "queued"
+    phase: str | None = None
     started: float | None = None
     finished: float | None = None
     last_seen: float = field(default_factory=time.monotonic)
@@ -171,6 +181,10 @@ class Job:
                     queue_position=position,
                     elapsed_ms=round(1000 * ((self.finished or now) - self.started))
                     if self.started else 0)
+        if self.status == "queued":
+            body["queued_ms"] = round(1000 * (now - self.created))
+        if self.phase is not None:
+            body["phase"] = self.phase
         if self.status == "done":
             body["result"] = self.outcome["result"]
         elif self.status in TERMINAL:
@@ -179,14 +193,74 @@ class Job:
         return body
 
 
+class _WindowsWorker:
+    def __init__(self, channel):
+        import _winapi
+
+        # Windows spawn in the desktop launcher can hang before Python's
+        # bootstrap consumes its startup pipe. Launch Python directly with
+        # only the worker's endpoint inherited.
+        current = _winapi.GetCurrentProcess()
+        handle = _winapi.DuplicateHandle(current, channel.fileno(), current, 0,
+                                        True, _winapi.DUPLICATE_SAME_ACCESS)
+        environment = os.environ.copy()
+        import_root = Path(__file__).resolve().parents[2 + len(_PACKAGE.split("."))]
+        environment["PYTHONPATH"] = os.pathsep.join(
+            filter(None, (str(import_root), environment.get("PYTHONPATH"))))
+        if sys.executable != sys._base_executable:
+            environment["__PYVENV_LAUNCHER__"] = sys.executable
+        try:
+            self._process = subprocess.Popen(
+                [sys._base_executable, "-m", f"{_PACKAGE}.core.compute.interactive_worker", str(handle)],
+                env=environment, stdin=subprocess.DEVNULL, close_fds=True,
+                startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]}),
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        finally:
+            _winapi.CloseHandle(handle)
+        self.pid = self._process.pid
+
+    @property
+    def exitcode(self):
+        return self._process.poll()
+
+    def is_alive(self):
+        return self.exitcode is None
+
+    def join(self, timeout):
+        try:
+            self._process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def terminate(self):
+        self._process.terminate()
+
+    kill = terminate
+
+
 class _Slot:
     def __init__(self, context, target, warm_modules):
         parent, child = context.Pipe()
         self.connection = parent
-        self.process = context.Process(target=_worker_main, args=(child, target, warm_modules),
-                                       name="structura-pricing", daemon=True)
-        self.process.start()
-        child.close()
+        self.process = None
+        try:
+            if os.name == "nt":
+                self.process = _WindowsWorker(child)
+                self.connection.send((_worker_main, target, warm_modules))
+            else:
+                self.process = context.Process(target=_worker_main, args=(child, target, warm_modules),
+                                               name="structura-pricing", daemon=True)
+                self.process.start()
+        except BaseException:
+            if self.process is not None and self.process.pid is not None:
+                self.stop(kill=True)
+            else:
+                parent.close()
+            raise
+        finally:
+            child.close()
+        self.started_at = time.monotonic()
         self.ready = False
         self.job: Job | None = None
 
@@ -214,6 +288,7 @@ class InteractiveRunner:
 
     def __init__(self, workers: int | None = None, *, timeout: float | None = None,
                  abandon_after: float | None = None, retention: float = RETENTION_SECONDS,
+                 startup_timeout: float = WORKER_STARTUP_SECONDS,
                  target: Callable[[str, Any], dict] = execute,
                  warm_modules: tuple[str, ...] = WARM_MODULES,
                  max_active_per_user: int = MAX_ACTIVE_PER_USER,
@@ -223,6 +298,7 @@ class InteractiveRunner:
         self.timeout = timeout or _env_number("STRUCTURA_PRICING_TIMEOUT_SECONDS",
                                               DEFAULT_TIMEOUT_SECONDS, float, 1.0)
         self.abandon_after = abandon_after or DEFAULT_ABANDON_SECONDS
+        self.startup_timeout = startup_timeout
         self.retention = retention
         self.max_active_per_user = max_active_per_user
         self._target, self._warm = target, warm_modules
@@ -284,7 +360,7 @@ class InteractiveRunner:
             job = Job(uuid.uuid4().hex, user_id, kind, request)
             self._jobs[job.id] = job
             self._queue.append(job.id)
-            return job.snapshot(len(self._queue))
+            return self._snapshot(job, len(self._queue))
 
     def status(self, job_id: str, user_id: int | None) -> dict | None:
         with self._lock:
@@ -293,7 +369,14 @@ class InteractiveRunner:
                 return None
             job.last_seen = time.monotonic()
             position = (list(self._queue).index(job.id) + 1) if job.status == "queued" else None
-            return job.snapshot(position)
+            return self._snapshot(job, position)
+
+    def _snapshot(self, job: Job, position: int | None):
+        state = job.snapshot(position)
+        if job.status == "queued" and job.kind not in self._pool_kinds:
+            if not any(slot.ready and not slot.connection.closed and slot.process.is_alive() for slot in self._slots):
+                state["phase"] = "starting_worker"
+        return state
 
     def cancel(self, job_id: str, user_id: int | None) -> dict | None:
         with self._lock:
@@ -338,9 +421,17 @@ class InteractiveRunner:
         with self._lock:
             self._slots = [slot for slot in self._slots if self._alive(slot)]
             while len(self._slots) < self.workers:
-                self._slots.append(_Slot(self._context, self._target, self._warm))
+                try:
+                    self._slots.append(_Slot(self._context, self._target, self._warm))
+                except OSError:
+                    logger.exception("Impossible de démarrer un processus de pricing")
+                    break
             connections = [slot.connection for slot in self._slots]
-        ready = wait_for_connections(connections, timeout=0.1)
+        if connections:
+            ready = wait_for_connections(connections, timeout=0.1)
+        else:
+            self._stop.wait(0.5)
+            ready = ()
         with self._lock:
             for slot in self._slots:
                 if slot.connection in ready:
@@ -351,14 +442,21 @@ class InteractiveRunner:
 
     def _alive(self, slot: _Slot) -> bool:
         if slot.process.is_alive() and not slot.connection.closed:
-            return True
+            if slot.ready or time.monotonic() - slot.started_at < self.startup_timeout:
+                return True
+            logger.warning("Processus de pricing %s non prêt après %g s : remplacement.",
+                           slot.process.pid, self.startup_timeout)
+            slot.stop(kill=True)
+            return False
         if slot.job is not None and slot.job.status == "running":
             self._finish(slot.job, "failed", dict(
                 status_code=500, detail="Le processus de calcul s'est arrêté pendant le pricing."))
             logger.error("Processus de pricing arrêté (code %s) pendant %s",
                          slot.process.exitcode, slot.job.kind)
         if not slot.connection.closed:
-            slot.connection.close()
+            slot.stop(kill=slot.process.is_alive())
+        elif slot.process.is_alive():
+            slot.stop(kill=True)
         return False
 
     def _receive(self, slot: _Slot) -> None:
@@ -370,9 +468,13 @@ class InteractiveRunner:
         if tag == "ready":
             slot.ready = True
             return
-        job, slot.job = slot.job, None
+        job = slot.job
         if job is None or job.id != job_id or job.status != "running":
             return
+        if tag == "progress":
+            job.phase = outcome
+            return
+        slot.job = None
         if outcome.get("ok"):
             self._finish(job, "done", outcome)
             return
@@ -396,7 +498,6 @@ class InteractiveRunner:
             slot.job = None
             self._finish(job, *stop)
             slot.stop(kill=True)               # replaced on the next tick
-        self._slots = [slot for slot in self._slots if slot.process.is_alive()]
 
     def _deadline(self, job: Job, now: float):
         if job.cancel_requested:
@@ -411,12 +512,19 @@ class InteractiveRunner:
         return None
 
     def _dispatch(self) -> None:
-        idle = [slot for slot in self._slots if slot.ready and slot.job is None]
+        ready = [slot for slot in self._slots
+                 if slot.ready and not slot.connection.closed and slot.process.is_alive()]
+        idle = [slot for slot in ready if slot.job is None]
+        now = time.monotonic()
         waiting: collections.deque[str] = collections.deque()
         while self._queue:
             job_id = self._queue.popleft()
             job = self._jobs[job_id]
             if job.status != "queued":
+                continue
+            if now - job.last_seen > self.abandon_after:
+                self._finish(job, "abandoned", dict(
+                    status_code=499, detail="Calcul arrêté : plus aucun écran ne le suivait."))
                 continue
             if job.kind in self._pool_kinds:
                 if len(self._threads) < POOL_CONCURRENCY:
@@ -431,6 +539,11 @@ class InteractiveRunner:
                         f"Envoi du calcul impossible ({type(error).__name__}).")))
                     continue
                 job.status, job.started, slot.job = "running", time.monotonic(), job
+                continue
+            if job.kind not in self._pool_kinds and not ready and now - job.created > 2 * self.startup_timeout:
+                self._finish(job, "failed", dict(status_code=503, detail=(
+                    "Les processus de pricing n’ont pas démarré. Relancez le calcul."
+                )))
                 continue
             waiting.append(job_id)
         self._queue = waiting
@@ -483,6 +596,10 @@ def get_runner() -> InteractiveRunner:
         if _runner is None:
             _runner = InteractiveRunner()
         return _runner
+
+
+def warm_runner() -> None:
+    get_runner().start()
 
 
 def shutdown_runner() -> None:

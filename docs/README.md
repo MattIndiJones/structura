@@ -1,5 +1,13 @@
 # Notes du projet Structura
 
+[Backtest de couverture](projects/studies/BACKTEST_COUVERTURE.md)
+— Prix de lancement, rejeu des couvertures delta et vega, cache et sauvegarde des
+études, comparaison et validation du solveur par dates, sous-jacents et régimes.
+
+[Audit du backtest de couverture React — 03/12/2026](audits/AUDIT_BACKTEST_COUVERTURE_2026-12-03.md)
+— Rapprochement des études archivées, contrôle des ordres et du rejeu, limites
+du classement et écarts entre le moteur et la méthodologie.
+
 [Sous-jacents quanto et compo — 26/11](projects/pricing/QUANTO_COMPO_2026-11-26.md)
 — Mode de change par sous-jacent : quanto au taux de la devise du sous-jacent (l'ancien drift
 partait du taux du deal), compo par trajectoire de change corrélée sur le brownien du

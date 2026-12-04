@@ -3,6 +3,36 @@
 Date : 13/10/2026. Branche : `codex/hybrid-saas-foundation`.
 Changements locaux, sans commit, push ni merge.
 
+## Fenêtre unique Vue et React — 01/12/2026
+
+Le raccourci Structura ouvre une seule fenêtre. Sélectionner **React** ou
+**Vue historique**, puis ouvrir **Structura Admin**, la simulation, la console SaaS,
+le portail des six organisations ou une organisation. **Mettre à jour React**
+prépare le paquet dans cette même fenêtre. **Arrêter Structura** agit sur la
+version sélectionnée. À la fermeture de la fenêtre, les services React qu’elle a
+ouverts s’arrêtent et le lanceur demande quoi faire des services Vue.
+
+La fenêtre et ses choix s’affichent avant le chargement des contrôleurs. L’animation
+du graphique à l’ouverture et l’indicateur de progression suivent le réglage
+d’animation Windows. Au premier lancement React, le lanceur vérifie le paquet une
+fois avant de démarrer le service. Vue démarre Admin et le portail en parallèle.
+Le temps jusqu’à l’ouverture du navigateur est affiché dans le lanceur.
+
+### Démarrage d’Admin
+
+La mise à jour de React précompile le backend Python dans le paquet temporaire.
+Python vérifie la correspondance du bytecode et des sources au chargement.
+Yahoo Finance se charge au premier appel qui en a besoin. Dans le workspace
+Admin, le préchauffage des processus de pricing commence après l’envoi de la
+réponse de connexion. Une demande de calcul peut aussi démarrer le même
+superviseur à la demande. Les contrôles SQLite et du schéma précèdent
+toujours l’ouverture HTTP.
+
+Sur une même base de recette déjà initialisée, la médiane de trois ouvertures
+par paquet jusqu’à la connexion Admin est passée de 8,28 s à 7,91 s. Le premier
+essai avec chaque copie de paquet a donné 14,07 s pour la référence et 10,43 s
+pour le paquet précompilé. Ces mesures excluent le rendu de Chrome.
+
 ## React unifié et ouverture dans Chrome — 27/11/2026
 
 Le sélecteur propose **Ouvrir React** et **Ouvrir l’historique**. React assemble

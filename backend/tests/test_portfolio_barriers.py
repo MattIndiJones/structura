@@ -125,7 +125,7 @@ def test_portfolio_barriers_ranks_by_urgency_and_counts_severity(monkeypatch):
         assert res["rows"][0]["min_gap"] == pytest.approx(2.0, abs=0.05)
         assert res["rows"][1]["min_gap"] == pytest.approx(3.0, abs=0.05)
         assert res["rows"][2]["min_gap"] == pytest.approx(40.0, abs=0.05)
-        assert res["counts"] == {"critique": 1, "attention": 1, "ok": 1}
+        assert res["counts"] == {"critique": 1, "attention": 1, "unavailable": 0, "ok": 1}
 
         crit = res["rows"][0]
         assert crit["barriers"][0]["kind"] == "ki"
@@ -166,7 +166,7 @@ def test_barriers_deal_with_no_monitored_params_is_excluded(monkeypatch):
     try:
         res = portfolios_api.portfolio_barriers(p.id, USER, s)
         assert res["rows"] == []
-        assert res["counts"] == {"critique": 0, "attention": 0, "ok": 0}
+        assert res["counts"] == {"critique": 0, "attention": 0, "unavailable": 0, "ok": 0}
     finally:
         s.close()
 
@@ -237,3 +237,6 @@ def test_barriers_are_listed_before_the_strike_has_happened():
     assert {b["name"] for b in row["barriers"]} == {"M_AC_BAR", "M_KI_BAR"}
     assert all(b["gap_pts"] is None for b in row["barriers"])
     assert row["min_gap"] is None                   # pas d'écart => pas de tri d'urgence
+
+    result = portfolios_api._aggregate_barriers([deal], s)
+    assert result["counts"] == {"critique": 0, "attention": 0, "unavailable": 1, "ok": 0}

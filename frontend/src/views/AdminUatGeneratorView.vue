@@ -52,6 +52,7 @@
                   <option value="PRICER_RFQ_CHAIN">Pricer → Product interne → RFQ → Pricer → Booking → Risk</option>
                   <option value="SAVED_PRODUCT_RFQ_CHAIN">Pricer → Product conservé → RFQ → Pricer → Booking → Risk</option>
                   <option value="BOOKED_ONLY">Pricer → Product interne → Booking direct → Risk</option>
+                  <option value="NATIVE_BOOKED">Taux et crédit → Pricer natif → Booking direct</option>
                   <option value="RFQ_ONLY">RFQ → Product interne (non traitée)</option>
                 </select>
               </label>
@@ -71,15 +72,15 @@
               <fieldset class="rounded-xl p-3 border" style="border-color: var(--border);">
                 <legend class="label px-1">Familles de produits</legend>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <label v-for="product in config.products" :key="product.key"
+                  <label v-for="product in offeredProducts" :key="product.key"
                          class="flex items-center gap-2 text-xs cursor-pointer">
-                    <input v-model="form.product_types" type="checkbox" :value="product.key" />
+                    <input v-model="selectedProducts" type="checkbox" :value="product.key" />
                     <span>{{ product.label }}</span>
                   </label>
                 </div>
               </fieldset>
 
-              <fieldset class="rounded-xl p-3 border" style="border-color: var(--border);">
+              <fieldset v-if="!nativeBooking" class="rounded-xl p-3 border" style="border-color: var(--border);">
                 <legend class="label px-1">Univers sous-jacents</legend>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-28 overflow-y-auto">
                   <label v-for="underlying in config.underlyings" :key="underlying.ticker"
@@ -89,9 +90,13 @@
                   </label>
                 </div>
               </fieldset>
+              <p v-else class="self-center text-xs leading-relaxed" style="color: var(--subtle);">
+                Échéanciers pilotes EUR et marché synthétique. Les IRS et CDS utilisent un
+                netting set EUR couvert par un accord OTC effectif.
+              </p>
             </div>
 
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div v-if="!nativeBooking" class="grid grid-cols-2 md:grid-cols-4 gap-3">
               <label>
                 <span class="label">Sous-jacents min.</span>
                 <select v-model.number="form.min_underlyings" class="select">
@@ -123,13 +128,13 @@
                 <span class="label">Nominal max.</span>
                 <input v-model.number="form.nominal_max" class="input" type="number" min="1" step="10000" />
               </label>
-              <label>
+              <label v-if="!nativeBooking">
                 <span class="label">Source des fixings</span>
                 <div class="input flex items-center text-xs" style="color: var(--text);">
                   Fournisseur automatique
                 </div>
               </label>
-              <label>
+              <label v-if="!nativeBooking">
                 <span class="label">Profil historique / lifecycle</span>
                 <select v-model="form.lifecycle_profile" class="select">
                   <option value="COMPLETE_MIX">Matrice complète (8 cas)</option>
@@ -138,7 +143,7 @@
                   </option>
                 </select>
               </label>
-              <fieldset>
+              <fieldset v-if="!nativeBooking">
                 <legend class="label">Devises</legend>
                 <div class="h-[38px] flex items-center gap-3">
                   <label v-for="ccy in ['EUR', 'USD', 'CHF']" :key="ccy" class="flex items-center gap-1.5 text-xs cursor-pointer">
@@ -148,7 +153,7 @@
               </fieldset>
             </div>
 
-            <div v-if="form.mode !== 'BOOKED_ONLY'" class="rounded-xl p-3 border flex flex-col gap-3"
+            <div v-if="form.mode !== 'BOOKED_ONLY' && !nativeBooking" class="rounded-xl p-3 border flex flex-col gap-3"
                  style="border-color: var(--border); background: var(--surface2);">
               <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <label>
@@ -177,7 +182,7 @@
               </fieldset>
             </div>
 
-            <div class="rounded-xl p-3 border flex flex-col gap-3"
+            <div v-if="!nativeBooking" class="rounded-xl p-3 border flex flex-col gap-3"
                  style="border-color: var(--border); background: var(--surface2);">
               <div>
                 <div class="label">Calculs conservés</div>
@@ -244,8 +249,8 @@
                 <div class="stat-box"><div class="label">Pricings</div><div class="font-mono text-lg">{{ preview.calculation_count }}</div></div>
                 <div class="stat-box"><div class="label">RFQ</div><div class="font-mono text-lg">{{ preview.rfq_count }}</div></div>
                 <div class="stat-box"><div class="label">Deals</div><div class="font-mono text-lg">{{ preview.deal_count }}</div></div>
-                <div v-if="preview.deal_count" class="stat-box"><div class="label">MTM max.</div><div class="font-mono text-lg">{{ preview.valuation_count_estimate }}</div></div>
-                <div v-if="preview.deal_count" class="stat-box"><div class="label">Risk max.</div><div class="font-mono text-lg">{{ preview.risk_count_estimate }}</div></div>
+                <div v-if="preview.valuation_count_estimate" class="stat-box"><div class="label">MTM max.</div><div class="font-mono text-lg">{{ preview.valuation_count_estimate }}</div></div>
+                <div v-if="preview.risk_count_estimate" class="stat-box"><div class="label">Risk max.</div><div class="font-mono text-lg">{{ preview.risk_count_estimate }}</div></div>
               </div>
               <div v-if="Object.keys(preview.profile_counts || {}).length" class="flex flex-wrap gap-1.5">
                 <span v-for="(count, profile) in preview.profile_counts" :key="profile" class="badge badge-muted">
@@ -268,13 +273,15 @@
                      style="border-color: var(--border);">
                   <div class="font-semibold">{{ sample.name }}</div>
                   <div class="mt-1 flex flex-wrap gap-x-2 gap-y-1" style="color: var(--subtle);">
-                    <span class="font-medium" style="color: var(--text);">{{ sample.lifecycle_profile_label }}</span>
+                    <span v-if="sample.lifecycle_profile_label" class="font-medium" style="color: var(--text);">{{ sample.lifecycle_profile_label }}</span>
+                    <span v-if="sample.transaction_format">{{ sample.transaction_format }} · {{ sample.counterparty }}</span>
                     <span>{{ sample.underlyings.join(' / ') }}</span>
                     <span>{{ fmtMoney(sample.nominal, sample.currency) }}</span>
                     <span>{{ fixingLabel(sample.fixing_policy) }}</span>
                   </div>
                   <div class="mt-1 font-mono text-[10px]" style="color: var(--subtle);">
-                    AO {{ sample.ao_date }} → trade {{ sample.trade_date }} → strike {{ sample.strike_date }} → maturité {{ sample.maturity_date }}
+                    <span v-if="sample.ao_date">AO {{ sample.ao_date }} → </span>
+                    Trade {{ sample.trade_date }} → {{ sample.transaction_format ? 'effet' : 'strike' }} {{ sample.strike_date }} → maturité {{ sample.maturity_date }}
                   </div>
                   <div v-if="sample.rfq_scenario && sample.rfq_scenario !== 'EXECUTABLE'" class="mt-1 text-amber-600">
                     Contrôle : {{ scenarioLabel(sample.rfq_scenario) }}
@@ -328,10 +335,14 @@
                   <div v-if="batch.calculation_skip_count" class="text-[10px] mt-0.5" style="color: var(--subtle);">
                     {{ batch.calculation_skip_count }} calcul{{ batch.calculation_skip_count === 1 ? '' : 's' }} non applicable{{ batch.calculation_skip_count === 1 ? '' : 's' }} au statut du deal
                   </div>
-                  <details v-if="batch.result?.calculation_errors?.length || batch.result?.calculation_skips?.length"
+                  <details v-if="batch.error_message || batch.result?.calculation_errors?.length || batch.result?.calculation_skips?.length || fixingIssues(batch).length"
                            class="mt-1 max-w-lg whitespace-normal">
                     <summary class="cursor-pointer text-[10px]" style="color: var(--accent);">Voir le diagnostic</summary>
                     <div class="mt-1 flex flex-col gap-1 text-[10px]">
+                      <div v-if="batch.error_message" class="text-red-600">{{ batch.error_message }}</div>
+                      <div v-for="item in fixingIssues(batch)" :key="item.reference" class="text-amber-700">
+                        {{ item.reference }} · Fixings · {{ item.message }}
+                      </div>
                       <div v-for="item in batch.result.calculation_errors || []" :key="`error-${item.deal_reference}-${item.kind}-${item.valuation_date}`" class="text-red-600">
                         {{ item.deal_reference }} · {{ item.kind }}<span v-if="item.valuation_date"> · {{ item.valuation_date }}</span> : {{ item.reason }}
                       </div>
@@ -383,7 +394,7 @@ import LoadingSpinner from '../components/ui/LoadingSpinner.vue'
 import { formatDateTime } from '../utils/format.js'
 import { runTimestamp } from '../composables/useBookingMtm.js'
 
-const config = reactive({ users: [], providers: [], products: [], underlyings: [], lifecycle_profiles: [], limits: {} })
+const config = reactive({ users: [], providers: [], products: [], native_products: [], underlyings: [], lifecycle_profiles: [], limits: {} })
 const batches = ref([])
 const loading = ref(true)
 const previewing = ref(false)
@@ -391,6 +402,7 @@ const generating = ref(false)
 const error = ref('')
 const notice = ref('')
 const preview = ref(null)
+const nativeProducts = ref(['FRN', 'CLN'])
 const generationElapsedSeconds = ref(0)
 let initializing = true
 let generationTimer = null
@@ -425,6 +437,17 @@ const form = reactive({
 watch(form, () => {
   if (!initializing) preview.value = null
 }, { deep: true })
+watch(nativeProducts, () => { preview.value = null })
+
+const nativeBooking = computed(() => form.mode === 'NATIVE_BOOKED')
+const offeredProducts = computed(() => nativeBooking.value ? config.native_products : config.products)
+const selectedProducts = computed({
+  get: () => nativeBooking.value ? nativeProducts.value : form.product_types,
+  set: value => {
+    if (nativeBooking.value) nativeProducts.value = value
+    else form.product_types = value
+  },
+})
 
 function detailText(data, fallback) {
   const detail = data?.detail
@@ -462,7 +485,24 @@ async function loadAll() {
 }
 
 function payload() {
+  if (nativeBooking.value) {
+    const { target_user_id, mode, count, seed, label, nominal_min, nominal_max } = form
+    return { target_user_id, mode, count, seed, label, nominal_min, nominal_max, product_types: nativeProducts.value }
+  }
   return JSON.parse(JSON.stringify(form))
+}
+
+function fixingIssues(batch) {
+  return (batch.result?.scenarios || []).flatMap(scenario => {
+    const messages = (scenario.fixings_diagnostics || []).map(item => (
+      `${item.date} · ${item.field} · ${item.message}`
+    ))
+    if (scenario.fixings_error) messages.push(scenario.fixings_error)
+    if (!messages.length && scenario.missing_fixings) {
+      messages.push(`${scenario.missing_fixings} constatation(s) sans fixing officiel.`)
+    }
+    return messages.length ? [{ reference: scenario.deal_reference, message: messages.join(' · ') }] : []
+  })
 }
 
 const generationElapsedLabel = computed(() => {
@@ -594,10 +634,11 @@ const fmtDate = value => formatDateTime(runTimestamp(value))
 const fmtMoney = (value, currency) => new Intl.NumberFormat('fr-FR', { style: 'currency', currency, maximumFractionDigits: 0 }).format(value)
 const dealCountLabel = count => `${count} ${count === 1 ? 'deal' : 'deals'}`
 const roleLabel = role => ({ admin: 'Admin', user: 'Utilisateur', ops_maker: 'Ops Maker', checker: 'Checker' }[role] || role)
-const fixingLabel = value => ({ AUTO_YAHOO: 'Fournisseur auto' }[value] || value)
+const fixingLabel = value => ({ AUTO_YAHOO: 'Fournisseur auto', FOUR_EYES: 'Registre à quatre yeux' }[value] || value)
 const lifecycleLabel = value => config.lifecycle_profiles.find(profile => profile.key === value)?.label || value
 const scenarioLabel = value => ({ EXPIRED: 'quote expirée', INDICATIVE: 'quote indicative', NO_SELECTION: 'aucune quote sélectionnée' }[value] || value)
 const modeLabel = value => ({
+  NATIVE_BOOKED: 'Pricer natif → Product interne → Booking direct',
   FULL_CHAIN: 'RFQ → Product interne → Pricer → Booking → Risk',
   PRICER_RFQ_CHAIN: 'Pricer → Product interne → RFQ → Pricer → Booking → Risk',
   SAVED_PRODUCT_RFQ_CHAIN: 'Pricer → Product conservé → RFQ → Pricer → Booking → Risk',

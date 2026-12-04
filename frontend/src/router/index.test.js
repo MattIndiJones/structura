@@ -25,6 +25,7 @@ const adminWorkbench = {
 const pricingRoutes = [
   '/pricer', '/pricer/7', '/pricer/v/3', '/products/7/pricer',
   '/structuring/optimizer', '/structuring/researches', '/structuring/researches/4',
+  '/etudes/couverture',
 ]
 
 beforeEach(async () => {

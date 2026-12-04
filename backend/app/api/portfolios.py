@@ -914,11 +914,8 @@ def _barrier_severity(b: dict) -> str:
     has risen above it — a green (already-called) autocall is NOT 'critique'
     even though its gap is small in absolute value."""
     g = b["gap_pts"]
-    # No gap computable yet (strike not fixed) — a barrier that cannot be
-    # measured is not a barrier that is safe, but it is not one to raise an
-    # alarm on either.
     if g is None:
-        return "ok"
+        return "unavailable"
     if b["kind"] == "ki":
         if g <= 5:
             return "critique"
@@ -936,7 +933,7 @@ def _barrier_severity(b: dict) -> str:
     return "ok"
 
 
-_SEVERITY_RANK = {"critique": 0, "attention": 1, "ok": 2}
+_SEVERITY_RANK = {"critique": 0, "attention": 1, "unavailable": 2, "ok": 3}
 
 
 def _deal_severity(barriers: list[dict]) -> str:
@@ -966,7 +963,7 @@ def _aggregate_barriers(deals: list[Deal], session: Session) -> dict:
         r["days_to_next"] if r["days_to_next"] is not None else 1e9,
     ))
 
-    counts = {"critique": 0, "attention": 0, "ok": 0}
+    counts = dict.fromkeys(_SEVERITY_RANK, 0)
     for r in rows:
         counts[_deal_severity(r["barriers"])] += 1
 

@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import requests
-import yfinance as yf
+from . import yahoo_feed as yf
 
 # ── Persistent FF factor store (never auto-deleted, updated via /ff-refresh) ──
 from ..runtime import data_path

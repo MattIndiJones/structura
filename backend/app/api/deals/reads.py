@@ -6,21 +6,22 @@ from datetime import date, timedelta
 from typing import Annotated, Optional, List
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlmodel import Session, select
 from ...db.database import get_session
 from ...runtime import business_today
 from ...core.access import has_business_role
-from ...db.models import AuditEvent, Deal, User, Counterparty, OfficialFixingVersion, RfqRequest, Script, TradeAmendmentRequest
+from ...db.models import AuditEvent, Deal, DealEvent, User, Counterparty, OfficialFixingVersion, RfqRequest, Script, TradeAmendmentRequest
 from ..auth import get_current_user
 from ...services.market_data import load_hist_prices
 from ...core.payscript.parser import parse_script
 from ...core.audit import commit_rejection
 from ...core.watchlist_observations import watchlist_observations
+from ...core.payoff_families import canonical_payoff_family
 from ...core.payoff_terms import classify_param_barrier
-from ...core.workflow import AmendmentStatus
+from ...core.workflow import AmendmentStatus, FixingStatus
 from ...services.product_repository import ProductError, load_product, owned_record
-from ...services.exotic_product_booking import is_native_exotic_deal, is_native_template_deal
+from ...services.exotic_product_booking import is_native_exotic_deal, is_native_scheduled_deal, is_native_template_deal
 from ...services.business_access import deal_entity_id as _deal_entity_id, can_read_deal as _can_access_deal
 from ._router import router
 from .common import _niveau_initial_constate
@@ -71,13 +72,33 @@ def list_deals(
     from ...core.risk_lifecycle import terminal_dates_by_deal
     terminal_dates = terminal_dates_by_deal(
         session, [deal.id for deal in deals if deal.id is not None])
+    fixing_deal_ids = [deal.id for deal in deals if deal.status == "actif"
+                       and not is_native_scheduled_deal(deal)]
+    pending_fixings = {}
+    if fixing_deal_ids:
+        pending_fixings = dict(session.exec(
+            select(DealEvent.deal_id, func.min(DealEvent.event_date))
+            .where(
+                DealEvent.deal_id.in_(fixing_deal_ids),
+                DealEvent.event_date <= business_today().isoformat(),
+                DealEvent.status != "annulé",
+                or_(
+                    (DealEvent.status == "futur") & (DealEvent.fixing_status != FixingStatus.APPLIED),
+                    DealEvent.fixing_status.in_([
+                        FixingStatus.RECEIVED, FixingStatus.PARTIAL, FixingStatus.MISSING,
+                        FixingStatus.REJECTED, FixingStatus.CONTESTED, FixingStatus.MANUAL_REVIEW_REQUIRED,
+                    ]),
+                ),
+            )
+            .group_by(DealEvent.deal_id)
+        ).all())
     return [
-        _deal_row(
-            d,
-            session=session,
-            risk_terminal_date=terminal_dates.get(d.id),
-        )
-        for d in deals
+        {
+            **_deal_row(deal, session=session, risk_terminal_date=terminal_dates.get(deal.id)),
+            "pending_fixing_date": pending_fixings.get(deal.id),
+            "autocall_coupons": _autocall_coupons(deal),
+        }
+        for deal in deals
     ]
 
 
@@ -370,6 +391,21 @@ def _deal_terms(deal: Deal) -> list[dict]:
             "value": list(v) if isinstance(v, (list, tuple)) else v,
         })
     return terms
+
+
+def _autocall_coupons(deal: Deal) -> list[dict]:
+    families = {canonical_payoff_family(deal.payoff_family), canonical_payoff_family(deal.product_type)}
+    if not families.intersection({"Autocall", "Phoenix"}):
+        return []
+    coupons = []
+    for term in _deal_terms(deal):
+        if not re.fullmatch(r"(?:COUPON|CPN)(?:_(?:RATE|[0-9]+))?", term["name"], re.IGNORECASE):
+            continue
+        value = term["value"]
+        rates = value if isinstance(value, list) else [value]
+        if rates and all(isinstance(rate, (int, float)) for rate in rates):
+            coupons.append({key: term[key] for key in ("name", "value", "is_pct", "desc")})
+    return coupons
 
 
 def _script_flags(deal: Deal) -> dict:

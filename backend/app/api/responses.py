@@ -189,6 +189,13 @@ class EligibleCounterparty(Contract):
     country: Optional[str] = None
 
 
+class DealCouponTerm(Contract):
+    name: str
+    value: float | list[float]
+    is_pct: bool
+    desc: str
+
+
 class DealRow(Contract):
     """api/deals/serializers._deal_row."""
     id: int
@@ -245,6 +252,8 @@ class DealRow(Contract):
     greeks_computed_at: Optional[str] = None
     latest_valuation_run_id: Optional[int] = None
     status: str
+    pending_fixing_date: Optional[str] = None
+    autocall_coupons: Optional[list[DealCouponTerm]] = None
     contract_version: Optional[int] = None
     script_id: Optional[int] = None
     script_snapshot: str
@@ -368,6 +377,8 @@ class PricingJob(Contract):
     kind: str
     status: Literal["queued", "running", "done", "failed", "cancelled", "timeout", "abandoned"]
     queue_position: Optional[int] = None
+    queued_ms: Optional[int] = None
+    phase: Optional[str] = None
     elapsed_ms: int
     result: Any = None
     status_code: Optional[int] = None

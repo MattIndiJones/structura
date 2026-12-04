@@ -30,6 +30,7 @@ so no per-ticker ragged-length handling is needed, only "this ticker
 couldn't be fetched at all" needs a guard."""
 from __future__ import annotations
 from .product.calendar import freeze_calendar
+from collections.abc import Sequence
 import json
 import math
 from dataclasses import dataclass, field
@@ -39,6 +40,10 @@ import numpy as np
 from sqlmodel import Session
 
 from .calibration import realized_market
+
+
+VAR_VOL_WINDOW = 20
+PARAMETRIC_VOL_MODEL = "rolling-realized-vol-per-underlying-v1"
 
 
 # ── 1. Pure-data deal context (residual leg) ─────────────────────────
@@ -238,7 +243,7 @@ def _rolling_avg_corr(returns_matrix: np.ndarray, window: int) -> np.ndarray:
 
 def generate_historical_scenarios(
     prices: dict, dates: list[str], tickers: list[str], lookback_years: float = 5.0,
-    horizon_days: int = 1, vol_window: int = 20,
+    horizon_days: int = 1, vol_window: int = VAR_VOL_WINDOW,
 ) -> list[MarketScenario]:
     """One scenario per historical trading day in the lookback window — the
     REAL day-over-day (or horizon_days-over-horizon_days, overlapping) move
@@ -290,58 +295,61 @@ def generate_historical_scenarios(
     return scenarios
 
 
-def calibrate_comovement(prices: dict, dates: list[str], tickers: list[str],
-                          vol_window: int = 20, horizon_days: int = 1) -> dict:
-    """Single-factor calibration of how vol/corr respond to a market move —
-    regresses (rolling vol change, rolling avg-corr change) against an
-    equal-weighted 'market factor' return, on the SAME historical series the
-    historical scenarios use, so the two methods share one consistent view
-    of the world rather than the parametric leg inventing its own arbitrary
-    multipliers (see the VaR chantier discussion)."""
-    usable = _usable_tickers(prices, dates, tickers)
-    if not usable:
-        return {"vol_beta": 0.0, "corr_beta": 0.0}
+@dataclass(frozen=True)
+class ParametricComovement:
+    vol_betas: np.ndarray
+    vol_residual_covariance: np.ndarray
+    corr_beta: float
 
-    returns = {tk: _horizon_returns(prices[tk], horizon_days) for tk in usable}
-    n_ret = min(len(r) for r in returns.values())
-    if n_ret < vol_window + 5:
-        return {"vol_beta": 0.0, "corr_beta": 0.0}
 
-    mat = np.array([returns[tk][:n_ret] for tk in usable])
-    market_factor = mat.mean(axis=0)
+def calibrate_comovement(
+    prices: dict, tickers: list[str], horizon_days: int, lookback_years: float | None = None,
+) -> ParametricComovement | None:
+    """Fit each realized-vol level to its own spot return, in ticker order.
 
-    vol_beta = 0.0
-    vols = _rolling_vol(market_factor, vol_window, horizon_days)
-    valid = ~np.isnan(vols)
-    if valid.sum() >= 5 and np.std(market_factor[valid]) > 1e-12:
-        # Contemporaneous fit: a crisis's vol spike happens the SAME day as
-        # its drawdown, not with a lag.
-        y = vols[valid] - vols[valid][-1]
-        vol_beta = float(np.polyfit(market_factor[valid], y, 1)[0])
+    The centered residual covariance keeps volatility risk that is not
+    explained by the spot move and preserves cross-ticker vol dependence.
+    The 20-observation levels are the same proxy used for historical shocks.
+    """
+    returns = np.array([_horizon_returns(prices[tk], horizon_days) for tk in tickers])
+    n_returns = returns.shape[1]
+    lookback_n = round(lookback_years * 252) if lookback_years is not None else n_returns
+    start = max(VAR_VOL_WINDOW - 1, n_returns - lookback_n)
+    if n_returns - start < 5 or not np.isfinite(returns).all():
+        return None
 
+    vols = np.column_stack([_rolling_vol(row, VAR_VOL_WINDOW, horizon_days) for row in returns])[start:]
+    spot = returns[:, start:].T
+    x = spot - spot.mean(axis=0)
+    y = vols - vols.mean(axis=0)
+    spot_variation = np.sum(x * x, axis=0)
+    vol_betas = np.divide(np.sum(x * y, axis=0), spot_variation,
+                          out=np.zeros(len(tickers)), where=spot_variation > 0)
+    residuals = y - x * vol_betas
+    vol_residual_covariance = residuals.T @ residuals / (len(spot) - 1)
+
+    # Keep the existing book-wide correlation shock calibrated on the market factor.
     corr_beta = 0.0
-    if len(usable) >= 2:
-        corr_roll = _rolling_avg_corr(mat, vol_window)
+    if len(tickers) >= 2:
+        market_factor = returns.mean(axis=0)
+        corr_roll = _rolling_avg_corr(returns, VAR_VOL_WINDOW)
         valid_c = ~np.isnan(corr_roll)
         if valid_c.sum() >= 5 and np.std(market_factor[valid_c]) > 1e-12:
             y = corr_roll[valid_c] - corr_roll[valid_c][-1]
             corr_beta = float(np.polyfit(market_factor[valid_c], y, 1)[0])
 
-    return {"vol_beta": vol_beta, "corr_beta": corr_beta}
+    return ParametricComovement(vol_betas, vol_residual_covariance, corr_beta)
 
 
 def generate_parametric_scenarios(
     prices: dict, dates: list[str], tickers: list[str], n_scenarios: int = 2000,
-    horizon_days: int = 1, seed: int = 42,
+    horizon_days: int = 1, seed: int = 42, *, lookback_years: float | None = None,
 ) -> list[MarketScenario]:
-    """Correlated draws from a multivariate normal calibrated on realized
-    vol/corr (calibration.py:realized_market — the same estimator the
-    residual-MtM 'marché actuel' recalibration already uses elsewhere in
-    this app), scaled to the VaR horizon via the standard sqrt(time) i.i.d.
-    approximation. Each draw's vol/corr shock comes from calibrate_comovement
-    applied to that draw's own equal-weighted market-factor move, so a big
-    simulated drawdown scenario also gets a bigger simulated vol/corr
-    response — not a fixed shock size regardless of draw magnitude."""
+    """Draw correlated spot returns, then ticker-specific volatility shocks.
+
+    Vol shocks add each ticker's spot sensitivity to a centered,
+    cross-correlated residual drawn in annualized volatility units.
+    """
     usable = _usable_tickers(prices, dates, tickers)
     if not usable:
         return []
@@ -349,7 +357,9 @@ def generate_parametric_scenarios(
         rm = realized_market(prices, usable, window_days=252)
     except ValueError:
         return []
-    comove = calibrate_comovement(prices, dates, usable, horizon_days=horizon_days)
+    comove = calibrate_comovement(prices, usable, horizon_days, lookback_years)
+    if comove is None:
+        return []
 
     sigma = np.array([rm["sigma"][tk] for tk in usable]) / math.sqrt(252.0 / horizon_days)
     corr = np.array(rm["corr"])
@@ -357,28 +367,57 @@ def generate_parametric_scenarios(
 
     rng = np.random.default_rng(seed)
     draws = rng.multivariate_normal(mean=np.zeros(len(usable)), cov=cov, size=n_scenarios)
+    # Keep the spot stream and the prefixes of both streams stable as the sample grows.
+    vol_rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0])
+    vol_residuals = vol_rng.multivariate_normal(
+        mean=np.zeros(len(usable)), cov=comove.vol_residual_covariance, size=n_scenarios,
+        check_valid="raise",
+    )
+    vol_shocks = (draws * comove.vol_betas + vol_residuals) * 100.0
 
     scenarios = []
     for i, row in enumerate(draws):
         spot_pct = {tk: float((math.exp(row[j]) - 1.0) * 100.0) for j, tk in enumerate(usable)}
-        market_move = float(row.mean())
-        # comove's betas are OLS slopes of (vol/corr change) ON (return) —
-        # y_hat = beta * x already carries the right sign (beta is negative
-        # when a drop in returns coincides with a vol/corr rise, so
-        # beta * a_negative_draw comes out positive on its own; negating
-        # market_move here would flip the sign the regression already fit).
-        vol_shock_pts = comove["vol_beta"] * market_move * 100.0
-        corr_shock_pts = comove["corr_beta"] * market_move * 100.0
+        corr_shock_pts = comove.corr_beta * float(row.mean()) * 100.0
         scenarios.append(MarketScenario(
             key=f"param:{i:05d}", label=f"tirage #{i + 1}", method="parametric",
             spot_pct=spot_pct,
-            vol_pts={tk: vol_shock_pts for tk in usable},
+            vol_pts={tk: float(vol_shocks[i, j]) for j, tk in enumerate(usable)},
             corr_delta=corr_shock_pts,
         ))
     return scenarios
 
 
 # ── 3. Aggregation ─────────────────────────────────────────────────────
+
+def _tail_parameters(n: int, confidence: float) -> tuple[float, int, int]:
+    size = (1.0 - confidence) * n
+    whole = max(0, min(n, math.floor(size + 1e-9)))
+    cutoff = max(1, min(n, math.ceil(size - 1e-9)))
+    return size, whole, cutoff
+
+
+def average_var_tail(ranked_values: Sequence[float] | np.ndarray, confidence: float) -> float:
+    """Average values in portfolio-loss order, weighting the boundary scenario."""
+    size, whole, _ = _tail_parameters(len(ranked_values), confidence)
+    if whole == 0:
+        return float(ranked_values[0])
+    total = float(np.sum(ranked_values[:whole]))
+    if whole < len(ranked_values):
+        total += (size - whole) * float(ranked_values[whole])
+    return total / size
+
+
+def var_tail_weights(n: int, confidence: float) -> list[float]:
+    """Normalized ES weights in portfolio-loss order, up to the boundary."""
+    size, whole, cutoff = _tail_parameters(n, confidence)
+    if whole == 0:
+        return [1.0]
+    weights = [1.0 / size] * whole
+    if cutoff > whole:
+        weights.append((size - whole) / size)
+    return weights
+
 
 def aggregate_var(deltas_eur: list[float], confidence: float = 0.95) -> dict:
     """deltas_eur: one entry per scenario — the WHOLE BOOK's ΔMtM (EUR) under
@@ -389,7 +428,6 @@ def aggregate_var(deltas_eur: list[float], confidence: float = 0.95) -> dict:
         return {"var_eur": None, "es_eur": None, "n_scenarios": 0, "distribution_summary": {}}
     arr = np.array(sorted(deltas_eur))   # ascending: worst losses first
     n = len(arr)
-    alpha = 1.0 - confidence
     # The loss tail holds alpha*n scenarios — not floor(alpha*n)+1, which is
     # what averaging arr[:cut+1] used to do. That extra, less-bad scenario
     # diluted the tail: on 100 scenarios at 95% it averaged the 6 worst instead
@@ -404,18 +442,9 @@ def aggregate_var(deltas_eur: list[float], confidence: float = 0.95) -> dict:
     # boundary scenario by the fractional remainder. VaR is the boundary of
     # that same tail, so ES >= VaR holds by construction and both figures come
     # from one definition rather than two.
-    w = alpha * n
-    m = max(0, min(n, int(math.floor(w + 1e-9))))
-    k = max(1, min(n, int(math.ceil(w - 1e-9))))
-    var_value = -arr[k - 1]
-    if m >= 1:
-        tail_sum = float(arr[:m].sum())
-        if m < n:
-            tail_sum += (w - m) * float(arr[m])
-        es_value = -tail_sum / w
-    else:
-        # Tail thinner than a single scenario: the worst one is all we know.
-        es_value = -float(arr[0])
+    w, _, cutoff = _tail_parameters(n, confidence)
+    var_value = -arr[cutoff - 1]
+    es_value = -average_var_tail(arr, confidence)
 
     def pctl(p: float) -> float:
         """Empirical quantile, inverse-CDF convention: the worst scenario that

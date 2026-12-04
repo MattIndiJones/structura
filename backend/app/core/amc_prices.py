@@ -24,7 +24,7 @@ from typing import Optional
 import requests
 import numpy as np
 import pandas as pd
-import yfinance as yf
+from . import yahoo_feed as yf
 
 from ..runtime import data_path, business_today
 from . import market_storage

@@ -108,6 +108,7 @@
               <th class="text-left py-1.5 pr-3 font-semibold">Période</th>
               <th class="text-right py-1.5 pr-3 font-semibold num">Temps</th>
               <th class="text-right py-1.5 pr-3 font-semibold num">Spot</th>
+              <th class="text-right py-1.5 pr-3 font-semibold num">Dividendes</th>
               <th class="text-right py-1.5 pr-3 font-semibold num">Vol</th>
               <th v-if="pnlHasCorr" class="text-right py-1.5 pr-3 font-semibold num">Corr</th>
               <th class="text-right py-1.5 pr-3 font-semibold num">Flux</th>
@@ -122,6 +123,10 @@
               <td class="py-1.5 pr-3 text-slate-500 whitespace-nowrap">{{ c.date1 }} → {{ c.date2 }}</td>
               <td class="py-1.5 pr-3 text-right font-mono text-slate-400">{{ formatNominal(c.steps_eur.temps ?? 0) }}</td>
               <td class="py-1.5 pr-3 text-right font-mono text-slate-400">{{ formatNominal(c.steps_eur.spot ?? 0) }}</td>
+              <td class="py-1.5 pr-3 text-right font-mono"
+                :class="c.steps_eur.dividendes > 0 ? 'text-emerald-400' : c.steps_eur.dividendes < 0 ? 'text-red-400' : 'text-slate-400'">
+                {{ formatNominal(c.steps_eur.dividendes) }}
+              </td>
               <td class="py-1.5 pr-3 text-right font-mono text-slate-400">{{ formatNominal(c.steps_eur.vol ?? 0) }}</td>
               <td v-if="pnlHasCorr" class="py-1.5 pr-3 text-right font-mono text-slate-400">{{ formatNominal(c.steps_eur.corr ?? 0) }}</td>
               <td class="py-1.5 pr-3 text-right font-mono text-slate-400">{{ formatNominal(c.flows_eur) }}</td>

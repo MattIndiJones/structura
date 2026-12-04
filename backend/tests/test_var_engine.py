@@ -7,10 +7,12 @@ import json
 import importlib
 import math
 from datetime import date, timedelta
+from io import BytesIO
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from openpyxl import load_workbook
 from pydantic import ValidationError
 from sqlmodel import SQLModel, Session, create_engine
 
@@ -107,22 +109,13 @@ def test_historical_lookback_does_not_shrink_with_return_horizon():
 
 def test_calibrate_comovement_signs_match_crisis_dynamics():
     """In the synthetic crisis, returns are strongly negative WHILE vol and
-    correlation both rise — calibrate_comovement's betas must be negative
-    (a negative return coincides with vol/corr going UP, i.e. slope < 0),
-    and the actual scenario-facing formula in generate_parametric_scenarios
-    (beta * market_move, no extra sign flip) must then predict a POSITIVE
-    vol/corr shock for a simulated crash draw. This test exists specifically
-    because an earlier version of this code had the sign backwards."""
-    prices, dates = _synthetic_two_ticker_history()
-    comove = ve.calibrate_comovement(prices, dates, ["TKA", "TKB"])
-    assert comove["vol_beta"] < 0, "vol must rise as returns fall -> negative slope"
-    assert comove["corr_beta"] < 0, "corr must rise as returns fall -> negative slope"
-
-    crash_move = -0.05   # a simulated drawdown, same sign as the synthetic crisis
-    predicted_vol_shock = comove["vol_beta"] * crash_move * 100.0
-    predicted_corr_shock = comove["corr_beta"] * crash_move * 100.0
-    assert predicted_vol_shock > 0, "a crash draw must predict a vol INCREASE"
-    assert predicted_corr_shock > 0, "a crash draw must predict a correlation INCREASE"
+    correlation both rise, so the fitted betas must be negative."""
+    prices, _ = _synthetic_two_ticker_history()
+    comove = ve.calibrate_comovement(prices, ["TKA", "TKB"], horizon_days=1)
+    assert comove is not None
+    assert np.all(comove.vol_betas < 0)
+    assert comove.corr_beta < 0
+    assert np.all(np.diag(comove.vol_residual_covariance) > 0)
 
 
 # ── generate_parametric_scenarios ─────────────────────────────────────
@@ -130,10 +123,40 @@ def test_calibrate_comovement_signs_match_crisis_dynamics():
 def test_parametric_scenarios_shape_and_reproducibility():
     prices, dates = _synthetic_two_ticker_history()
     a = ve.generate_parametric_scenarios(prices, dates, ["TKA", "TKB"], n_scenarios=200, seed=42)
-    b = ve.generate_parametric_scenarios(prices, dates, ["TKA", "TKB"], n_scenarios=200, seed=42)
+    b = ve.generate_parametric_scenarios(prices, dates, ["TKA", "TKB"], n_scenarios=500, seed=42)
     assert len(a) == 200
-    assert [s.spot_pct for s in a] == [s.spot_pct for s in b], "same seed must reproduce the same draws"
+    assert a == b[:len(a)], "growing the sample must preserve the spot and vol shocks already drawn"
     assert all(s.method == "parametric" for s in a)
+
+
+def test_parametric_calibrates_and_prices_ticker_specific_vol_shocks():
+    prices, dates = _synthetic_two_ticker_history()
+    # A perfectly correlated ticker with twice the log returns has twice
+    # the realized vol. Singular covariance must keep that relationship.
+    prices["TKB"] = [100.0 * (value / 100.0) ** 2 for value in prices["TKA"]]
+    tickers = ["TKA", "TKB"]
+    scenarios = ve.generate_parametric_scenarios(prices, dates, tickers, n_scenarios=300, lookback_years=.5)
+    lower = [s.vol_pts["TKA"] for s in scenarios]
+    higher = [s.vol_pts["TKB"] for s in scenarios]
+    assert np.std(lower) > 1.0
+    # The spot covariance regularizes perfect correlations before drawing.
+    assert higher == pytest.approx([2 * value for value in lower], abs=1e-3)
+
+    scenario = max(scenarios, key=lambda s: abs(s.vol_pts["TKB"]))
+    deal_base = {"tickers": ["TKB", "TKA"], "base": {"corr": [[1.0, .5], [.5, 1.0]]}}
+    payload = ve.apply_scenario_to_deal_base(deal_base, scenario)
+    assert payload["vol_add"] == [scenario.vol_pts[ticker] / 100 for ticker in deal_base["tickers"]]
+    assert payload["vol_add"][0] != payload["vol_add"][1]
+
+
+def test_parametric_calibrates_single_ticker_and_refuses_short_vol_history():
+    prices, dates = _synthetic_two_ticker_history()
+    scenarios = ve.generate_parametric_scenarios(prices, dates, ["TKA"], n_scenarios=50)
+    assert len(scenarios) == 50
+    assert all(s.corr_delta == 0.0 for s in scenarios)
+    assert np.std([s.vol_pts["TKA"] for s in scenarios]) > 1.0
+    short_prices = {"TKA": prices["TKA"][:ve.VAR_VOL_WINDOW + 1]}
+    assert not ve.generate_parametric_scenarios(short_prices, dates[:ve.VAR_VOL_WINDOW + 1], ["TKA"])
 
 
 def test_parametric_worst_draws_have_positive_vol_shock():
@@ -261,6 +284,9 @@ def test_un_job_echoue_interdit_la_var_globale_et_produit_la_var_hors_deal():
         {"deal_id": 1, "reference": "DEAL-1", "nominal": 1_000.0, "currency": "EUR"}
     ]
     assert result["reduced_scope"]["historical"]["var_eur"] == 1_000.0
+    reduced = result["reduced_scope"]["historical"]
+    assert reduced["es_contributions"] == [{"deal_id": 1, "reference": "DEAL-1", "loss_eur": 1_000.0}]
+    assert [row["deal_id"] for row in reduced["worst_scenarios"][0]["deal_impacts"]] == [1]
 
 
 def test_tous_les_jobs_en_echec_ne_publient_ni_zero_ni_var_reduite():
@@ -327,6 +353,99 @@ def _make_session():
     SQLModel.metadata.create_all(eng)
     # The actors the fixtures book under exist, as in production (P1-6).
     return seeded_session(eng, USER)
+
+
+def test_archived_var_details_reconcile_es_and_deduplicate_shocks(monkeypatch):
+    params = _var_params()
+    params["confidence"] = .5
+    params["scenarios"].append({"key": "S3", "method": "historical"})
+    params["scenarios"].extend({"key": key, "method": "parametric"} for key in ("P1", "P2"))
+    # Portfolio losses 1,200, 600, -500. The ES weights the first two 2:1.
+    jobs = [_var_job(i, key, deal_id, price=price) for i, (key, deal_id, price) in enumerate([
+        ("S1", 1, 98.5), ("S1", 2, 100.3), ("S2", 1, 99.1),
+        ("S2", 2, 100.3), ("S3", 1, 100.2), ("S3", 2, 100.3),
+        ("P1", 1, 99.25), ("P1", 2, 100.5), ("P2", 1, 98.1), ("P2", 2, 102.0),
+    ])]
+    for job in jobs:
+        payload = json.loads(job.payload_json)
+        payload.update(
+            engine_uls=[{"ticker": "MSFT", "name": "Microsoft"}],
+            spot_mult=[.95], vol_add=[.21],
+        )
+        job.payload_json = json.dumps(payload)
+
+    with _make_session() as session:
+        summary = var_api._aggregate_var_jobs(jobs, params)
+        summary.pop("details_version")
+        summary["historical"].pop("worst_scenarios")
+        summary["historical"].pop("es_contributions")
+        archived_json = json.dumps(summary)
+        batch = ComputeBatch(user_id=USER.id, kind="var_scenario", label="Étude archivée", status="completed",
+                             params_json=json.dumps(params), result_summary_json=archived_json)
+        session.add(batch)
+        session.commit()
+        batch_id = batch.id
+        session.add_all([ComputeJob(
+            batch_id=batch_id, job_index=i, label=job.label, payload_json=job.payload_json,
+            status=job.status, result_json=job.result_json,
+        ) for i, job in enumerate(jobs)])
+        session.commit()
+
+        with monkeypatch.context() as reader:
+            reader.setattr(var_api, "consultation_mode", lambda: True)
+            row = var_api.get_var_result(batch_id, USER, session)
+            assert session.get(ComputeBatch, batch_id).result_summary_json == archived_json
+        historical = row["result"]["historical"]
+        assert historical["es_eur"] == 1000.0
+        assert historical["es_contributions"] == [
+            {"deal_id": 1, "reference": "DEAL-1", "loss_eur": 1300.0},
+            {"deal_id": 2, "reference": "DEAL-2", "loss_eur": -300.0},
+        ]
+        worst = historical["worst_scenarios"][0]
+        assert worst["scenario_key"] == "S1" and worst["delta_eur"] == -1200.0
+        assert worst["deal_impacts"] == [
+            {"deal_id": 1, "reference": "DEAL-1", "delta_eur": -1500.0},
+            {"deal_id": 2, "reference": "DEAL-2", "delta_eur": 300.0},
+        ]
+        assert worst["shocks"] == [
+            {"ticker": "MSFT", "name": "Microsoft", "spot_pct": pytest.approx(-5), "vol_pts": 21.0},
+        ]
+        persisted = var_api.get_var_result(batch_id, USER, session)
+        assert persisted["result"] == row["result"]
+        assert json.loads(session.get(ComputeBatch, batch_id).result_summary_json)["details_version"] == 1
+        published_json = session.get(ComputeBatch, batch_id).result_summary_json
+        explanation = var_api.get_var_deal_es_scenarios(batch_id, 1, USER, session)
+        assert session.get(ComputeBatch, batch_id).result_summary_json == published_json
+        assert explanation["historical"]["loss_eur"] == 1300
+        assert explanation["parametric"]["loss_eur"] == 750
+        tail = explanation["historical"]["scenarios"]
+        assert [row["scenario_key"] for row in tail] == ["S1", "S2"]
+        assert [row["weight"] for row in tail] == pytest.approx([2 / 3, 1 / 3])
+        assert [row["gap_impact_eur"] for row in tail] == pytest.approx([-1000, -300])
+        parametric_tail = explanation["parametric"]["scenarios"]
+        # P2 is worse for the deal, but P1 alone falls in the portfolio tail.
+        assert [row["scenario_key"] for row in parametric_tail] == ["P1"]
+        assert parametric_tail[0]["gap_impact_eur"] == pytest.approx(750)
+        assert parametric_tail[0]["shocks"] == worst["shocks"]
+
+        export = var_api.export_var_es(batch_id, USER, session)
+        assert export.headers["content-disposition"].endswith('.xlsx"')
+        workbook = load_workbook(BytesIO(export.body), read_only=True, data_only=True)
+        try:
+            assert workbook.sheetnames == ["Comparatif ES", "Scénarios ES", "Chocs par sous-jacent"]
+            comparison = list(workbook["Comparatif ES"].iter_rows(min_row=8, min_col=2, max_row=10, values_only=True))
+            assert comparison[0] == ("DEAL-1", 1300, 750, -550, pytest.approx(550 / 750))
+            assert comparison[2] == ("Total portefeuille", 1000, 250, -750, 1)
+            scenarios = list(workbook["Scénarios ES"].iter_rows(min_row=8, min_col=2, values_only=True))
+            assert len(scenarios) == 6
+            deal1 = [row for row in scenarios if row[0] == "DEAL-1"]
+            assert math.fsum(row[7] for row in deal1) == pytest.approx(-550)
+            shocks = list(workbook["Chocs par sous-jacent"].iter_rows(min_row=8, min_col=2, values_only=True))
+            assert len(shocks) == 6
+            assert shocks[0] == ("DEAL-1", "Historique", "S1", "Microsoft", "MSFT", pytest.approx(-.05), 21)
+        finally:
+            workbook.close()
+        assert session.get(ComputeBatch, batch_id).result_summary_json == published_json
 
 
 def test_api_var_marque_le_global_incomplet_en_echec_et_publie_le_scope_reduit():

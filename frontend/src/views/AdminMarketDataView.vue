@@ -16,10 +16,10 @@
         </div>
         <div class="page-actions">
           <RouterLink to="/admin" class="btn-ghost btn-sm">← Administration</RouterLink>
-          <button class="btn-secondary text-xs px-3 py-1.5" :disabled="running || loading" @click="doLoadAll">
+          <button class="btn-secondary text-xs px-3 py-1.5" :disabled="running || loading || periodBusy" @click="doLoadAll">
             Charger tout
           </button>
-          <button class="btn-primary text-xs px-3 py-1.5" :disabled="running || loading || missingCount === 0" @click="doRefreshMissing">
+          <button class="btn-primary text-xs px-3 py-1.5" :disabled="running || loading || periodBusy || missingCount === 0" @click="doRefreshMissing">
             Rafraîchir manquants
             <span v-if="!loading && missingCount > 0" class="ml-1 opacity-70">({{ missingCount }})</span>
           </button>
@@ -28,6 +28,63 @@
 
       <!-- Error -->
       <AlertMessage v-if="error" kind="error">{{ error }}</AlertMessage>
+
+      <section v-if="periodOptions" class="card">
+        <h2 class="mb-3 text-sm font-semibold">Rafraîchir des clôtures</h2>
+        <form class="flex flex-col gap-3" @submit.prevent="refreshPeriod">
+          <div class="grid gap-3 md:grid-cols-3">
+            <label class="block text-xs">
+              Sous-jacent <HelpTip text="La demande utilise la source déclarée pour ce ticker." />
+              <select v-model="periodTicker" required :disabled="periodBusy" class="select mt-1 w-full">
+                <option value="">Choisir un sous-jacent</option>
+                <option v-for="item in periodOptions.items" :key="item.ticker" :value="item.ticker">{{ item.label }} · {{ item.ticker }}</option>
+              </select>
+            </label>
+            <label class="block text-xs">
+              Date ou début <HelpTip text="Première date de clôture à redemander, incluse." />
+              <input v-model="periodStart" required type="date" :disabled="periodBusy" :max="periodEnd || periodOptions.latest_date" class="input mt-1 w-full">
+            </label>
+            <label class="block text-xs">
+              Fin (facultative) <HelpTip text="Dernière date incluse. Vide pour rafraîchir uniquement la première date." />
+              <input v-model="periodEnd" type="date" :disabled="periodBusy" :min="periodStart || undefined" :max="periodOptions.latest_date" class="input mt-1 w-full">
+            </label>
+          </div>
+          <div><button type="submit" class="btn-primary btn-sm" :disabled="periodBusy || running || !periodTicker || !periodStart">
+            {{ periodBusy ? 'Rafraîchissement en cours…' : 'Rafraîchir' }}
+          </button></div>
+          <AlertMessage v-if="periodError" kind="error">{{ periodError }}</AlertMessage>
+          <div v-if="periodResult" class="text-xs" role="status">
+            <p><strong>{{ periodResult.ticker }}</strong> · {{ periodResult.start }}<span v-if="periodResult.end !== periodResult.start"> → {{ periodResult.end }}</span> · {{ periodResult.provider }}</p>
+            <p>{{ periodResult.received }} reçue(s), {{ periodResult.added }} ajoutée(s), {{ periodResult.corrected }} corrigée(s).</p>
+            <p v-if="periodResult.retained_dates.length">{{ periodResult.retained_dates.length }} clôture(s) existante(s) conservée(s) faute de nouvelle observation.</p>
+            <p v-if="periodResult.adjusted_history_reloaded">Historique ajusté relu pour vérifier sa cohérence.</p>
+            <AlertMessage v-if="periodResult.sync_error" kind="error">{{ periodResult.sync_error }}</AlertMessage>
+          </div>
+        </form>
+      </section>
+
+      <section v-if="fictionalSets.length" class="card">
+        <h2 class="mb-3 text-sm font-semibold">Marchés fictifs taux et crédit</h2>
+        <div class="grid gap-3 md:grid-cols-2">
+          <label class="block text-xs">
+            Jeu fictif <HelpTip text="Le libellé indique le produit, le scénario et la période de simulation." />
+            <select v-model="fictionalId" @change="selectFictional" class="select mt-1 w-full">
+              <option value="">Choisir un jeu fictif</option>
+              <option v-for="item in fictionalSets" :key="item.id" :value="item.id">{{ item.label }}</option>
+            </select>
+          </label>
+          <label v-if="fictionalFields" class="block text-xs">
+            Séance à consulter <HelpTip text="Les taux fictifs sont affichés en pourcentage à cette date de simulation." />
+            <input v-model="fictionalDay" @change="loadFictionalDay" type="date" :min="fictional.start" :max="fictional.end" class="input mt-1 w-full">
+          </label>
+        </div>
+        <p v-if="fictional" class="mt-3 text-xs"><strong>Marché fictif</strong> · {{ fictional.sessions }} séances · {{ fictional.model }} · {{ fictional.version.slice(0,12) }}</p>
+        <AlertMessage v-if="fictionalError" kind="error">{{ fictionalError }}</AlertMessage>
+        <div v-if="fictionalValues" class="mt-2 grid gap-2 text-xs md:grid-cols-2">
+          <span v-for="(observation, key) in fictionalValues" :key="key">{{ key.replace(/^SYNTH\.[^.]+\.[^.]+\./, '') }} · {{ marketPercent.format(observation.value) }}</span>
+          <span v-if="!Object.keys(fictionalValues).length">Aucune observation fictive sur cette date.</span>
+        </div>
+      </section>
 
       <!-- Progress -->
       <div v-if="running" class="card py-3 flex flex-col gap-2">
@@ -98,7 +155,7 @@
                   </td>
                   <td class="py-2">
                     <button class="btn-secondary text-[10px] px-2 py-1 whitespace-nowrap"
-                            :disabled="item.loading || running"
+                            :disabled="item.loading || running || periodBusy"
                             @click="fetchOne(item)">↓ Fetch</button>
                   </td>
                 </tr>
@@ -118,6 +175,7 @@ import { RouterLink } from 'vue-router'
 import { apiFetch } from '../utils/api.js'
 import LoadingSpinner from '../components/ui/LoadingSpinner.vue'
 import AlertMessage from '../components/ui/AlertMessage.vue'
+import HelpTip from '../components/HelpTip.vue'
 
 const items    = ref([])
 const loading  = ref(true)
@@ -125,6 +183,22 @@ const running  = ref(false)
 const error    = ref('')
 const progress = ref({ done: 0, total: 0, current: '' })
 
+const periodOptions = ref(null)
+const periodTicker = ref('')
+const periodStart = ref('')
+const periodEnd = ref('')
+const periodBusy = ref(false)
+const periodError = ref('')
+const periodResult = ref(null)
+
+const fictionalSets = ref([])
+const fictionalId = ref('')
+const fictionalDay = ref('')
+const fictionalValues = ref(null)
+const fictionalError = ref('')
+const fictional = computed(() => fictionalSets.value.find(item => item.id === fictionalId.value))
+const fictionalFields = computed(() => fictional.value && Object.keys(fictional.value.series_versions).length)
+const marketPercent = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 4 })
 const CATEGORY_ORDER = ['Indices US', 'Indices EU', 'Indices Asie', 'Actions US', 'Actions EU', 'Actions CH', 'Matières premières', 'Crypto']
 
 const byCategory = computed(() => {
@@ -152,7 +226,72 @@ async function loadCatalog() {
     loading.value = false
   }
 }
-onMounted(loadCatalog)
+onMounted(() => {
+  void loadCatalog()
+  void loadPeriodOptions()
+  void loadFictionalSets()
+})
+
+async function loadFictionalSets() {
+  try {
+    const response = await apiFetch('/api/admin/market-data/scenarios')
+    if (response.ok) fictionalSets.value = (await response.json()).items
+  } catch {
+    // Older backends can still show the observed market catalogue.
+  }
+}
+
+function selectFictional() {
+  fictionalDay.value = fictional.value?.start || ''
+  void loadFictionalDay()
+}
+
+async function loadFictionalDay() {
+  fictionalValues.value = null
+  fictionalError.value = ''
+  if (!fictionalFields.value || !fictionalDay.value) return
+  const selection = fictional.value
+  const day = fictionalDay.value
+  const query = new URLSearchParams({ scenario_id: selection.id, version: selection.version, day })
+  try {
+    const response = await apiFetch('/api/admin/market-data/scenarios/observations?' + query)
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.detail || 'Observations indisponibles')
+    if (fictional.value?.id === selection.id && fictionalDay.value === day) fictionalValues.value = result.values
+  } catch (failure) {
+    if (fictional.value?.id === selection.id && fictionalDay.value === day) fictionalError.value = failure.message
+  }
+}
+
+async function loadPeriodOptions() {
+  try {
+    const response = await apiFetch('/api/admin/market-data/refresh-period')
+    if (response.ok) periodOptions.value = await response.json()
+  } catch {
+    // The historical catalogue remains available on backends without this profile.
+  }
+}
+
+async function refreshPeriod() {
+  if (periodBusy.value || running.value) return
+  periodBusy.value = true
+  periodError.value = ''
+  periodResult.value = null
+  try {
+    const response = await apiFetch('/api/admin/market-data/refresh-period', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticker: periodTicker.value, start_date: periodStart.value, end_date: periodEnd.value || null }),
+    })
+    const result = await response.json()
+    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Vérifie les dates choisies.')
+    periodResult.value = result
+    await loadCatalog()
+  } catch (failure) {
+    periodError.value = failure.message
+  } finally {
+    periodBusy.value = false
+  }
+}
 
 async function fetchOne(item) {
   item.loading = true

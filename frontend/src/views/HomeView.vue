@@ -354,6 +354,13 @@
 
           <div v-else-if="selectedCategory === 'studies'" class="grid grid-cols-1 sm:grid-cols-2 gap-4 w-full max-w-xl">
 
+            <RouterLink v-if="auth.canPrice" to="/etudes/couverture"
+              class="card flex flex-col gap-3 hover:border-teal-600 hover:bg-teal-950/20
+                     hover:-translate-y-0.5 transition-all duration-200 cursor-pointer group">
+              <div class="font-bold text-slate-100 group-hover:text-teal-300">Backtest de couverture</div>
+              <p class="text-xs text-slate-500">Simulez l’émission d’un produit et comparez le P&amp;L des règles de couverture.</p>
+            </RouterLink>
+
             <!-- Étude Fama-French -->
             <RouterLink to="/amc"
               class="card flex flex-col gap-3

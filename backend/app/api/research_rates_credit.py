@@ -135,6 +135,13 @@ class ResearchReceiptRequest(ResearchResult):
     job: ResearchJob
 
 
+class ResearchScenarioReplay(FrozenModel):
+    scenario_id: Reference
+    version: Digest
+    run_id: Reference
+    evidence: tuple[ResearchReceiptRequest, ...] = Field(min_length=1, max_length=_MAX_JOBS)
+
+
 class ResearchVerification(FrozenModel):
     valid: Literal[True] = True
     run_id: Reference
@@ -333,6 +340,44 @@ def _verify_archived_job(body: ResearchReceiptRequest, current: User, session: S
     if not verify_research_receipt(body.receipt, job, body.result.model_dump(mode="json"), current.id, secret):
         _fail("RESEARCH_RECEIPT_INVALID", "Le reçu, les entrées ou le résultat Research ne concordent pas.")
     return RatesCreditJob.model_validate(job)
+
+
+@router.get("/scenarios")
+def scenarios(current: ResearchUser):
+    from ..services.common_market import configured_root, scenario_catalogue
+
+    root = configured_root()
+    if root is None:
+        return {"items": []}
+    try:
+        return {"items": scenario_catalogue(root)}
+    except (OSError, ValueError, KeyError) as exc:
+        _fail("SYNTHETIC_CATALOGUE_INVALID", str(exc))
+
+
+@router.post("/scenario-replay")
+def scenario_replay(body: ResearchScenarioReplay, current: ResearchUser, session: Database):
+    from ..core.structured_indices.rates_credit_roll import replay_roll
+    from ..services.common_market import configured_root, read_scenario
+
+    root = configured_root()
+    if root is None:
+        _fail("SYNTHETIC_CATALOGUE_UNAVAILABLE", "Le référentiel commun de recette doit être configuré.", 503)
+    try:
+        scenario = read_scenario(root, body.scenario_id, body.version)
+        if not scenario["runnable"] or "plan" not in scenario:
+            raise ValueError("Ce jeu contient des séries de marché. Choisissez un scénario avec plan de backtest.")
+        evidence = {}
+        for record in body.evidence:
+            _verify_archived_job(record, current, session)
+            receipt = record.receipt
+            if receipt.run_id != body.run_id or receipt.job_id in evidence:
+                raise ValueError("Reçu étranger ou dupliqué dans le backtest fictif.")
+            evidence[receipt.job_id] = record.model_dump(mode="json", exclude={"job"})
+        plan = {**scenario["plan"], "run_id": body.run_id}
+        return replay_roll(plan, evidence)
+    except (OSError, ValueError, KeyError) as exc:
+        _raise_known(ValueError(str(exc)))
 
 
 @router.post("/verify-receipt")

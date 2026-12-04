@@ -331,9 +331,11 @@ def launch_script(tmp_path, monkeypatch):
     # The checkout sits one level down, so its structura-react sibling belongs
     # to this test alone and never to the real clone next to the repository.
     from pathlib import Path
+    from contextlib import nullcontext
+    from scripts import launcher_sessions
     root = Path(__file__).resolve().parents[2]
     sys.path.insert(0,str(root / "backend"))
-    from app.hybrid import launcher as entry_launcher
+    from app.hybrid import launcher_window as entry_launcher
     script = _load_script(root / "scripts" / "launch_structura.py", "structura_launch_under_test")
     venv = tmp_path / "structura" / ".venv"
     (venv / "Scripts").mkdir(parents=True)
@@ -341,7 +343,11 @@ def launch_script(tmp_path, monkeypatch):
     monkeypatch.setattr(script,"ROOT",tmp_path / "structura")
     monkeypatch.setattr(sys,"argv",[str(root / "scripts" / "launch_structura.py")])
     opened, spawned, directories = [], [], []
-    monkeypatch.setattr(entry_launcher,"main",lambda:opened.append(True))
+    mark = lambda root: None
+    monkeypatch.setitem(sys.modules, "launcher_sessions", launcher_sessions)
+    monkeypatch.setattr(launcher_sessions, "shared_window", lambda entry: nullcontext(mark))
+    monkeypatch.setattr(entry_launcher, "main", lambda sessions, selected, mark_window, *, update_on_open:
+                        opened.append((selected, sessions.react_entry, update_on_open)))
     def popen(args, **kw):
         spawned.append(args)
         directories.append(kw.get("cwd"))
@@ -361,7 +367,7 @@ def test_launcher_script_opens_menu_inside_project_python(launch_script, monkeyp
     script, venv, opened, spawned, _ = launch_script
     monkeypatch.setattr(sys,"prefix",str(venv))
     script.main()
-    assert opened == [True] and spawned == []
+    assert opened == [("vue", None, False)] and spawned == []
 
 
 def test_launcher_script_relaunches_itself_with_project_python(launch_script, tmp_path, monkeypatch):
@@ -381,30 +387,31 @@ def test_launcher_script_refuses_without_project_python(launch_script):
 
 
 @pytest.mark.parametrize("inside_project_python", [True, False])
-def test_shortcut_offers_the_version_chooser_when_react_sits_next_to_the_checkout(
+def test_shortcut_uses_one_window_when_react_sits_next_to_the_checkout(
         launch_script, react_chooser, tmp_path, monkeypatch, inside_project_python):
     script, venv, opened, spawned, directories = launch_script
     monkeypatch.setattr(sys,"prefix",str(venv if inside_project_python else tmp_path / "another-python"))
     script.main()
-    # The React checkout has no interpreter: the chooser runs on this one,
-    # from its own directory, exactly as its lancer_structura.vbs does.
-    assert opened == []
-    assert spawned == [[str(venv / "Scripts" / "python.exe"), "-B", str(react_chooser)]]
-    assert directories == [tmp_path / "structura-react"]
+    if inside_project_python:
+        assert opened == [("react", react_chooser, False)]
+        assert spawned == []
+    else:
+        assert opened == []
+        assert spawned == [[str(venv / "Scripts" / "python.exe"), str(Path(script.__file__).resolve())]]
+        assert directories == [None]
 
 
-def test_vue_flag_opens_the_vue_menu_even_beside_the_chooser(launch_script, react_chooser, monkeypatch):
+def test_vue_flag_preselects_vue_in_the_shared_window(launch_script, react_chooser, monkeypatch):
     script, venv, opened, spawned, _ = launch_script
     monkeypatch.setattr(sys,"prefix",str(venv))
     script.main(["--vue"])
-    assert opened == [True] and spawned == []
+    assert opened == [("vue", react_chooser, False)] and spawned == []
 
 
 def test_vue_flag_survives_the_relaunch_with_project_python(launch_script, react_chooser, tmp_path, monkeypatch):
     script, venv, opened, spawned, _ = launch_script
     monkeypatch.setattr(sys,"prefix",str(tmp_path / "another-python"))
     script.main(["--vue"])
-    # Without the flag the relaunched script would offer the chooser again.
     assert opened == []
     assert spawned == [[str(venv / "Scripts" / "python.exe"), str(Path(script.__file__).resolve()), "--vue"]]
 
@@ -414,7 +421,7 @@ def test_menu_that_cannot_import_says_so_instead_of_vanishing(launch_script, mon
     # before any window: pythonw showed nothing at all.
     script, venv, opened, spawned, _ = launch_script
     monkeypatch.setattr(sys,"prefix",str(venv))
-    monkeypatch.setitem(sys.modules,"app.hybrid.launcher",None)
+    monkeypatch.setitem(sys.modules,"app.hybrid.launcher_window",None)
     shown = []
     monkeypatch.setattr(script,"show_error",shown.append)
     with pytest.raises(ImportError):
@@ -423,16 +430,108 @@ def test_menu_that_cannot_import_says_so_instead_of_vanishing(launch_script, mon
     assert "pip install --require-hashes -r requirements.lock.txt" in shown[0]
 
 
-def test_vue_shortcut_called_by_the_react_chooser_cannot_loop_back_to_it():
-    # structura-react's "Ouvrir Vue" runs lancer_structura.vbs: it must open the
-    # Vue menu itself, from its own folder, while the .bat stays the entry point.
+def test_vbs_and_batch_open_the_shared_launcher_by_default():
     root = Path(__file__).resolve().parents[2]
     shortcut = (root / "lancer_structura.vbs").read_text(encoding="ascii")
     code = "\n".join(line for line in shortcut.splitlines() if not line.lstrip().startswith("'"))
     assert r'".venv\Scripts\pythonw.exe"' in code and r'"scripts\launch_structura.py"' in code
-    assert '" --vue"' in code and ".bat" not in code
+    assert "--vue" not in code and ".bat" not in code
     assert "C:\\Users" not in code
     assert "--vue" not in (root / "lancer_structura.bat").read_text(encoding="ascii")
+
+
+def test_existing_react_update_shortcut_starts_in_the_same_window(launch_script, react_chooser, monkeypatch):
+    script, venv, opened, spawned, _ = launch_script
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    script.main(["--update-react-ui"])
+    assert opened == [("react", react_chooser, True)] and not spawned
+
+
+def test_version_sessions_defer_controllers_and_keep_shutdown_separate(monkeypatch, tmp_path):
+    from scripts import launcher_sessions
+    from app.hybrid import launcher as entry_launcher
+
+    vue = Mock()
+    create_vue = Mock(return_value=vue)
+    monkeypatch.setattr(entry_launcher, "Launcher", create_vue)
+    sessions = launcher_sessions.VersionSessions(tmp_path / "entry.py", tmp_path / "react.py")
+    react = Mock()
+    monkeypatch.setattr(sessions, "react", react)
+    progress = Mock()
+
+    create_vue.assert_not_called()
+    react.run.assert_not_called()
+    sessions.operate("react", "status", None, progress)
+    sessions.operate("react", "update", None, progress)
+    react.close.assert_called_once_with()
+    react.close.reset_mock()
+    sessions.operate("react", "admin", None, progress)
+    sessions.operate("react", "update", None, progress)
+    react.close.assert_not_called()
+    create_vue.assert_not_called()
+    sessions.operate("vue", "organization", "ubs", progress)
+    create_vue.assert_called_once_with(parallel_admin_start=True)
+    vue.launch.assert_called_once_with("organization", "ubs")
+    assert sessions.started == {"react", "vue"}
+
+    sessions.operate(None, "close", None, progress)
+    react.run.assert_called_with("stop", None, progress)
+    react.close.assert_called()
+    vue.stop.assert_not_called()
+
+
+def test_react_worker_verifies_once_on_the_first_launch_and_again_before_the_next(monkeypatch, tmp_path):
+    import io
+    import json
+    from types import SimpleNamespace
+    from scripts import launcher_sessions
+
+    (tmp_path / "application.txt").write_text("react-staged", encoding="utf-8")
+    session = Mock()
+    session.launch.return_value = {"url": "http://127.0.0.1:18108/"}
+    controller = Mock(return_value=(object(), None))
+    verify = Mock(return_value=SimpleNamespace(name="react-staged"))
+    monkeypatch.setitem(sys.modules, "launch_versions", SimpleNamespace(
+        STATE=tmp_path, UPDATE_PENDING="Paquet modifié", ReactSession=Mock(return_value=session),
+        ReactUpdateRequired=RuntimeError, prepared_application=verify, react_controller=controller,
+        update_react=Mock(),
+    ))
+    monkeypatch.setitem(sys.modules, "react_chrome", SimpleNamespace(open_chrome_tab=Mock()))
+    monkeypatch.setitem(sys.modules, "react_windows_job", SimpleNamespace(attach_launcher_job=Mock()))
+    commands = io.StringIO('["admin",null]\n["simulation",null]\n')
+    replies = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", commands)
+    monkeypatch.setattr(sys, "stdout", replies)
+    launcher_sessions.run_react_worker(tmp_path / "entry.py")
+    assert [json.loads(line)[0] for line in replies.getvalue().splitlines()] == ["done", "done"]
+    controller.assert_called_once()
+    verify.assert_called_once_with(tmp_path)
+    assert session.launch.call_count == 2
+
+
+def test_admin_pricing_warmup_is_queued_only_after_successful_login(monkeypatch):
+    from fastapi import BackgroundTasks, HTTPException
+    from backend.app.api.auth import development_admin_session
+    from backend.app.core.compute import interactive
+    from backend.app.hybrid import admin_workbench
+
+    monkeypatch.setenv("STRUCTURA_BOOTSTRAP_PROFILE", "admin_workbench")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    warm = Mock()
+    monkeypatch.setattr(interactive, "warm_runner", warm)
+    login = Mock(side_effect=HTTPException(403))
+    monkeypatch.setattr(admin_workbench, "login", login)
+
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException):
+        development_admin_session(Mock(), tasks)
+    assert not tasks.tasks
+
+    login.side_effect = None
+    login.return_value = {"token_type": "bearer"}
+    assert development_admin_session(Mock(), tasks) == {"token_type": "bearer"}
+    assert [task.func for task in tasks.tasks] == [warm]
+    warm.assert_not_called()
 
 
 def test_full_admin_has_its_own_manifest_and_separate_data_directory(menu):

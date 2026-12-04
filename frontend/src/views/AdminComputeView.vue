@@ -6,8 +6,7 @@
         <div>
           <h1 class="page-title">Files de calcul</h1>
           <p class="page-subtitle">
-            Études VaR et batches de repricing, tous comptes confondus — le worker
-            (<code>run_compute_worker.py</code>) doit tourner pour qu'un batch avance.
+            Études VaR prises en charge automatiquement et autres lots suivis par le worker dédié, tous comptes confondus.
           </p>
         </div>
         <div class="page-actions">

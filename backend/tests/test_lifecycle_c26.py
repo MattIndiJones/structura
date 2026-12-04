@@ -53,6 +53,34 @@ def prices(monkeypatch, values, **metadata):
         dict(dates=DATES,prices=values,**metadata))
 
 
+def test_booking_list_shows_frozen_coupon_and_first_fixing_due(book, monkeypatch):
+    session, user = book
+    deal = contract(book, count=1)
+    deal.product_type = "phoenix_memoire"
+    deal.script_snapshot = "PARAM COUPON = 2%\nPARAM M_CPN_BAR = 70%\nAT MATURITY:\n  PAY COUPON"
+    deal.market_snapshot_json = json.dumps({"user_params": {"COUPON": .035}})
+    session.add(deal)
+    for day, status, fixing_status in [
+        ("2026-10-15", "annulé", "MISSING"),
+        ("2026-10-17", "observé", "APPLIED"),
+        ("2026-10-19", "observé", "CONTESTED"),
+        ("2026-10-20", "futur", "EXPECTED"),
+        ("2026-10-21", "futur", "EXPECTED"),
+    ]:
+        session.add(DealEvent(deal_id=deal.id, event_date=day, t_years=1,
+                             status=status, fixing_status=fixing_status))
+    session.commit()
+    patch_deals(monkeypatch, "business_today", lambda: TODAY)
+
+    from backend.app.api.responses import DealRow
+    [row] = deals_api.list_deals(user, session)
+    DealRow.model_validate(row)
+    assert row["pending_fixing_date"] == "2026-10-19"
+    assert row["autocall_coupons"] == [
+        {"name": "COUPON", "value": .035, "is_pct": True, "desc": ""}
+    ]
+
+
 def test_missing_first_underlying_never_becomes_second(book,monkeypatch):
     deal=contract(book)
     prices(monkeypatch,{"TK2":[100,80,90]})

@@ -48,6 +48,7 @@ from .api.documents import router as documents_router
 from .api.amc import router as amc_router
 from .api.amc_prices import router as amc_prices_router
 from .api.amc_studies import router as amc_studies_router
+from .api.hedge_studies import router as hedge_studies_router
 from .api.fifo import router as fifo_router
 from .api.rfq import router as rfq_router
 from .api.rfq_desks import router as rfq_desks_router
@@ -60,6 +61,7 @@ from .api.alerts import router as alerts_router
 from .api.compute import router as compute_router
 from .api.structured_indices import router as structured_indices_router
 from .api.research_rates_credit import router as research_rates_credit_router
+from .api.research_rates_credit_long import router as research_rates_credit_long_router
 from .api.var import router as var_router
 from .api.products import router as products_router
 from .api.rates_pricer import router as rates_pricer_router
@@ -144,13 +146,17 @@ def on_startup():
         app.state.consultation_lease = CampaignLease(Path(directory))
         return
     from .services.optimizer_research import recover
+    from .services import hedge_studies
     from .db.database import engine
     recover(engine)
-    if not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("STRUCTURA_WORKSHOP_CHILD") != "1":
-        # Warm the pricing workers now: a cold one spends seconds importing
-        # the application before its first price (P1-4).
-        from .core.compute.interactive import get_runner
-        get_runner().start()
+    hedge_studies.recover(engine)
+    from .core.compute.var_worker import VarWorker
+    app.state.var_worker = VarWorker(engine)
+    app.state.var_worker.resume()
+    if (not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("STRUCTURA_WORKSHOP_CHILD") != "1"
+            and os.getenv("STRUCTURA_BOOTSTRAP_PROFILE") != "admin_workbench"):
+        from .core.compute.interactive import warm_runner
+        warm_runner()
 
 
 @app.on_event("shutdown")
@@ -160,8 +166,13 @@ async def stop_optimizer_researches():
         if lease:
             lease.close()
         return
+    var_worker = getattr(app.state, "var_worker", None)
+    if var_worker is not None:
+        await asyncio.to_thread(var_worker.close)
     from .services.optimizer_research import shutdown
     await asyncio.to_thread(shutdown)
+    from .services import hedge_studies
+    await asyncio.to_thread(hedge_studies.shutdown)
     from .core.compute.interactive import shutdown_runner
     await asyncio.to_thread(shutdown_runner)
     from .services.agent_workshop.engine import manager
@@ -221,6 +232,7 @@ app.include_router(documents_router)
 app.include_router(amc_router)
 app.include_router(amc_prices_router)
 app.include_router(amc_studies_router)
+app.include_router(hedge_studies_router)
 app.include_router(fifo_router)
 app.include_router(rfq_router)
 app.include_router(rfq_desks_router)
@@ -233,6 +245,7 @@ app.include_router(alerts_router)
 app.include_router(compute_router)
 app.include_router(structured_indices_router)
 app.include_router(research_rates_credit_router)
+app.include_router(research_rates_credit_long_router)
 app.include_router(var_router)
 app.include_router(rates_pricer_router)
 app.include_router(credit_pricer_router)

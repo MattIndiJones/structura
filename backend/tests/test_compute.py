@@ -15,12 +15,14 @@ import pytest
 from sqlmodel import SQLModel, Session, create_engine, select
 
 from backend.app.core.compute import executor
+from backend.app.core.compute.batch_worker import VAR_JOB_KIND
 from backend.app.core.compute.executor import run_batch
 from backend.app.core.compute.pricers.payscript import price_payscript_job
 from backend.app.core.compute.queue_store import (
     enqueue_batch, claim_next_batch, pending_jobs, record_job_result, finalize_batch,
-    cancel_batch, relaunch_batch, delete_batch,
+    cancel_batch, relaunch_batch, delete_batch, release_batch,
 )
+from backend.app.core.compute.var_worker import VarWorker
 from backend.app.db import trading_models  # noqa: F401 — registers RFQ foreign-key targets
 from backend.app.db.models import ComputeBatch, ComputeJob, User
 from backend.app.core.payscript.parser import parse_script
@@ -105,9 +107,9 @@ def test_run_batch_refills_the_same_process_pool_and_reports_each_job(monkeypatc
     real_pool = executor.ProcessPoolExecutor
     pool_sizes = []
 
-    def new_pool(*, max_workers):
+    def new_pool(*, max_workers, mp_context):
         pool_sizes.append(max_workers)
-        return real_pool(max_workers=max_workers)
+        return real_pool(max_workers=max_workers, mp_context=mp_context)
 
     monkeypatch.setattr(executor, "ProcessPoolExecutor", new_pool)
     initial = [(0, _payload()), (1, {}), (2, _payload()), (3, _payload())]
@@ -144,6 +146,49 @@ def _make_user(s: Session) -> User:
     u = User(username="t", email="t@t.local", password_hash="x")
     s.add(u); s.commit(); s.refresh(u)
     return u
+
+
+def test_var_worker_resumes_unfinished_jobs_without_claiming_unrelated_batches(tmp_path):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'var.db').as_posix()}")
+    SQLModel.metadata.create_all(engine)
+    settlement = {"settlement_claim": True, "amount": 1.0, "r": 0.02,
+                  "valuation_date": "2026-01-01", "payment_date": "2026-01-02"}
+    with Session(engine) as session:
+        user = _make_user(session)
+        other_id = enqueue_batch(session, user.id, "payscript_reprice", "Autre lot", [_payload()]).id
+        var_id = enqueue_batch(session, user.id, VAR_JOB_KIND, "VaR à reprendre", [settlement] * 3).id
+        claimed = claim_next_batch(session, "interrupted", kind=VAR_JOB_KIND)
+        assert claimed.id == var_id
+        token = claimed.lease_token
+        first, second = pending_jobs(session, var_id, limit=2, lease_token=token)
+        assert record_job_result(session, first.id, True, {"price": 0.99}, None, lease_token=token)
+        release_batch(session, var_id, token)
+        session.expire_all()
+        assert session.get(ComputeBatch, var_id).status == "queued"
+        assert session.get(ComputeJob, second.id).status == "queued"
+        assert not record_job_result(session, second.id, True, {"price": 0.25}, None, lease_token=token)
+
+    worker = VarWorker(engine)
+    try:
+        worker.resume()
+        worker.wake()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with Session(engine) as session:
+                status = session.get(ComputeBatch, var_id).status
+            if status not in {"queued", "running"}:
+                break
+            time.sleep(0.05)
+        with Session(engine) as session:
+            batch = session.get(ComputeBatch, var_id)
+            assert (batch.status, batch.completed_jobs, batch.failed_jobs) == ("completed", 3, 0)
+            jobs = session.exec(select(ComputeJob).where(ComputeJob.batch_id == var_id)
+                                .order_by(ComputeJob.job_index)).all()
+            assert [job.attempt for job in jobs] == [1, 2, 1]
+            assert session.get(ComputeBatch, other_id).status == "queued"
+    finally:
+        worker.close()
+        engine.dispose()
 
 
 def test_enqueue_then_claim_then_complete():

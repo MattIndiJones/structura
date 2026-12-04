@@ -114,6 +114,33 @@ def test_a_worker_that_dies_fails_its_job_and_is_replaced(runner):
     assert runner.wait(after["job_id"], 7, timeout=60)["status"] == "done"
 
 
+def test_a_worker_stalled_before_readiness_is_replaced(monkeypatch, tmp_path):
+    marker = tmp_path / "first-worker"
+    monkeypatch.setenv("STRUCTURA_TEST_WORKER_STARTED", str(marker))
+    monkeypatch.setattr(interactive, "_worker_main", pricing_job_targets.stall_first_worker)
+    runner = _runner(workers=1, startup_timeout=2)
+    try:
+        job = runner.submit("echo", "après remplacement", user_id=7)
+        state = runner.wait(job["job_id"], 7, timeout=12)
+        assert state["status"] == "done"
+        assert state["result"]["request"] == "après remplacement"
+        assert marker.exists()
+    finally:
+        runner.shutdown()
+
+
+def test_no_ready_worker_ends_the_queue_with_an_error(monkeypatch):
+    monkeypatch.setattr(interactive, "_worker_main", pricing_job_targets.stall_worker)
+    runner = _runner(workers=1, startup_timeout=0.5)
+    try:
+        job = runner.submit("echo", None, user_id=7)
+        state = runner.wait(job["job_id"], 7, timeout=6)
+        assert (state["status"], state["status_code"]) == ("failed", 503)
+        assert "n’ont pas démarré" in state["detail"]
+    finally:
+        runner.shutdown()
+
+
 def test_jobs_wait_for_a_free_worker_and_a_queued_job_can_be_cancelled():
     runner = _runner(workers=1)
     try:
@@ -164,6 +191,7 @@ def test_the_queued_price_is_the_synchronous_price():
     finally:
         runner.shutdown()
     assert state["status"] == "done", state
+    assert state["phase"] == "pricing"
     direct = price_endpoint(request)
     assert state["result"]["price"] == pytest.approx(direct.price, abs=1e-12)
     assert state["result"]["ic95"] == pytest.approx(list(direct.ic95), abs=1e-12)

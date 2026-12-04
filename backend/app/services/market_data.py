@@ -11,15 +11,13 @@ import pandas as pd
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 from ..core import market_storage
+from ..core import yahoo_feed as yf
 from ..core.venue_closures import venue_calendar
 
 logger = logging.getLogger(__name__)
 
-try:
-    import yfinance as yf
-    _HAS_YF = True
-except ImportError:
-    _HAS_YF = False
+_HAS_YF = yf.AVAILABLE
+if not _HAS_YF:
     logger.warning("yfinance not installed — pip install yfinance")
 
 
@@ -85,10 +83,10 @@ def load_session_calibration_history(tickers: list[str], start: str, asof: date,
                                **({"provider": provider} if provider else {}), raw_history=True)
     if history.get("error"):
         return history
-    return qualify_calibration_sessions(history, tickers, asof, venue_loader=_calibration_venue)
+    return qualify_calibration_sessions(history, tickers, asof, venue_loader=calibration_venue_reference)
 
 
-def _calibration_venue(ticker: str) -> dict:
+def calibration_venue_reference(ticker: str) -> dict:
     """Source an unknown listing venue; never infer its exchange from currency."""
     if not _HAS_YF:
         return {}
@@ -195,6 +193,14 @@ def load_hist_prices(tickers: list[str], start: str | None, end: Optional[str] =
     from ..core import market_storage, market_policy
     from ..runtime import business_today
     from .scenario_market import configured_path
+    from .common_market import configured_root as common_root, history as common_history
+    if (root := common_root()) and not configured_path():
+        start = start or "1900-01-01"
+        try:
+            return common_history(root, tickers, start, end or business_today().isoformat(),
+                                  adjusted, raw_history, allow_partial)
+        except (OSError, ValueError, KeyError) as exc:
+            return {"error": str(exc), "provider": "QISTRA_COMMON_MARKET"}
     build = lambda: _load_hist_prices_uncached(tickers, start, end, adjusted, provider, allow_partial,
                                               **({"raw_history": True} if raw_history else {}),
                                               **({"full_history": True} if full_history else {}))
@@ -346,6 +352,42 @@ def _load_hist_prices_uncached(tickers, start, end, adjusted, provider, allow_pa
     return payload
 
 
+def load_yahoo_cash_dividends(ticker: str, start: date, end: date, *, expected_currency: str | None = None) -> dict:
+    """Cash detachments in the same quote units as the Yahoo unadjusted close."""
+    from .scenario_market import configured_path
+
+    if configured_path():
+        raise ValueError("Dividendes Yahoo indisponibles pour une série de simulation.")
+    if not _HAS_YF:
+        raise ValueError("Fournisseur Yahoo indisponible.")
+    try:
+        instrument = yf.Ticker(ticker)
+        history = instrument.history(start=start.isoformat(), end=(end + timedelta(days=1)).isoformat(),
+                                     auto_adjust=False, actions=True, raise_errors=True)
+        if history.empty or "Dividends" not in history or "Close" not in history or not history["Close"].gt(0).any():
+            raise ValueError("Historique Yahoo des détachements indisponible.")
+        currency = (instrument.get_history_metadata() or {}).get("currency")
+        if expected_currency and currency and expected_currency.upper() != currency.upper():
+            raise ValueError("Devise du dividende Yahoo incompatible avec la cotation du sous-jacent.")
+        rows = []
+        seen = set()
+        for timestamp, amount in history["Dividends"].items():
+            day = timestamp.date()
+            if not start <= day <= end or amount == 0.:
+                continue
+            if not math.isfinite(amount) or amount < 0. or day in seen:
+                raise ValueError("Détachement Yahoo ambigu ou invalide.")
+            seen.add(day)
+            rows.append({"ticker": ticker, "ex_date": day.isoformat(), "amount": float(amount)})
+    except ValueError:
+        raise
+    except Exception as exc:
+        logger.warning("Détachements Yahoo indisponibles pour %s: %s", ticker, type(exc).__name__)
+        raise ValueError("Historique Yahoo des détachements indisponible.") from exc
+    return {"provider": "YAHOO_FINANCE", "currency": currency, "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "rows": sorted(rows, key=lambda row: row["ex_date"])}
+
+
 def load_yahoo_reference_closes(
     tickers: list[str], start: str, end: Optional[str] = None,
 ) -> dict:
@@ -389,7 +431,7 @@ def load_yahoo_reference_closes(
                     cached = json.loads(market_storage.current_path(cache_path).read_text(encoding="utf-8"))
                     local = {d: v for d, v in cached["series"].items() if start <= d <= last_day.isoformat()}
                     if (local and cached["requested_start"] <= start
-                            and qualify_close(last_day.isoformat(), cached["source"])["qualified"]
+                            and qualify_close(last_day.isoformat(), cached["source"], ticker=ticker)["qualified"]
                             and freshness(max(local), last_day, "history",
                                           venue_calendar(ticker, cached["source"]))["qualified"]):
                         series[ticker], splits[ticker] = local, cached["splits"]
@@ -574,6 +616,7 @@ def dividend_profile(ticker: str, asof: Optional[str] = None,
     try:
         from ..runtime import business_today
         from ..core.market_policy import freshness
+        from .common_market import configured_root
         from .market_history import local_profile, store_profile, store_history, local_history
         fin = date.fromisoformat(asof) if asof else business_today()
         if not math.isfinite(window_years) or window_years <= 0:
@@ -602,6 +645,8 @@ def dividend_profile(ticker: str, asof: Optional[str] = None,
                 if (not local.empty and source.get('requested_start', marge) <= marge
                         and freshness(local.index[-1].date(), fin, 'history', venue_calendar(symbole, source))['qualified']):
                     return local.to_frame('Close'), False
+            if configured_root():
+                return pd.DataFrame(), False
             return instrument.history(start=marge, end=borne, auto_adjust=adjusted), True
         nu, fetched_raw = observations(False)
         ajuste, fetched_adjusted = observations(True)

@@ -43,6 +43,13 @@ def calibration_history_start(asof: date, window_days: int = 252) -> date:
     return asof - timedelta(days=max(365, int(window_days) * 2))
 
 
+def rms_volatility(log_returns, ticker: str) -> float:
+    sigma = math.sqrt(252.0 * float(np.mean(log_returns ** 2)))
+    if sigma < 1e-6:
+        raise ValueError(f"Série plate pour {ticker} — vol réalisée nulle, calibration impossible")
+    return sigma
+
+
 def realized_market(prices: dict, tickers: list[str], window_days: int = 252) -> dict:
     """Annualized realized vols and correlation matrix from daily closes.
 
@@ -76,12 +83,7 @@ def realized_market(prices: dict, tickers: list[str], window_days: int = 252) ->
     rets = rets[:, -window_days:]
     m = rets.shape[1]
 
-    sigma: dict[str, float] = {}
-    for tk, r in zip(tickers, rets):
-        s = math.sqrt(252.0 * float(np.mean(r ** 2)))
-        if s < 1e-6:
-            raise ValueError(f"Série plate pour {tk} — vol réalisée nulle, calibration impossible")
-        sigma[tk] = s
+    sigma = {tk: rms_volatility(r, tk) for tk, r in zip(tickers, rets)}
 
     n = len(tickers)
     if n == 1:

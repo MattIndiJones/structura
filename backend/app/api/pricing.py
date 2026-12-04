@@ -25,6 +25,7 @@ from ..core.payscript.engine import (
     run_mark_to_future, run_mtf_drilldown, MTF_MAX_BATCH, mtf_date_grid, mtf_simulation_axis,
 )
 from ..services.market_data import load_hist_prices
+from ..core.compute.pricing_progress import report_pricing_progress
 from ..core.calendars import UnsupportedCurrency
 from ..core.compute_budget import (
     ABSOLUTE_WORK_LIMIT, WORKER_MEMORY_LIMIT_BYTES, estimate_mc,
@@ -121,14 +122,18 @@ def price_endpoint(req: PricingRequest):
     # L'axe du temps s'ancre sur la date de strike : c'est là que le niveau
     # initial est constaté, donc là que la diffusion démarre. Sans elle, on
     # retombe sur `anchor` — la value date, comme avant.
+    report_pricing_progress("preparing")
     try:
+        from ..services.common_market import resolve_pricing_spots
+
+        resolve_pricing_spots(req)
         origin = analysis_origin(req)
         compiled = parse_script(req.script)
         # Meme resolveur que toutes les analytiques : c'est ce qui garantit que
         # le profil, les probas ou la grille decrivent le produit qu'on price.
         compiled = resolve_analysis_constats(compiled, req)
-    except (ValueError, UnsupportedCurrency) as e:
-        raise HTTPException(status_code=422, detail=str(e))
+    except (OSError, ValueError, KeyError, UnsupportedCurrency) as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
 
     if not compiled.events:
         raise HTTPException(status_code=422, detail="Aucun événement AT défini dans le script.")
@@ -180,10 +185,12 @@ def price_endpoint(req: PricingRequest):
                 estimated_peak_bytes=max(calculation_budget.estimated_peak_bytes, 96 * TRAINING_PATHS))
         ensure_budget(calculation_budget)
         valuation_context = valuation_context_from_request(req, compiled)
+        report_pricing_progress("lsv_pricing" if req.model == "lsv" else "pricing")
         result = run_valuation(compiled, valuation_context)
 
         greeks: dict = {}
         if req.compute_greeks and req.selected_greeks:
+            report_pricing_progress("greeks")
             greeks = compute_greeks(
                 compiled, uls, corr, req.r, T_eff,
                 req.N, req.model, req.seed, req.user_params,

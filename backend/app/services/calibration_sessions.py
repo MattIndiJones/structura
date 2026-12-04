@@ -9,6 +9,26 @@ from ..core.fixing_finality import VENUES, session_calendar
 from ..core.venue_closures import venue_calendar
 
 
+def calibration_calendar(ticker, source, venue_loader):
+    name = venue_calendar(ticker, source)
+    if not name and venue_loader is not None:
+        reference = venue_loader(ticker)
+        name = VENUES.get(reference.get('exchange'))
+        if name:
+            source.update(reference, calendar_reference_provider='YAHOO_FINANCE')
+    if not name:
+        raise ValueError(f'{ticker} : place de cotation inconnue ; précisez ses hypothèses dans le Pricer.')
+    return name
+
+
+def calibration_session_days(name, first, last):
+    for year in range(first.year, last.year + 1):
+        lower, upper = max(first, date(year, 1, 1)), min(last, date(year, 12, 31))
+        calendar = session_calendar(name, year)
+        for day in calendar.sessions_in_range(lower.isoformat(), upper.isoformat()):
+            yield day, calendar
+
+
 def qualify_calibration_sessions(history, tickers, asof, *, venue_loader=None):
     """Require complete known sessions from each security's first actual quote."""
     from ..runtime import business_now
@@ -20,27 +40,17 @@ def qualify_calibration_sessions(history, tickers, asof, *, venue_loader=None):
     sources = {tk: dict(source) for tk, source in history.get('sources', {}).items()}
     for ticker in tickers:
         source = sources.setdefault(ticker, {})
-        name = venue_calendar(ticker, source)
-        if not name and venue_loader is not None:
-            reference = venue_loader(ticker)
-            name = VENUES.get(reference.get('exchange'))
-            if name:
-                source.update(reference, calendar_reference_provider='YAHOO_FINANCE')
-        if not name:
-            raise ValueError(f'{ticker} : place de cotation inconnue ; précisez ses hypothèses dans le Pricer.')
+        name = calibration_calendar(ticker, source, venue_loader)
         actual = set(history.get('observation_dates', {}).get(ticker, history['dates']))
         first = date.fromisoformat(min(actual))
         expected, pending = set(), set()
-        for year in range(first.year, asof.year+1):
-            lower, upper = max(first, date(year, 1, 1)), min(asof, date(year, 12, 31))
-            calendar = session_calendar(name, year)
-            for day in calendar.sessions_in_range(lower.isoformat(), upper.isoformat()):
-                session_date = day.date()
-                if (session_date == asof == clock.astimezone(calendar.tz).date()
-                        and clock < calendar.session_close(day).to_pydatetime()):
-                    pending.add(session_date.isoformat())
-                else:
-                    expected.add(session_date.isoformat())
+        for day, calendar in calibration_session_days(name, first, asof):
+            session_date = day.date()
+            if (session_date == asof == clock.astimezone(calendar.tz).date()
+                    and clock < calendar.session_close(day).to_pydatetime()):
+                pending.add(session_date.isoformat())
+            else:
+                expected.add(session_date.isoformat())
         missing = sorted(expected-actual)
         if missing:
             raise ValueError(f'{ticker} : {len(missing)} clôture(s) manquante(s) sur une séance ouverte '

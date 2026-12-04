@@ -1,17 +1,9 @@
-"""Open Structura's desktop launcher with the project's interpreter.
-
-Without arguments (Start menu shortcut, lancer_structura.bat, backend/run.py),
-the version chooser of the sibling structura-react checkout opens when it is
-present, offering the Vue and React versions. ``--vue`` opens the Vue menu
-directly: lancer_structura.vbs passes it, and the chooser's "Ouvrir Vue" runs
-that script, so choosing Vue never loops back to the chooser.
-"""
+"""Open the shared Structura desktop window with the project's interpreter."""
 from pathlib import Path
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VUE_ONLY = "--vue"
 STALE_ENVIRONMENT = ("Le menu Structura ne peut pas démarrer : {error}.\n\n"
                      "Le dossier .venv ne correspond plus aux dépendances du dépôt, "
                      "par exemple après un git pull. Depuis la racine de Structura :\n\n"
@@ -33,32 +25,44 @@ def version_chooser():
 
 
 def main(argv=None):
-    vue_only = VUE_ONLY in (sys.argv[1:] if argv is None else argv)
+    args = sys.argv[1:] if argv is None else argv
+    entry = Path(__file__).resolve()
+    sys.path.insert(0, str(entry.parent))
+    from launcher_sessions import VersionSessions, run_react_worker, shared_window
+
+    react_entry = version_chooser()
+    react_entry = react_entry if react_entry.is_file() else None
+    if args == ["--react-worker"]:
+        if react_entry is None:
+            raise RuntimeError("Le lanceur React est introuvable.")
+        return run_react_worker(react_entry)
+
     project_python = ROOT / ".venv" / "Scripts" / "pythonw.exe"
     if not project_python.exists():
         project_python = ROOT / ".venv" / "Scripts" / "python.exe"
     if not project_python.exists():
         raise RuntimeError("Python du projet introuvable ; vérifiez le dossier .venv.")
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    chooser = version_chooser()
-    if not vue_only and chooser.is_file():
-        # structura-react has no interpreter of its own: its shortcut runs this one.
-        subprocess.Popen([str(project_python), "-B", str(chooser)], cwd=chooser.parents[1],
-                         creationflags=no_window)
-        return
     if Path(sys.prefix).resolve() != (ROOT / ".venv").resolve():
         # Do not replace or close an IDE's Python kernel when launched there.
-        subprocess.Popen([str(project_python), str(Path(__file__).resolve()), *([VUE_ONLY] if vue_only else [])],
+        subprocess.Popen([str(project_python), str(entry), *args],
                          creationflags=no_window)
         return
     sys.path.insert(0, str(ROOT / "backend"))
     try:
-        from app.hybrid.launcher import main as open_menu
+        from app.hybrid.launcher_window import main as open_menu
     except ImportError as exc:
         # Under pythonw a failed import shows nothing: say so, then fail as before.
         show_error(STALE_ENVIRONMENT.format(error=exc))
         raise
-    open_menu()
+    try:
+        with shared_window(react_entry) as mark_window:
+            if mark_window is not None:
+                selected = "react" if react_entry and "--vue" not in args else "vue"
+                open_menu(VersionSessions(entry, react_entry), selected, mark_window,
+                          update_on_open=selected == "react" and "--update-react-ui" in args)
+    except (OSError, RuntimeError) as exc:
+        show_error(str(exc))
 
 
 if __name__ == "__main__":

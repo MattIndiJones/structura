@@ -21,6 +21,7 @@ from ..core.schemas import (BacktestCompareRequest, BacktestRequest, GridRequest
                             MtfComparisonRequest, MtfRequest, PathsRequest, PricingRequest, ProbaRequest, ProfileRequest, ScenarioRequest,
                             SolverRequest)
 from ..db.models import User
+from ..services.common_market import resolve_pricing_spots
 from .auth import get_current_pricer
 from .inlife import ImpliedFundingRequest, InLifePricingRequest
 from .contracts import ContractRoute, returns
@@ -40,6 +41,10 @@ def _submit(kind, request, current):
 
 @router.post("/price", status_code=202, responses=returns(PricingJob, status_code=202))
 def submit_price(req: PricingRequest, current: Pricer):
+    try:
+        resolve_pricing_spots(req)
+    except (OSError, ValueError, KeyError) as error:
+        raise HTTPException(422, str(error)) from None
     return _submit("price", req, current)
 
 

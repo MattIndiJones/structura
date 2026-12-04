@@ -873,6 +873,27 @@ class AmcStudy(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 
+class HedgeStudyRun(SQLModel, table=True):
+    __tablename__ = "hedge_study_runs"
+    id: Optional[int] = Field(default=None, primary_key=True)
+    owner_id: int = Field(foreign_key="users.id", index=True)
+    parent_id: Optional[int] = Field(default=None, foreign_key="hedge_study_runs.id")
+    label: str
+    status: str
+    progress: str
+    request_json: str = Field(sa_column=Column(Text, nullable=False))
+    tape_json: Optional[str] = Field(default=None, sa_column=Column(Text))
+    result_json: Optional[str] = Field(default=None, sa_column=Column(Text))
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class HedgePriceRecord(SQLModel, table=True):
+    __tablename__ = "hedge_price_records"
+    owner_id: int = Field(foreign_key="users.id", primary_key=True)
+    key: str = Field(primary_key=True)
+    payload: str = Field(sa_column=Column(Text, nullable=False))
+
+
 class Indicative(SQLModel, table=True):
     """A pre-trade pricing opportunity — exists before any Deal does.
 

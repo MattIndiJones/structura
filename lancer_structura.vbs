@@ -1,7 +1,4 @@
-' Opens the Vue launcher menu directly, without a console window.
-' structura-react's version chooser runs this script for "Ouvrir Vue", so it
-' must not open the chooser again: the Start menu shortcut and
-' lancer_structura.bat are the entry points that offer both versions.
+' Opens the shared Structura launcher without a console window.
 Option Explicit
 
 Dim files, project, python, script, shell
@@ -17,7 +14,7 @@ End If
 
 Set shell = CreateObject("WScript.Shell")
 shell.CurrentDirectory = project
-shell.Run Quote(python) & " " & Quote(script) & " --vue", 1, False
+shell.Run Quote(python) & " " & Quote(script), 1, False
 
 Function Quote(value)
     Quote = Chr(34) & value & Chr(34)

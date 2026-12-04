@@ -32,12 +32,12 @@ UAT_TEST_DATE = date(2026, 10, 23)
 
 
 @pytest.fixture(autouse=True)
-def published_closes(monkeypatch):
+def published_closes(monkeypatch, request):
     """Inject dated provider bars; keep finality, official replay and pricing real."""
     import backend.app.services.uat_generation as generator
 
-    today = UAT_TEST_DATE
-    clock = datetime(2026, 10, 23, 23, tzinfo=timezone.utc)
+    today = getattr(request, "param", UAT_TEST_DATE)
+    clock = datetime(today.year, today.month, today.day, 23, tzinfo=timezone.utc)
 
     class GenerationDate(date):
         @classmethod
@@ -57,17 +57,23 @@ def published_closes(monkeypatch):
         sources, series = {}, {}
         end = end or today.isoformat()
         for ticker in tickers:
-            exchange, zone = (("GER", "Europe/Berlin") if ticker == "^STOXX50E"
-                              else ("PAR", "Europe/Paris") if ticker.endswith(".PA")
-                              else ("NYQ", "America/New_York"))
+            exchange, zone = {
+                "^STOXX50E": ("ZRH", "Europe/Zurich"),
+                "^GSPC": ("SNP", "America/New_York"),
+                "^NDX": ("NIM", "America/New_York"),
+                "AAPL": ("NMS", "America/New_York"),
+                "MSFT": ("NMS", "America/New_York"),
+                "MC.PA": ("PAR", "Europe/Paris"),
+            }[ticker]
+            index_session = fixing_finality.INDEX_SESSIONS.get((ticker, exchange))
+            calendar_name = index_session[0] if index_session else fixing_finality.VENUES[exchange]
             sources[ticker] = {
                 "exchange": exchange, "timezone": zone, "fetched_at": clock.isoformat(),
             }
             values = {}
             day = date.fromisoformat(start)
             while day <= date.fromisoformat(end):
-                calendar = fixing_finality.session_calendar(
-                    fixing_finality.VENUES[exchange], day.year)
+                calendar = fixing_finality.session_calendar(calendar_name, day.year)
                 if calendar.is_session(day.isoformat()):
                     values[day.isoformat()] = close(ticker, day)
                 day += timedelta(days=1)
@@ -81,7 +87,7 @@ def published_closes(monkeypatch):
         return payload
 
     patch_deals(monkeypatch, "load_yahoo_reference_closes", feed)
-    return {"close": close, "responses": responses}
+    return {"close": close, "responses": responses, "feed": feed}
 
 
 def _session_and_users(*, integrity=False) -> tuple[Session, User, User]:
@@ -369,6 +375,123 @@ def test_post_booking_options_create_mtm_history_and_risk_runs(monkeypatch):
     assert deleted["deleted_products"] == 1
     assert not session.exec(select(ValuationRun)).first()
     assert not session.exec(select(ProductRecord)).first()
+
+
+def test_us_basket_closes_feed_real_mtm_and_greeks(published_closes, monkeypatch):
+    session, admin, target = _session_and_users()
+
+    def history(tickers, start, end):
+        series = published_closes["feed"](tickers, start, end)["series"]
+        dates = sorted(set.intersection(*(set(rows) for rows in series.values())))
+        return {"dates": dates, "prices": {ticker: [rows[day] for day in dates]
+                                           for ticker, rows in series.items()}}
+
+    patch_deals(monkeypatch, "load_hist_prices", history)
+    monkeypatch.setattr("backend.app.services.uat_generation.UAT_VALUATION_PATHS", 1_000)
+    batch = generate_batch(_request(
+        target, count=1, product_types=["ATHENA"], lifecycle_profile="ACTIVE_1Y_PENDING",
+        underlying_tickers=["^GSPC", "AAPL"], min_underlyings=2, max_underlyings=2,
+        mtm_history_count=3, compute_greeks=True,
+    ), admin, session)
+
+    result = batch["result"]
+    assert result["calculation_errors"] == []
+    assert result["scenarios"][0]["fixings_status"] == "SUCCESS"
+    assert batch["valuation_count"] == 3
+    assert batch["risk_count"] == 1
+    strike = session.exec(select(DealEvent).where(DealEvent.t_years == 0)).one()
+    assert json.loads(strike.spots_json) == {
+        name: published_closes["close"](ticker, date.fromisoformat(strike.event_date))
+        for name, ticker in (("S&P 500", "^GSPC"), ("Apple", "AAPL"))
+    }
+
+
+@pytest.mark.parametrize("published_closes", [date(2026, 12, 1)], indirect=True)
+def test_complete_mix_books_usd_holiday_maturity_from_december_lot(monkeypatch):
+    session, admin, target = _session_and_users()
+    monkeypatch.setattr("backend.app.services.uat_generation.UAT_PRICING_PATHS", 2_000)
+    body = _request(
+        target, count=4, seed=42, lifecycle_profile="COMPLETE_MIX",
+        product_types=UatGenerationRequest.model_fields["product_types"].get_default(call_default_factory=True),
+        underlying_tickers=["^STOXX50E", "^GSPC", "^NDX", "AAPL", "MSFT", "MC.PA"],
+        currencies=["EUR", "USD", "CHF"], maturity_min_years=0.25, max_underlyings=3,
+    )
+    preview = preview_generation(body, session)
+    assert preview["samples"][3]["currency"] == "USD"
+    assert preview["samples"][3]["maturity_date"] == "2029-05-29"
+
+    batch = generate_batch(body, admin, session)
+    assert batch["status"] == "COMPLETED"
+    assert batch["rfq_count"] == batch["deal_count"] == 4
+    deal = session.exec(select(Deal).where(Deal.reference.contains("ACTIVE_2Y_OFFICIAL"))).one()
+    assert deal.maturity_date == "2029-05-29"
+    assert deal.payment_date == "2029-06-01"
+    events = session.exec(select(DealEvent).where(DealEvent.deal_id == deal.id)).all()
+    assert max(event.event_date for event in events) == deal.maturity_date
+
+
+def test_native_uat_previews_books_and_cleans_four_templates(monkeypatch):
+    from backend.app.db.ccr_models import CCRMasterAgreement, CCRNettingSet
+    from backend.app.db.models import BookingCommand, DealContractVersion
+    from backend.app.services import exotic_product_booking, native_template_booking
+
+    session, admin, target = _session_and_users(integrity=True)
+    monkeypatch.setattr(native_template_booking, "native_writes_enabled", lambda *args: True)
+    monkeypatch.setattr(exotic_product_booking, "native_writes_enabled", lambda *args: True)
+    body = _request(target, mode="NATIVE_BOOKED", count=4,
+                    product_types=["FRN", "IRS", "CDS", "CLN"])
+    with pytest.raises(HTTPException, match="netting set EUR"):
+        preview_generation(body, session)
+    assert not session.exec(select(UatGenerationBatch)).all()
+
+    cpty = session.exec(select(Counterparty).where(Counterparty.name == "UBS")).one()
+    agreement = CCRMasterAgreement(
+        entity_id=target.entity_id, counterparty_id=cpty.id, updated_by=admin.id,
+        payload_json=json.dumps({"agreement_id": "TEST-ISDA", "status": "ACTIVE",
+                                 "effective_date": "2020-01-01"}),
+    )
+    session.add(agreement)
+    session.flush()
+    netting_set = CCRNettingSet(
+        entity_id=target.entity_id, counterparty_id=cpty.id, updated_by=admin.id,
+        payload_json=json.dumps({"active": True, "currency": "EUR",
+                                 "product_scope": ["IRS", "CDS"], "master_agreement_id": agreement.id}),
+    )
+    session.add(netting_set)
+    session.commit()
+
+    preview = preview_generation(body, session)
+    assert preview == preview_generation(body, session)
+    assert preview["deal_count"] == preview["calculation_count"] == 4
+    assert preview["rfq_count"] == preview["valuation_count_estimate"] == preview["risk_count_estimate"] == 0
+    assert not session.exec(select(ProductRecord)).all()
+
+    batch = generate_batch(body, admin, session)
+    assert batch["status"] == "COMPLETED"
+    assert batch["product_count"] == batch["deal_count"] == 4
+    assert batch["rfq_count"] == 0
+    for deal in session.exec(select(Deal)).all():
+        product = load_product(session, deal.product_id, allow_native=True)
+        assert deal.uat_batch_id == batch["id"] and product.data_origin == "uat"
+        assert deal.product_terms_version == product.terms_version
+        assert deal.reference.startswith(f"UAT-DEAL-{batch['batch_key']}-")
+        assert deal.fixing_policy == "FOUR_EYES"
+        assert len(product.calculations) == 1
+        snapshot = json.loads(deal.market_snapshot_json)
+        assert snapshot["calculation_id"] == product.calculations[0].id
+        if deal.product_type in {"IRS", "CDS"}:
+            assert deal.ccr_netting_set_id == netting_set.id
+            assert deal.documentation_reference == "TEST-ISDA"
+        else:
+            assert deal.transaction_format == "NOTE"
+            assert deal.ccr_netting_set_id is None
+
+    deleted = delete_batch(batch["id"], admin, session)
+    assert deleted["deleted_products"] == deleted["deleted_deals"] == 4
+    assert not session.exec(select(ProductRecord)).all()
+    assert not session.exec(select(DealContractVersion)).all()
+    assert all(row.deal_id is None for row in session.exec(select(BookingCommand)).all())
+    assert session.exec(text("PRAGMA foreign_key_check")).all() == []
 
 
 def test_rfq_control_mix_builds_expected_non_bookable_cases():

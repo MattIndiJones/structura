@@ -1085,6 +1085,8 @@ async function call(method, path, { query, body } = {}) {
  * @property {string} kind
  * @property {'queued'|'running'|'done'|'failed'|'cancelled'|'timeout'|'abandoned'} status
  * @property {(number|null)} [queue_position]
+ * @property {(number|null)} [queued_ms]
+ * @property {(string|null)} [phase]
  * @property {number} elapsed_ms
  * @property {*} [result]
  * @property {(number|null)} [status_code]

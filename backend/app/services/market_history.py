@@ -63,6 +63,15 @@ def store_history(ticker, series, adjusted, requested_start, requested_end, *, t
 @market_storage.consistent_read
 def local_history(ticker, start, end, adjusted, *, prefer_full=False):
     """Select a complete local basis before considering an external fetch."""
+    from .common_market import catalogue, configured_root, price_series
+    if root := configured_root():
+        try:
+            manifest, shared = price_series(root, ticker.upper(), catalogue(root), adjusted)
+        except (OSError, ValueError, KeyError):
+            return None, {}
+        return shared, {**manifest["metadata"], "storage": "QISTRA_COMMON_MARKET",
+                        "snapshot": manifest["version"], "requested_start": manifest["start"],
+                        "requested_end": manifest["end"], "finality": "UNVERIFIED_PROVIDER_BAR"}
     candidates = []
     path = market_storage.current_path(_path(ticker, adjusted))
     if path.exists():

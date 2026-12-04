@@ -1,5 +1,6 @@
 """Production/UAT boundaries and frozen historical classification, offline."""
 import json
+from types import SimpleNamespace
 from datetime import datetime
 
 import pytest
@@ -174,6 +175,8 @@ def test_other_users_var_and_shock_histories_remain_private(case):
     assert client.get('/api/shocks?data_scope=LEGACY_UNQUALIFIED').json()==[]
     assert client.get('/api/portfolios/var-history?data_scope=LEGACY_UNQUALIFIED').json()==[]
     assert client.get(f'/api/portfolios/var/{batch.id}').status_code==404
+    assert client.get(f'/api/portfolios/var/{batch.id}/deals/1/es-scenarios').status_code==404
+    assert client.get(f'/api/portfolios/var/{batch.id}/es-export').status_code==404
 
 
 @pytest.mark.parametrize('origin,expected',[('PRODUCTION',2),('UAT',1)])
@@ -188,6 +191,27 @@ def test_var_creation_freezes_origin_and_view_without_reusing_a_current_book_lat
     assert params['data_scope']==origin and params['scope']=='portfolio' and params['portfolio_id']==portfolio.id
     assert len(params['requested_deals'])==expected
     assert client.get(f'/api/portfolios/var-history?scope=portfolio&portfolio_id={portfolio.id}&data_scope={origin}').json()[0]['id']==stored.id
+
+
+@pytest.mark.parametrize("portfolio_scope", [False, True])
+def test_var_submission_wakes_worker_after_commit(case, monkeypatch, portfolio_scope):
+    client, session, _, portfolio, _ = case
+    committed = []
+
+    def wake():
+        with Session(session.get_bind()) as reader:
+            batch = reader.exec(select(ComputeBatch).where(ComputeBatch.kind == var.VAR_JOB_KIND)).one()
+            committed.append((batch.id, batch.status, batch.total_jobs))
+
+    client.app.state.var_worker = SimpleNamespace(wake=wake)
+    monkeypatch.setattr(var, "build_deal_scenario_base", lambda deal, *_: {
+        "deal_id": deal.id, "reference": deal.reference, "nominal": deal.nominal,
+        "mtm_before": 1.0, "tickers": [], "base": {"settlement_claim": True},
+    })
+    path = f"/api/portfolios/{portfolio.id}/var" if portfolio_scope else "/api/portfolios/var-global"
+    response = client.post(path, json={"data_scope": "UAT", "method": "parametric"})
+    assert response.status_code == 202, response.text
+    assert committed == [(response.json()["batch_id"], "queued", 1)]
 
 
 def test_deleted_portfolio_archives_keep_their_frozen_view_and_are_still_browsable(case,monkeypatch):

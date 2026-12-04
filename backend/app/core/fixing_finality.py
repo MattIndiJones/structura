@@ -16,6 +16,12 @@ VENUES = {
     "JPX": "XTKS", "TYO": "XTKS", "HKG": "XHKG", "SES": "XSES",
     "TOR": "XTSE", "ASX": "XASX", "MCE": "XMAD", "MIL": "XMIL",
 }
+INDEX_SESSIONS = {
+    # Yahoo publishes index-specific exchange codes, not listing codes.
+    ("^GSPC", "SNP"): ("XNYS", "America/New_York", None),
+    ("^NDX", "NIM"): ("XNAS", "America/New_York", (17, 16)),
+    ("^STOXX50E", "ZRH"): ("XEUR", "Europe/Zurich", (18, 0)),
+}
 
 
 def utc_now():
@@ -28,21 +34,25 @@ def session_calendar(name, year):
     return calendars.get_calendar(name, start=f"{year-1}-01-01", end=f"{year+1}-12-31")
 
 
-def qualify_close(market_date, source, *, now=None):
+def qualify_close(market_date, source, *, now=None, ticker=None):
     result = {"policy": POLICY_VERSION, "qualified": False, "market_date": market_date}
     try:
         day = date.fromisoformat(market_date)
-        calendar_name = VENUES.get(source.get("exchange"))
+        index_session = INDEX_SESSIONS.get((ticker, source.get("exchange")))
+        calendar_name = index_session[0] if index_session else VENUES.get(source.get("exchange"))
         if not calendar_name:
             return {**result, "status": "VENUE_UNKNOWN"}
         cal = session_calendar(calendar_name, day.year)
         zone = ZoneInfo(str(source.get("timezone") or ""))
-        if str(zone) != str(cal.tz):
+        if str(zone) != (index_session[1] if index_session else str(cal.tz)):
             return {**result, "status": "TIMEZONE_MISMATCH", "calendar": calendar_name}
         result.update(calendar=calendar_name, timezone=str(zone), exchange=source["exchange"])
         if not cal.is_session(day.isoformat()):
             return {**result, "status": "NON_SESSION"}
         eligible_at = cal.session_close(day.isoformat()).to_pydatetime()
+        if index_session and index_session[2]:
+            hour, minute = index_session[2]
+            eligible_at = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone).astimezone(timezone.utc)
         result["eligible_at"] = eligible_at.isoformat()
         clock = now or utc_now()
         if clock.tzinfo is None:
