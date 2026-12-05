@@ -77,6 +77,9 @@
       <p v-if="selectedStrategy?.rejected || selectedStrategy?.model_marks || selectedStrategy?.capped_orders || selectedStrategy?.skipped_signals" class="hedge-notice">
         {{ selectedStrategy.rejected }} ordre(s) refusé(s) · {{ selectedStrategy.skipped_signals }} signal(aux) sans option admissible · {{ selectedStrategy.model_marks }} valorisation(s) au modèle faute de quote · {{ selectedStrategy.capped_orders }} taille(s) plafonnée(s).
       </p>
+      <p v-if="activeCase.previous_close_fills?.length" class="hedge-notice">
+        Séances sans clôture publiée par le fournisseur, reprises de la clôture précédente · {{ activeCase.previous_close_fills.map(fill => day(fill.date) + ' ← ' + day(fill.source_date)).join(' · ') }}.
+      </p>
     </section>
 
     <section v-if="chartDays.length" class="hedge-panel">

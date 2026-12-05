@@ -19,7 +19,8 @@ from backend.app.core.hedge_study import HedgeStudyRequest
 from backend.app.core.hedge_vega_target import PortfolioShock, short_volatility_signals, signed_vega_target
 from backend.app.core.fixing_finality import session_calendar
 from backend.app.services import hedge_market_vol, market_data
-from backend.app.services.hedge_studies import freeze_spot_sessions, load_cash_dividend_tapes, run_study
+from backend.app.services.hedge_studies import (
+    fill_provider_gaps, freeze_spot_sessions, load_cash_dividend_tapes, run_study)
 
 
 def study(**changes):
@@ -774,6 +775,105 @@ def test_hedge_pricer_volatility_matches_session_aware_pricer(monkeypatch):
         assert level == pricer["vols"][ticker]
         assert pending["observations"][day]["date"] == pricer["asof_effective"]
     assert pending["observations"]["2024-01-04"]["date"] == "2024-01-03"
+
+
+def test_euro_stoxx_50_pricer_volatility_leaves_out_the_returns_across_yahoo_gaps(monkeypatch):
+    # Yahoo publishes ^STOXX50E on the SIX calendar: 2 January, Ascension, Whit
+    # Monday and 1 August are missing on Eurex sessions. Until 05/12/2026 no
+    # date of a study got a Pricer volatility, and the Pricer itself failed.
+    ticker = "^STOXX50E"
+    dates = [session.date().isoformat() for year in (2022, 2023, 2024)
+             for session in session_calendar("XSWX", year).sessions_in_range(f"{year}-01-01", f"{year}-12-31")]
+    values = {day: 4000. * (1.002**index) * (1 + (index % 7) * .007) for index, day in enumerate(dates)}
+
+    def adjusted(symbols, start, end, **kwargs):
+        selected = [day for day in dates if start <= day <= end]
+        return {"dates": selected, "prices": {ticker: [values[day] for day in selected]},
+                "sources": {ticker: {"provider": "YAHOO_FINANCE"}}, "observation_dates": {ticker: selected}}
+
+    monkeypatch.setattr(hedge_market_vol, "load_hist_prices", adjusted)
+    monkeypatch.setattr(market_data, "load_hist_prices", adjusted)
+    monkeypatch.setattr(market_data, "dividend_profile", lambda *a: {})
+    snapshot = hedge_market_vol.load_pricer_volatility(ticker, date(2024, 1, 2), date(2024, 1, 6))
+    assert snapshot["calendar"] == "XEUR"
+    assert {"2023-01-02", "2023-05-18", "2023-05-29", "2023-08-01", "2024-01-02"} <= set(snapshot["provider_gaps"])
+    assert list(snapshot["levels"]) == ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"]
+    for day, level in snapshot["levels"].items():
+        pricer = market_data.load_hist_vol([ticker], asof=day, window_days=252, session_aware=True)
+        assert not pricer.get("error"), pricer.get("error")
+        assert level == pricer["vols"][ticker]
+        assert snapshot["observations"][day] == {"date": pricer["asof_effective"], "returns": 252}
+    # 2 January 2024 is itself a gap: its window ends on the last published close.
+    assert snapshot["observations"]["2024-01-02"]["date"] == "2023-12-29"
+    excluded = market_data.load_hist_vol([ticker], asof="2024-01-05", window_days=252, session_aware=True)
+    assert excluded["session_qualification"]["excluded_returns"] == [
+        "2023-01-03", "2023-05-19", "2023-05-30", "2023-08-02", "2024-01-03"]
+
+
+def _sx5e_tape(first, last):
+    days = [session.date().isoformat() for session in session_calendar("XSWX", 2023).sessions_in_range(first, "2023-12-31")]
+    days += [session.date().isoformat() for session in session_calendar("XSWX", 2024).sessions_in_range("2024-01-01", last)]
+    return {"days": days, "spots": [4500. + index for index in range(len(days))], "venue": "XEUR",
+            "start": first, "end": last}
+
+
+def test_a_euro_stoxx_50_strike_on_a_yahoo_gap_takes_the_previous_close():
+    # Decided by Philippe on 05/12/2026: on a session Yahoo leaves without a
+    # close, the strike, a fixing or a mark takes the previous published close.
+    ticker = "^STOXX50E"
+    request = study(tickers=[ticker], end_date="2024-01-05")
+    raw = _sx5e_tape("2023-12-15", "2024-01-10")
+    friday = raw["spots"][raw["days"].index("2023-12-29")]
+    unfilled = {**raw, "days": list(raw["days"]), "spots": list(raw["spots"])}
+    freeze_spot_sessions(unfilled)
+    with pytest.raises(ValueError, match="strike de \\^STOXX50E le 2024-01-02"):
+        run_study(request, {ticker: unfilled}, PriceCache())
+
+    tape = {**raw, "days": list(raw["days"]), "spots": list(raw["spots"])}
+    freeze_spot_sessions(tape)
+    fill_provider_gaps(tape, ticker)
+    fill = {"date": "2024-01-02", "source_date": "2023-12-29", "close": friday}
+    assert tape["provider_gap_fills"] == [fill]
+    assert tape["spots"][tape["days"].index("2024-01-02")] == friday
+    fill_provider_gaps(tape, ticker)
+    assert tape["provider_gap_fills"] == [fill] and tape["days"].count("2024-01-02") == 1
+
+    item = run_study(request, {ticker: tape}, PriceCache())["cases"][0]
+    assert item["issue"]["strike_date"] == "2024-01-02" and item["issue"]["spot"] == friday
+    assert item["previous_close_fills"] == [fill]
+
+
+def test_pricer_volatility_failure_names_the_cause_at_both_ends(monkeypatch):
+    ticker = "TEST.PA"
+    dates = [session.date().isoformat() for session in session_calendar("XPAR", 2024).sessions_in_range("2024-01-02", "2024-01-10")]
+    monkeypatch.setattr(hedge_market_vol, "load_hist_prices", lambda *a, **k: {
+        "dates": dates, "prices": {ticker: [100. + index for index in range(len(dates))]},
+        "sources": {ticker: {"provider": "TEST"}}, "observation_dates": {ticker: dates}})
+    with pytest.raises(ValueError) as failure:
+        hedge_market_vol.load_pricer_volatility(ticker, date(2023, 12, 20), date(2024, 1, 10))
+    message = str(failure.value)
+    assert message.startswith(f"Volatilité du Pricer indisponible sur la période de {ticker}. Au 2023-12-20 : aucune clôture")
+    assert message.endswith("Au 2024-01-10 : 6 rendements (minimum 20).")
+
+
+def test_short_volatility_signal_leaves_out_the_return_across_a_provider_gap():
+    days = [(date(2024, 5, 6) + timedelta(days=i)).isoformat() for i in range(9)]
+    closes = [100., 101., 99., 102., 100., None, 110., 109., 111.]
+    key = (3, 1)
+    # Day 5 is a known gap: it leaves the grid and the 4 → 6 return is left out.
+    snapshot = {"days": days[:5] + days[6:], "closes": closes[:5] + closes[6:], "return_breaks": [5]}
+    signal = short_volatility_signals(snapshot, [key])[key]
+    squared = lambda left, right: log(right / left) ** 2
+    after_gap = sqrt((squared(101., 99.) + squared(99., 102.) + squared(102., 100.)) * 252 / 3)
+    assert signal[days[6]] == pytest.approx((after_gap, 0.))
+    following = sqrt((squared(99., 102.) + squared(102., 100.) + squared(110., 109.)) * 252 / 3)
+    assert signal[days[7]] == pytest.approx((following, following - after_gap))
+    # Bridging the gap would count the two-session move 100 → 110 as one session.
+    bridged = short_volatility_signals({**snapshot, "return_breaks": []}, [key])[key]
+    assert bridged[days[7]][0] > following + .4
+    # With the gap kept as a missing close, the windows around it were all lost.
+    missing = short_volatility_signals({"days": days, "closes": closes}, [key])[key]
+    assert days[6] not in missing and days[7] not in missing
 
 
 def test_volatility_selection_changes_price_and_records_missing_dates():

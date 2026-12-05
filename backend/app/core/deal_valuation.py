@@ -424,10 +424,12 @@ def mtm_core(
                 raise HTTPException(422, f"Recalibration réalisée impossible : {e}")
         if "error" in statistical_px_data:
             raise HTTPException(422, statistical_px_data["error"])
+        # Returns across a known provider gap are left out, as in the Pricer.
+        breaks = statistical_px_data.get("return_breaks")
         try:
             rm = realized_loader(
                 statistical_px_data.get("prices", {}), tickers,
-                body.window_days)
+                body.window_days, **({"return_breaks": breaks} if breaks else {}))
         except ValueError as e:
             raise HTTPException(422, f"Recalibration réalisée impossible : {e}")
         for u, tk in zip(engine_uls, tickers):

@@ -197,9 +197,10 @@ une séance manquante à côté du lundi de Pentecôte reste refusée.
 
 **Ce qui reste ouvert.**
 
-- Le rechargement de la volatilité réalisée de `^STOXX50E` reste refusé, désormais avec sa
+- ~~Le rechargement de la volatilité réalisée de `^STOXX50E` reste refusé, désormais avec sa
   vraie raison : clôtures manquantes sur séances XEUR. La qualification par séances exige
-  toutes les clôtures : il faut une source complète ou une décision sur leur traitement.
+  toutes les clôtures : il faut une source complète ou une décision sur leur traitement.~~
+  Tranché le 05/12/2026, voir la section suivante.
 - Une constatation contractuelle tombant un de ces dix jours n'a pas de clôture Yahoo.
 
 Tests : six cas ajoutés à `test_venue_closures.py`, dont quatre échouent sans la correction.
@@ -226,6 +227,91 @@ substituer.
 
 Tests : 29 cas paramétrés ajoutés à `test_venue_closures.py`, dont 22 échouent sans la
 correction et 7 sont des gardes.
+
+## Décision du 05/12/2026 : vol de l'Euro Stoxx 50, lacunes connues du fournisseur
+
+**Constat.** Une étude de couverture sur `^STOXX50E` (départ 02/01/2024, arrêté 04/12/2026),
+avec la source « Volatilité du Pricer », échoue sur toute la période. Le Pricer lui-même
+refusait sa vol réalisée sur un an : « 4 clôture(s) manquante(s) sur une séance ouverte
+(XEUR), première le 2025-08-01 ». Le réinvestissement et le MtM résiduel lisent la même
+qualification. Les trous reviennent au plus tous les cinq mois et la fenêtre compte
+252 séances, si bien qu'aucune date ne pouvait jamais passer.
+
+**Décision de Philippe.** Ces séances sont des **lacunes connues du fournisseur**, pas des
+fermetures :
+
+- aucun cours n'est remplacé, et `^STOXX50E` reste rattaché à XEUR ;
+- les séances XEUR où le calendrier de publication (XSWX) est fermé ne comptent plus comme
+  manquantes. Sur 2022-2026, ce sont exactement les quinze trous mesurés chez Yahoo ;
+- le rendement qui enjambe une lacune couvre deux séances : il est **écarté** de
+  l'estimateur, au lieu d'être compté comme un rendement d'une séance ;
+- toute autre clôture manquante reste refusée, y compris à côté d'un férié suisse.
+
+**Où.**
+
+- Déclaration : `PUBLICATION_CALENDARS` dans `core/venue_closures.py`.
+- Qualification : `provider_gap_days` et `return_breaks` dans
+  `services/calibration_sessions.py`. La qualification expose `provider_gaps`,
+  `excluded_returns` et un avertissement `PROVIDER_PUBLICATION_GAPS`.
+- Estimateur : `realized_market(..., return_breaks=...)` dans `core/calibration.py`. Il sert
+  le Pricer (`load_hist_vol`), le réinvestissement et le MtM résiduel (`deal_valuation`).
+- Étude de couverture : la vol Pricer (`load_pricer_volatility`) applique la même règle et
+  reste identique au Pricer date par date. Le signal de vol courte (cible vega adaptative)
+  écarte aussi ces rendements, au lieu de perdre toute fenêtre qui touchait une lacune.
+
+**Mesures sur cours Yahoo réels** (mesures d'instance) :
+
+- toutes les dates de l'étude obtiennent une vol Pricer, soit 1 068 jours sur 1 068 ;
+- le Pricer donne 16,15 % au 04/12/2026, la même valeur que l'étude ;
+- écarter plutôt qu'enjamber retire 59 bp de vol au 02/01/2024, 60 bp au 30/06/2025 et 17 bp
+  au 04/12/2026. Un rendement sur deux séances porte deux séances de variance : le compter
+  comme une seule gonflait la vol.
+
+**Message d'échec de la vol Pricer.** Il ne donnait que la cause du premier jour, et son
+texte par défaut, « Historique de clôtures insuffisant », masquait le vrai motif. Il donne
+maintenant la cause au premier et au dernier jour de la période.
+
+Tests :
+
+- `test_venue_closures.py` :
+  - lacunes nommées sans cours remplacé ;
+  - rendements écartés, la vol bouge ;
+  - vraie clôture manquante toujours refusée ;
+  - aucun autre indice touché.
+- `test_hedge_studies.py` :
+  - vol Pricer de l'étude égale au Pricer sur l'Euro Stoxx 50 ;
+  - message aux deux bouts de la période ;
+  - signal de vol courte.
+- L'ancien test qui exigeait le refus a été réécrit selon la décision.
+
+### Constatations et marks sur ces jours : la clôture précédente (05/12/2026)
+
+Décision de Philippe, le même jour : sur une séance que Yahoo laisse sans clôture, on prend
+la **valeur d'avant**.
+
+- **Fixing automatique Yahoo** (`api/deals/auto_fixings.py`). Il prenait déjà la dernière
+  clôture vieille de trois jours au plus. Il l'accepte désormais au-delà quand toutes les
+  séances qui la séparent de la date sont des lacunes connues
+  (`previous_close_covers_gap`). Cas visé : le mardi 02/01/2024, dont la clôture
+  précédente est celle du vendredi 29/12. La preuve du fixing porte
+  `previous_close_reason: PROVIDER_PUBLICATION_GAP`. Une autre séance manquante reste
+  `YAHOO_CLOSE_STALE`.
+- **Backtest de couverture** (`services/hedge_studies.fill_provider_gaps`). La bande de
+  spot reçoit la clôture précédente sur chaque lacune connue. Le strike, les constatations
+  et les marks de ces jours la prennent. Chaque émission liste ces reprises
+  (`previous_close_fills`), et les deux fronts les affichent. Sans ce comblement, une
+  étude lancée le 02/01/2024 s'arrêtait au strike. Sur cours réels, son lancement fixe le
+  strike à 4 521,65, la clôture du 29/12/2023, avec une vol Pricer de 13,89 %.
+- **MtM** : il lit les fixings officiels, issus du fixing automatique ou de la saisie.
+  L'historique fournisseur y est déjà constant entre deux clôtures.
+- **Non modifié : le backtest historique du Pricer** (`core/backtest_history.py`). Il garde
+  sa convention documentée : le premier cours commun **suivant**, paiements décalés, et le
+  mode strict. Sur un panier, prendre la veille pour l'indice et le jour même pour les
+  autres titres demanderait une date d'observation par titre, que son axe commun n'a pas.
+
+Tests : deux cas de fixing dans `test_fixing_finality_registry.py`, plus une garde sans
+lacune. Dans `test_hedge_studies.py`, un strike sur lacune : il échoue sans le comblement,
+puis prend la clôture du 29/12. Un test React couvre l'avis.
 
 ### Indices américains et tickers sans point (23/11/2026)
 

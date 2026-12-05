@@ -50,14 +50,17 @@ def rms_volatility(log_returns, ticker: str) -> float:
     return sigma
 
 
-def realized_market(prices: dict, tickers: list[str], window_days: int = 252) -> dict:
+def realized_market(prices: dict, tickers: list[str], window_days: int = 252, *,
+                    return_breaks=()) -> dict:
     """Annualized realized vols and correlation matrix from daily closes.
 
     prices: {ticker: [close, ...]} — aligned series (same trading-day grid),
     as returned by load_hist_prices. Returns are computed only on days where
     EVERY ticker has a positive price, so the correlation estimate uses a
-    complete common sample. Raises ValueError on unusable data (missing
-    ticker, < MIN_RETURNS common returns, flat series).
+    complete common sample. A return ending at, or reaching across, one of the
+    `return_breaks` positions spans a known provider gap and is left out
+    (services/calibration_sessions.return_breaks). Raises ValueError on
+    unusable data (missing ticker, < MIN_RETURNS common returns, flat series).
 
     -> {"sigma": {ticker: frac}, "corr": [[...]], "n_returns": int}
     """
@@ -70,14 +73,17 @@ def realized_market(prices: dict, tickers: list[str], window_days: int = 252) ->
 
     n_days = min(len(c) for c in cols)
     common = [i for i in range(n_days) if all(c[i] > 0 for c in cols)]
-    if len(common) < MIN_RETURNS + 1:
+    breaks = set(return_breaks)
+    pairs = [(left, right) for left, right in zip(common, common[1:])
+             if not breaks or breaks.isdisjoint(range(left + 1, right + 1))]
+    if len(pairs) < MIN_RETURNS:
         raise ValueError(
             f"Historique commun insuffisant pour la calibration réalisée : "
-            f"{max(0, len(common) - 1)} rendements (minimum {MIN_RETURNS})"
+            f"{len(pairs)} rendements (minimum {MIN_RETURNS})"
         )
 
     rets = np.array([
-        [math.log(c[common[k]] / c[common[k - 1]]) for k in range(1, len(common))]
+        [math.log(c[right] / c[left]) for left, right in pairs]
         for c in cols
     ])                                   # (n_tickers, n_returns)
     rets = rets[:, -window_days:]

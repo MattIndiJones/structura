@@ -165,7 +165,12 @@ def _auto_yahoo_event_values(
                 received=finality))
             continue
         lag_days = (target - date.fromisoformat(used_date)).days
-        if lag_days > _AUTO_YAHOO_MAX_FALLBACK_DAYS:
+        # On a known provider gap (^STOXX50E at Yahoo on Swiss holidays) the
+        # previous published close is the fixing, whatever its age; any other
+        # missing session in between still makes it stale.
+        from ...services.calibration_sessions import previous_close_covers_gap
+        if lag_days > _AUTO_YAHOO_MAX_FALLBACK_DAYS and not previous_close_covers_gap(
+                ticker, (reference_data.get("sources") or {}).get(ticker) or {}, used_date, event.event_date):
             failures.append(_workflow_failure(
                 "YAHOO_CLOSE_STALE", f"spots.{name}",
                 "La dernière clôture Yahoo est trop ancienne pour faire foi automatiquement.",
@@ -225,6 +230,10 @@ def _auto_yahoo_evidence(
     for underlying in underlyings:
         name = underlying["name"]
         from ...core.fixing_finality import qualify_close
+        from ...services.calibration_sessions import previous_close_covers_gap
+        source = (provider_sources or {}).get(underlying["ticker"]) or {}
+        gap = used_dates[name] != event.event_date and previous_close_covers_gap(
+            underlying["ticker"], source, used_dates[name], event.event_date)
         inputs.append({
             "name": name,
             "ticker": underlying["ticker"],
@@ -233,8 +242,8 @@ def _auto_yahoo_evidence(
             "currency": underlying.get("ccy") or deal.devise,
             "provider_currency": provider_currencies.get(underlying["ticker"]),
             "finality": qualify_close(
-                used_dates[name], (provider_sources or {}).get(underlying["ticker"]) or {},
-                ticker=underlying["ticker"]),
+                used_dates[name], source, ticker=underlying["ticker"]),
+            **({"previous_close_reason": "PROVIDER_PUBLICATION_GAP"} if gap else {}),
         })
     evidence = {
         "provider": "YAHOO_FINANCE",

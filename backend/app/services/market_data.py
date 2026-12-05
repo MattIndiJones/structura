@@ -39,7 +39,8 @@ def load_hist_vol(tickers: list[str], period: str = "1y",
             history = load_hist_prices(tickers, start, requested.isoformat(), adjusted=True)
         if history.get("error"):
             return history
-        calibrated = realized_market(history.get("prices", {}), tickers, window)
+        calibrated = realized_market(history.get("prices", {}), tickers, window,
+                                     return_breaks=history.get("return_breaks", ()))
         matrix = np.asarray(calibrated["corr"], dtype=float)
         if not np.isfinite(matrix).all() or np.linalg.eigvalsh(matrix).min() < -1e-8:
             raise ValueError("Matrice de corrélation réalisée invalide.")
@@ -49,7 +50,8 @@ def load_hist_vol(tickers: list[str], period: str = "1y",
         yields = {tk: p["yield_declared"] for tk, p in profiles.items()
                   if p.get("ok") and p.get("yield_declared") is not None
                   and math.isfinite(p["yield_declared"]) and p["yield_declared"] >= 0}
-        return {**{k: v for k, v in history.items() if k not in {"prices", "source_observation_dates", "carry_age_days"}},
+        return {**{k: v for k, v in history.items()
+                   if k not in {"prices", "source_observation_dates", "carry_age_days", "return_breaks"}},
                 "tickers": list(tickers), "vols": {tk: float(calibrated["sigma"][tk]) for tk in tickers},
                 "div_yields": yields, "dividend_profiles": profiles,
                 "missing_dividends": [tk for tk in tickers if tk not in yields],

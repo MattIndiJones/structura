@@ -1034,6 +1034,9 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
         "id": f"{ticker}/{requested}", "ticker": ticker, "requested_launch": requested.isoformat(),
         "issue": issue_facts, "closed": settled, "end": previous_day.isoformat(),
         "spot_calendar": venue if "spot_sessions" in tape else None,
+        # Sessions without a published close took the previous one (known provider gaps).
+        "previous_close_fills": [fill for fill in tape.get("provider_gap_fills", [])
+                                 if strike.isoformat() <= fill["date"] <= previous_day.isoformat()],
         "short_volatility_source": ({key: short_snapshot.get(key) for key in ("provider", "calendar", "error")}
                                     if short_windows else None),
         "lifecycle": realized_flows,

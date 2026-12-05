@@ -87,6 +87,39 @@ def test_three_calendar_day_carry_boundary(target,accepted):
         assert failures[0]["code"]=="YAHOO_CLOSE_STALE"
 
 
+# Decided by Philippe on 05/12/2026: Yahoo publishes no ^STOXX50E close on the
+# Eurex sessions SIX does not open. The fixing there is the previous published
+# close, even beyond three days (Tuesday 02/01/2024 after Friday 29/12/2023).
+@pytest.mark.parametrize("target,accepted", [("2024-01-02", True), ("2024-01-03", False)])
+def test_a_euro_stoxx_50_fixing_on_a_yahoo_gap_takes_the_previous_close(target, accepted):
+    event = DealEvent(deal_id=1, event_date=target)
+    data = {"series": {"^STOXX50E": {"2023-12-28": 4500., "2023-12-29": 4521.88}},
+            "sources": {"^STOXX50E": source(exchange="ZRH", zone="Europe/Zurich")}}
+    spots, used, failures, _ = api._auto_yahoo_event_values(
+        event, [{"name": "SX5E", "ticker": "^STOXX50E"}], data)
+    assert spots == {"SX5E": 4521.88} and used == {"SX5E": "2023-12-29"}
+    assert (not failures) == accepted
+    if not accepted:
+        # 03/01/2024 is an ordinary session: its own missing close stays stale.
+        assert failures[0]["code"] == "YAHOO_CLOSE_STALE"
+        return
+    deal = SimpleNamespace(id=1, contract_version=1, devise="EUR")
+    evidence, _, _ = api._auto_yahoo_evidence(
+        deal, event, [{"name": "SX5E", "ticker": "^STOXX50E"}], spots, used, "2024-01-02T20:00:00+00:00",
+        {}, data["sources"])
+    assert evidence["inputs"][0]["previous_close_reason"] == "PROVIDER_PUBLICATION_GAP"
+
+
+def test_an_ordinary_previous_close_carries_no_gap_reason():
+    event = DealEvent(deal_id=1, event_date="2026-01-08")
+    data = {"series": {"TK1": {"2026-01-05": 100.}}, "sources": {"TK1": source()}}
+    spots, used, _, _ = api._auto_yahoo_event_values(event, [{"name": "UL1", "ticker": "TK1"}], data)
+    evidence, _, _ = api._auto_yahoo_evidence(
+        SimpleNamespace(id=1, contract_version=1, devise="EUR"), event, [{"name": "UL1", "ticker": "TK1"}],
+        spots, used, "2026-01-08T20:00:00+00:00", {}, data["sources"])
+    assert "previous_close_reason" not in evidence["inputs"][0]
+
+
 def test_official_automatic_fixing_survives_missing_provider_row(monkeypatch):
     s = _session(); d = _enable_auto_yahoo(s, _deal(s)); event = _events(s, d)[0]
     underlyings = json.loads(d.underlyings_json)

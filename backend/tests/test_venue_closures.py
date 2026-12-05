@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from backend.app.core.calibration import realized_market
 from backend.app.core.fixing_finality import session_calendar
 from backend.app.core.venue_closures import quote_gaps, venue_calendar, weekday_closures
 from backend.app.services import market_data, market_history
@@ -266,6 +267,7 @@ def test_the_session_qualification_reads_the_index_calendar(ticker, calendar):
                                           date.fromisoformat(INDEX_END), venue_loader=lambda _: {})
     assert result['session_qualification']['calendars'] == {ticker: calendar}
     assert result['dates'] == [day.date().isoformat() for day in values.index]
+    assert result['session_qualification']['provider_gaps'] == {} and result['return_breaks'] == []
 
 
 @pytest.mark.parametrize('ticker, calendar', INDICES.items())
@@ -276,12 +278,57 @@ def test_the_session_qualification_still_refuses_a_missing_index_close(ticker, c
                                      date.fromisoformat(INDEX_END), venue_loader=lambda _: {})
 
 
-def test_the_euro_stoxx_50_sessions_missing_at_yahoo_are_named():
+# Decided by Philippe on 05/12/2026: those sessions are known gaps of the feed.
+# Refusing them left no 252-session window to calibrate, Pricer included, since
+# they recur at most five months apart. The window is accepted, no close is
+# filled, and the return spanning a gap is left out of the estimate.
+AFTER_GAPS = ['2026-05-15', '2026-05-26']
+
+
+def _sx5e_published(drop=()):
     index = session_calendar('XSWX', 2026).sessions_in_range(INDEX_START, INDEX_END)
-    values = pd.Series(5000.0, index=index)
-    with pytest.raises(ValueError, match=f'manquante.*XEUR.*{ASCENSION}'):
-        qualify_calibration_sessions(_session_sample(SX5E, values), [SX5E],
-                                     date.fromisoformat(INDEX_END), venue_loader=lambda _: {})
+    moves = np.where(np.arange(len(index)) % 2, .011, -.009)
+    # The returns spanning Ascension and Whit Monday are large, so leaving them
+    # out visibly moves the estimate.
+    moves[[index.get_loc(pd.Timestamp(day)) for day in AFTER_GAPS]] = .08
+    return pd.Series(5000 * np.exp(np.cumsum(moves)), index=index).drop(
+        [pd.Timestamp(day) for day in drop])
+
+
+def _qualify_sx5e(values):
+    return qualify_calibration_sessions(_session_sample(SX5E, values), [SX5E],
+                                        date.fromisoformat(INDEX_END), venue_loader=lambda _: {})
+
+
+def test_the_euro_stoxx_50_gaps_at_yahoo_are_named_and_no_close_is_filled():
+    values = _sx5e_published()
+    result = _qualify_sx5e(values)
+    quality = result['session_qualification']
+    assert quality['calendars'] == {SX5E: 'XEUR'}
+    assert quality['provider_gaps'] == {SX5E: [ASCENSION, WHIT_MONDAY]}
+    assert quality['excluded_returns'] == AFTER_GAPS
+    assert quality['price_substitutions'] == 0
+    assert result['dates'] == [day.date().isoformat() for day in values.index]
+    assert [result['dates'][k] for k in result['return_breaks']] == AFTER_GAPS
+    assert any(item['code'] == 'PROVIDER_PUBLICATION_GAPS' for item in result['warnings'])
+
+
+def test_the_return_spanning_a_euro_stoxx_50_gap_is_left_out_of_the_vol():
+    values = _sx5e_published()
+    result = _qualify_sx5e(values)
+    left_out = realized_market(result['prices'], [SX5E], 252, return_breaks=result['return_breaks'])
+    days, closes = result['dates'], result['prices'][SX5E]
+    kept = np.array([np.log(right / left) for left, right, day in zip(closes, closes[1:], days[1:])
+                     if day not in AFTER_GAPS])
+    assert left_out['n_returns'] == len(closes) - 3 == len(kept)
+    assert left_out['sigma'][SX5E] == pytest.approx(np.sqrt(252 * np.mean(kept ** 2)), rel=1e-12)
+    spanning = realized_market(result['prices'], [SX5E], 252)
+    assert spanning['sigma'][SX5E] > left_out['sigma'][SX5E] + .01
+
+
+def test_a_real_missing_euro_stoxx_50_close_is_still_refused():
+    with pytest.raises(ValueError, match='manquante.*XEUR.*2026-03-11'):
+        _qualify_sx5e(_sx5e_published(drop=('2026-03-11',)))
 
 
 # ── A bare ticker is not a listing suffix ──

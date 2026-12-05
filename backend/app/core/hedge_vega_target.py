@@ -1,5 +1,6 @@
 """Short realized-volatility signals and joint repricing of an issuance and its hedge."""
 
+from bisect import bisect_right
 from math import copysign, fsum, isfinite, log, sqrt
 
 
@@ -7,13 +8,21 @@ def short_volatility_signals(snapshot, windows):
     days, closes = snapshot.get("days", []), snapshot.get("closes", [])
     if len(days) != len(closes):
         return {}
-    returns = [log(right / left) ** 2 if left and right else None for left, right in zip(closes, closes[1:])]
+    # A return ending at a break spans a known provider gap and is left out;
+    # a missing close on an expected session still invalidates the window.
+    breaks = set(snapshot.get("return_breaks", ()))
+    kept = [(end, log(closes[end] / closes[end - 1]) ** 2 if closes[end - 1] and closes[end] else None)
+            for end in range(1, len(closes)) if end not in breaks]
+    ends = [end for end, _ in kept]
     output = {}
     for window, lag in windows:
         levels = {}
         observations = output[window, lag] = {}
         for i in range(window, len(days)):
-            sample = returns[i - window:i]
+            stop = bisect_right(ends, i)
+            if stop < window:
+                continue
+            sample = [value for _, value in kept[stop - window:stop]]
             if None in sample:
                 continue
             level = levels[i] = sqrt(fsum(sample) * 252 / window)

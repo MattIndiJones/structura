@@ -85,7 +85,11 @@ jour cet écran et la présente note avec le changement moteur.
   écartée avec la date et la place en cas de clôture absente ou invalide au
   strike, pendant la vie du produit ou tant qu’une couverture reste détenue.
   Une fermeture de marché ne compte pas dans les cadences. Un fixing
-  contractuel manquant bloque aussi le cas. Le rappel fixe la dette et génère
+  contractuel manquant bloque aussi le cas. Exception : une séance que le
+  fournisseur laisse sans clôture alors que l’indice est calculé (les fériés
+  suisses de `^STOXX50E` chez Yahoo) prend la clôture précédente pour le strike,
+  les constatations et les marks. Chaque reprise est affichée avec l’émission
+  (décision du 05/12/2026). Le rappel fixe la dette et génère
   le signal de débouclage. Le financement du cash et l’emprunt des titres
   suivent le temps calendaire.
 - Le hedge linéaire est une position en unités du spot. Sur un indice, c’est un
@@ -549,7 +553,9 @@ Le moteur applique le même fournisseur de clôtures ajustées, le même contrô
 des séances de cotation et le même estimateur RMS annualisé que le Pricer. Il
 prépare avant le pricing une bande de séances et de rendements par titre, puis
 lit la fenêtre à la date du strike et à chaque arrêté. Toute clôture manquante
-après le début de la fenêtre observée invalide cette fenêtre. La vol cible les 252 derniers
+après le début de la fenêtre observée invalide cette fenêtre, sauf une lacune
+connue du fournisseur : le rendement qui l’enjambe est alors écarté, sans cours
+remplacé, comme dans le Pricer. La vol cible les 252 derniers
 rendements. Comme dans le Pricer, un historique plus court est accepté à partir
 de 20 rendements valides. Hors séance, la dernière clôture réelle est utilisée.
 La date de cette clôture et le nombre de rendements sont conservés avec le niveau.

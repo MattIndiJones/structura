@@ -130,6 +130,13 @@ Compléments du 18/11 : même correction pour le MtM du deal en marché actuel, 
 continuité corrigée à la source (un férié de place n'est plus une lacune, cours nus et
 ajustés, tous chemins) ; reconduction alignée sur le Pricer. Complément du 19/11 : D03
 à la date demandée, le jour où la place est fermée, le dernier cours connu fait foi.
+*Fait le 05/12* : les fériés suisses absents du flux Yahoo de `^STOXX50E` deviennent des
+lacunes connues du fournisseur. Le rendement qui les enjambe est écarté, sans cours
+remplacé, et la vol réalisée de l'Euro Stoxx 50 se calibre à nouveau dans le Pricer, le
+MtM, le réinvestissement et l'étude de couverture. Ces jours-là, une constatation, un
+strike ou un mark prend la clôture précédente : fixing automatique Yahoo, puis bande de
+spot du backtest de couverture, avec la reprise affichée. *Reste* : le backtest historique
+du Pricer garde sa convention du cours suivant.
 
 [Rapport général et reprise sur un autre ordinateur — 01/11](audits/RAPPORT_PROJET_ET_REPRISE_2026-11-01.md)
 — Avis sur le projet, architecture et points forts, corrections de la conversation,

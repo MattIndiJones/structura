@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 import hashlib
@@ -25,7 +26,7 @@ from ..core.valuation_context import canonical_fingerprint, canonical_json
 from ..core.venue_closures import venue_calendar
 from ..db.models import HedgePriceRecord, HedgeStudyRun, Underlying
 from ..db.underlyings_seed import seeded_asset_class
-from .calibration_sessions import calibration_session_days
+from .calibration_sessions import calibration_session_days, provider_gap_days
 from .hedge_market_vol import load_pricer_volatility, load_realized_volatility, load_short_volatility_tape, load_vstoxx
 from .hedge_rates import load_ecb_rates
 from .market_data import load_hist_prices, load_yahoo_cash_dividends
@@ -100,6 +101,34 @@ def _dated_snapshot(tape, source, start, end):
     if snapshot and snapshot["start"] <= start.isoformat() and snapshot["end"] >= end.isoformat():
         return snapshot
     return None
+
+
+def fill_provider_gaps(tape, ticker):
+    """Carry the last published close onto the feed's known gap sessions.
+
+    The index is computed on those days but the provider publishes no close
+    (^STOXX50E at Yahoo on Swiss holidays). Decided by Philippe on 05/12/2026:
+    a strike, a fixing or a mark on such a day takes the previous close. Each
+    substitution is kept with the tape, then reported by the case."""
+    if tape.get("error") or not tape.get("days"):
+        return
+    days, spots = list(tape["days"]), list(tape["spots"])
+    first, last = date.fromisoformat(days[0]), date.fromisoformat(tape["end"])
+    gaps = provider_gap_days(ticker, tape["venue"], first, last) - set(days)
+    if not gaps:
+        return
+    fills = {fill["date"]: fill for fill in tape.get("provider_gap_fills", [])}
+    for gap in sorted(gaps):
+        index = bisect_left(days, gap)
+        if not index:
+            continue
+        previous = days[index - 1]
+        source = fills[previous]["source_date"] if previous in fills else previous
+        days.insert(index, gap)
+        spots.insert(index, spots[index - 1])
+        fills[gap] = {"date": gap, "source_date": source, "close": spots[index]}
+    tape["days"], tape["spots"] = days, spots
+    tape["provider_gap_fills"] = sorted(fills.values(), key=lambda fill: fill["date"])
 
 
 def freeze_spot_sessions(tape):
@@ -390,6 +419,7 @@ def _worker(engine, run_id, stop):
                         tapes[ticker] = {"error": str(exc)}
                 try:
                     freeze_spot_sessions(tapes[ticker])
+                    fill_provider_gaps(tapes[ticker], ticker)
                 except ValueError as exc:
                     tapes[ticker] = {"error": f"Calendrier de cotation indisponible pour {ticker} : {exc}"}
             for ticker, tape in tapes.items():

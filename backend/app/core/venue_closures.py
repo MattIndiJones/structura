@@ -40,6 +40,13 @@ INDEX_CALENDARS = {'^STOXX50E': 'XEUR', '^FCHI': 'XPAR', '^GDAXI': 'XETR', '^FTS
                    '^IBEX': 'XMAD', '^SSMI': 'XSWX', '^N225': 'XTKS', '^HSI': 'XHKG',
                    '^GSPC': 'XNYS', '^NDX': 'XNAS', '^DJI': 'XNYS', '^RUT': 'XNYS'}
 
+# Calendar the feed actually publishes on, when it differs from the index's.
+# Its missing sessions are known provider gaps: they stay missing (no close is
+# filled), but a realized-volatility estimator leaves out the return that spans
+# one instead of refusing the whole window. Decided by Philippe on 05/12/2026:
+# the gaps recur at most five months apart, so no 252-session window passed.
+PUBLICATION_CALENDARS = {'^STOXX50E': 'XSWX'}
+
 
 def venue_calendar(ticker: str, source: dict | None = None) -> str | None:
     """Exchange calendar name of a listing, never inferred from its currency."""
