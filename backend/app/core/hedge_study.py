@@ -125,6 +125,16 @@ class EffectiveCashDividend(CashDividend):
     payment_date_estimated: bool = False
 
 
+class TickerDividendYield(StudyInput):
+    """Pricing yield entered for one underlying; it takes precedence over the trailing yield."""
+    ticker: Ticker
+    dividend: float = Field(ge=0, le=.25)
+
+
+# The ECB publishes its euro area AAA zero curve from this date onwards.
+ECB_CURVE_START = date(2004, 9, 6)
+
+
 VolLevel = Annotated[float, Field(ge=.02, le=1.5)]
 VSTOXX_UNDERLYINGS = frozenset({"^STOXX50E", "SX5E"})
 
@@ -234,6 +244,15 @@ class HedgeStudyRequest(StudyInput):
     option_quotes: list[OptionQuote] = Field(default_factory=list, max_length=80_000)
     cash_dividends: list[CashDividend] = Field(default_factory=list, max_length=2000)
     cash_dividend_source: Literal["manual", "yahoo"] = "manual"
+    # Desk conventions. The defaults replay archived studies unchanged; the screens send the desk ones.
+    fixing_execution: bool = False
+    rates_source: Literal["manual", "ecb"] = "manual"
+    funding_convention: Literal["ois", "ftp"] = "ois"
+    dividend_yield_source: Literal["manual", "trailing"] = "manual"
+    ticker_dividends: list[TickerDividendYield] = Field(default_factory=list, max_length=6)
+    index_hedge: Literal["spot", "synthetic_future"] = "spot"
+    # A backtest campaign also replays its issuances as one netted book; archived studies did not.
+    book: bool = False
     dated_volatility: list[DatedVolatility] = Field(default_factory=list, max_length=15_000)
     volatility_source: Literal["manual", "imported", "vstoxx", "realized", "pricer"] | None = None
     compute_dv01: bool = False
@@ -289,4 +308,15 @@ class HedgeStudyRequest(StudyInput):
             raise ValueError("Agréger les dividendes d’un titre de mêmes dates de détachement et de paiement.")
         if not {s.upper() for s in self.search.holdout_tickers} <= {s.upper() for s in self.tickers}:
             raise ValueError("Les titres réservés doivent appartenir à l’univers de l’étude.")
+        overrides = [row.ticker.upper() for row in self.ticker_dividends]
+        if len(set(overrides)) != len(overrides) or not set(overrides) <= symbols:
+            raise ValueError("Saisir au plus un rendement de dividende par sous-jacent de l’étude.")
+        if self.dividend_yield_source == "trailing" and self.cash_dividend_source != "yahoo":
+            raise ValueError("Le rendement glissant se lit dans les détachements Yahoo : "
+                             "encaisser aussi les dividendes de la couverture depuis Yahoo.")
+        if self.rates_source == "ecb":
+            if self.market.yield_curve:
+                raise ValueError("La courbe BCE datée remplace la courbe de taux saisie : vider cette dernière.")
+            if min(self.launches) < ECB_CURVE_START:
+                raise ValueError("La courbe AAA de la BCE n’est publiée que depuis le 06/09/2004.")
         return self

@@ -16,15 +16,18 @@ from sqlmodel import Session, select
 
 from ..core.calendars import OBSERVATION_CODES
 from ..core.hedge_backtest import QuoteBook, replay_issuance
+from ..core.hedge_book import replay_book
 from ..core.hedge_pnl import add_archived_option_attribution
-from ..core.hedge_pricing import HedgePricer, PRICING_VERSION, PriceCache
+from ..core.hedge_pricing import DividendTape, HedgePricer, PRICING_VERSION, PriceCache, RateHistory
 from ..core.hedge_search import historical_regime, solve_study, study_rules
 from ..core.hedge_study import HedgeStudyRequest
 from ..core.valuation_context import canonical_fingerprint, canonical_json
 from ..core.venue_closures import venue_calendar
-from ..db.models import HedgePriceRecord, HedgeStudyRun
+from ..db.models import HedgePriceRecord, HedgeStudyRun, Underlying
+from ..db.underlyings_seed import seeded_asset_class
 from .calibration_sessions import calibration_session_days
 from .hedge_market_vol import load_pricer_volatility, load_realized_volatility, load_short_volatility_tape, load_vstoxx
+from .hedge_rates import load_ecb_rates
 from .market_data import load_hist_prices, load_yahoo_cash_dividends
 
 
@@ -34,6 +37,8 @@ DELETED = "deleted"
 MAX_JOBS = 6
 BACKTEST_ENGINE_FILES = ("hedge_backtest.py", "hedge_pricing.py", "hedge_study.py", "hedge_pnl.py", "hedge_search.py", "hedge_vega_target.py")
 HISTORICAL_VOLATILITY_SOURCES = {"pricer", "vstoxx", "realized"}
+# A trailing twelve-month yield at the first strike needs the detachments of the year before it.
+TRAILING_DIVIDEND_LOOKBACK_DAYS = 370
 _lock = Lock()
 _jobs = {}
 _executor = None
@@ -149,10 +154,45 @@ def load_volatility_tapes(request, tapes, old_tapes, check, progress):
     check()
 
 
-def load_cash_dividend_tapes(request, tapes, old_tapes, check, progress):
-    if request.cash_dividend_source != "yahoo" or request.mode == "launch":
+def _study_end(request):
+    if request.mode == "launch":
+        return min(request.end_date, max(request.launches) + timedelta(days=10))
+    return request.end_date
+
+
+def catalogue_asset_class(session, ticker):
+    """Index or equity as the catalogue states it; the seed answers for an uncatalogued symbol."""
+    classes = set(session.exec(select(Underlying.asset_class).where(Underlying.ticker == ticker)).all())
+    return next((value for value in ("index", "equity") if value in classes), seeded_asset_class(ticker))
+
+
+def load_rate_tapes(request, tapes, old_tapes, check, progress):
+    if request.rates_source != "ecb":
         return
-    start, end = min(request.launches), request.end_date
+    start, end = min(request.launches), _study_end(request)
+    shared = next((snapshot for tape in old_tapes.values()
+                   if (snapshot := _dated_snapshot(tape, "ecb_rates", start, end)) and not snapshot.get("error")), None)
+    for tape in tapes.values():
+        check()
+        if tape.get("error"):
+            continue
+        if shared is None:
+            progress("Chargement des taux BCE (€STR et courbe AAA)")
+            try:
+                shared = load_ecb_rates(start, end)
+            except ValueError as exc:
+                shared = {"start": start.isoformat(), "end": end.isoformat(), "provider": "ECB", "error": str(exc)}
+        tape["ecb_rates"] = shared
+    check()
+
+
+def load_cash_dividend_tapes(request, tapes, old_tapes, check, progress):
+    trailing = request.dividend_yield_source == "trailing"
+    if not trailing and (request.cash_dividend_source != "yahoo" or request.mode == "launch"):
+        return
+    start, end = min(request.launches), _study_end(request)
+    if trailing:
+        start -= timedelta(days=TRAILING_DIVIDEND_LOOKBACK_DAYS)
     for ticker, tape in tapes.items():
         check()
         if tape.get("error"):
@@ -196,7 +236,12 @@ def run_study(request, tapes, cache, check=lambda: None, progress=lambda _messag
     quotes = QuoteBook(request.option_quotes if request.option_execution == "quotes" else [])
     volatility_source = request.selected_volatility_source
     volatility_snapshots = {ticker: tape[volatility_source] for ticker, tape in tapes.items() if volatility_source in tape}
-    pricer = HedgePricer(request, cache, volatility_snapshots)
+    rate_snapshot = next((tape["ecb_rates"] for tape in tapes.values() if "ecb_rates" in tape), None)
+    rates = RateHistory(rate_snapshot) if request.rates_source == "ecb" else None
+    asset_classes = {ticker: tape.get("asset_class") or seeded_asset_class(ticker) for ticker, tape in tapes.items()}
+    dividend_tapes = {ticker: DividendTape.from_tape(request, ticker, tape, asset_classes[ticker])
+                      for ticker, tape in tapes.items() if not tape.get("error")}
+    pricer = HedgePricer(request, cache, volatility_snapshots, rates=rates, dividend_tapes=dividend_tapes)
     cases, exclusions = [], []
     number = 0
     total = len(request.tickers) * len(request.launches)
@@ -238,15 +283,30 @@ def run_study(request, tapes, cache, check=lambda: None, progress=lambda _messag
         raise ValueError(exclusions[0]["reason"] if exclusions else "Aucune émission exploitable.")
     if request.mode == "solve":
         progress("Validation chronologique et sous-jacents réservés")
+    book = None
+    if request.book and request.mode == "backtest" and len(cases) > 1:
+        progress("Book netté des émissions")
+        try:
+            book = replay_book(request, tapes, cases, pricer, rules, quotes, check, progress)
+        except ValueError as exc:
+            book = {"error": str(exc)}
     result = {
         "version": PRICING_VERSION, "cases": cases, "exclusions": exclusions,
         "cache": {"reused": cache.hits, "computed": cache.misses},
         "option_execution": request.option_execution,
         "evaluated_rules": [rule.model_dump(mode="json") for rule in rules],
         "market_assumptions": "dated_and_manual" if volatility_source == "imported" else volatility_source,
+        "conventions": {
+            "fixing_execution": request.fixing_execution, "rates_source": request.rates_source,
+            "funding_convention": request.funding_convention, "dividend_yield_source": request.dividend_yield_source,
+            "index_hedge": request.index_hedge,
+            "rates": ({key: value for key, value in rate_snapshot.items() if key not in {"overnight", "curve"}}
+                      if rates else None),
+        },
         "market_sources": {
             ticker: {
                 **{key: tape.get(key) for key in ("venue", "source", "regime_source", "regime_error")},
+                "asset_class": asset_classes[ticker],
                 **({"volatility": {key: value for key, value in tape[volatility_source].items()
                                    if key not in {"levels", "observations"}}}
                    if volatility_source in tape else {}),
@@ -255,6 +315,8 @@ def run_study(request, tapes, cache, check=lambda: None, progress=lambda _messag
         },
         "solver": solve_study(cases, request, rules) if request.mode == "solve" else None,
     }
+    if book is not None:
+        result["book"] = book
     return result
 
 
@@ -330,7 +392,11 @@ def _worker(engine, run_id, stop):
                     freeze_spot_sessions(tapes[ticker])
                 except ValueError as exc:
                     tapes[ticker] = {"error": f"Calendrier de cotation indisponible pour {ticker} : {exc}"}
+            for ticker, tape in tapes.items():
+                if not tape.get("error"):
+                    tape.setdefault("asset_class", catalogue_asset_class(session, ticker))
             load_volatility_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
+            load_rate_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
             load_cash_dividend_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
             load_short_volatility_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
             row.tape_json = canonical_json(tapes)

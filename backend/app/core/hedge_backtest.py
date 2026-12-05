@@ -97,6 +97,8 @@ class Book:
     rule: HedgeRule
     cash: float
     initial_margin: float
+    # Notional the rule's bands, budgets and limits are expressed against: the note by default, a book's live notional.
+    nominal: float | None = None
     shares: float = 0.
     positions: dict[Vanilla, int] = field(default_factory=dict)
     option_marks: dict[Vanilla, tuple[float, float]] = field(default_factory=dict)
@@ -112,6 +114,8 @@ class Book:
     option_spot_dividend_due: dict = field(default_factory=lambda: defaultdict(float))
     note_cash: float = 0.
     funding: float = 0.
+    ftp: float = 0.
+    dividend_carry: float = 0.
     borrow: float = 0.
     fees: float = 0.
     turnover: float = 0.
@@ -146,19 +150,33 @@ class Book:
     dividend_due: dict = field(default_factory=lambda: defaultdict(float))
     rows: list = field(default_factory=list)
 
+    def scale(self, request):
+        return request.terms.nominal if self.nominal is None else self.nominal
+
     @property
     def combined_hedge(self):
         return bool(self.rule.delta_days and self.rule.vega_days)
 
-    def fund(self, pricer, elapsed, last_spot):
+    def fund(self, pricer, previous_day, day, last_spot, liability=0., maturity=0., *, borrow=True):
+        elapsed = yearfrac(previous_day, day)
         if elapsed <= 0:
             return
-        market = pricer.market
-        interest = self.cash * expm1((pricer.cash_rate(elapsed) + (market.cash_spread if self.cash < 0 else 0)) * elapsed)
-        borrow = max(0., -self.shares) * last_spot * market.borrow_rate * elapsed
-        self.funding += interest
-        self.borrow += borrow
-        self.cash += interest - borrow
+        market, request = pricer.market, pricer.request
+        spread = market.cash_spread if self.cash < 0 else 0.
+        if request.rates_source == "ecb":
+            # Overnight money-market carry, ACT/360, at the last fixing published before the period.
+            interest = self.cash * (pricer.overnight_rate(previous_day) + spread) * (day - previous_day).days / 360
+        else:
+            interest = self.cash * expm1((pricer.cash_rate(elapsed) + spread) * elapsed)
+        ftp = 0.
+        if request.funding_convention == "ftp" and liability > 0:
+            # Treasury credits the issuer spread on what the note still owes, whatever the cash finances.
+            ftp = liability * expm1(pricer.funding_spread(maturity) * elapsed)
+        borrowed = max(0., -self.shares) * last_spot * market.borrow_rate * elapsed if borrow else 0.
+        self.funding += interest + ftp
+        self.ftp += ftp
+        self.borrow += borrowed
+        self.cash += interest + ftp - borrowed
 
     def record_order(self, orders, day, intent, kind, amount, mid, execution, multiplier, fee, contract=None,
                      *, used_gap=False):
@@ -320,10 +338,10 @@ def equivalent_option_notional(positions, spot):
 class OptionGuard:
     """Size the option sleeve against gross equivalent spot and scenario loss."""
 
-    def __init__(self, pricer, ticker, day, spot, rule):
+    def __init__(self, pricer, ticker, day, spot, rule, nominal=None):
         self.pricer, self.ticker, self.day, self.spot = pricer, ticker, day, spot
         self.rule = rule
-        nominal = pricer.request.terms.nominal
+        nominal = pricer.request.terms.nominal if nominal is None else nominal
         self.notional_limit = nominal * rule.option_notional_limit
         self.stress_limit = nominal * rule.option_stress.loss_limit if rule.option_stress else 0.
         self.scenarios = {}
@@ -377,7 +395,7 @@ class OptionGuard:
 
 def spot_target(book, spot, note_delta, option_delta, request):
     residual = note_delta + option_delta + book.shares
-    if abs(residual * spot * .01) <= request.terms.nominal * book.rule.delta_band_bp / 10000:
+    if abs(residual * spot * .01) <= book.scale(request) * book.rule.delta_band_bp / 10000:
         return None
     lot = request.costs.spot_lot
     return round(-(note_delta + option_delta) / lot) * lot
@@ -446,7 +464,7 @@ def estimated_hedge_cost(book, ticker, day, spot, delta, targets, risks, request
 def option_targets(book, ticker, day, spot, delta, vega, risks, pricer, quotes, venue, closing):
     rule, request = book.rule, pricer.request
     limit = request.costs.max_option_contracts
-    tolerance = request.terms.nominal * rule.vega_band_bp / 10000
+    tolerance = book.scale(request) * rule.vega_band_bp / 10000
     if not closing and abs(vega + portfolio_greek(book.positions, risks, "vega")) <= tolerance:
         return None
 
@@ -467,7 +485,7 @@ def option_targets(book, ticker, day, spot, delta, vega, risks, pricer, quotes, 
         expiry = max((held.expiry for held in positions), default=None)
         if expiry is None:
             expiry = adjust(day + relativedelta(months=rule.option_months), venue, BusinessDayConvention.FOLLOWING)
-        strike = round(pricer.forward(spot, yearfrac(day, expiry)) * rule.option_moneyness, 4)
+        strike = round(pricer.forward(ticker, day, spot, yearfrac(day, expiry)) * rule.option_moneyness, 4)
         contract = (quotes.select(ticker, day, rule, expiry, strike) if request.option_execution == "quotes"
                     else Vanilla(expiry, strike, rule.option_kind, request.costs.synthetic_option_multiplier))
     if contract is None:
@@ -526,7 +544,7 @@ def signal(book, ticker, day, spot, index, active, exposure, option_risks, price
     if not (option_due or delta_due or forced_reduction):
         return
     book.reviewed += 1
-    nominal = request.terms.nominal
+    nominal = book.scale(request)
     delta = exposure.get("delta", 0.) * -nominal
     vega = exposure.get("vega", 0.) * -nominal
     decision = (signed_vega_target(rule.vega_target, vega, nominal, short_observation)
@@ -657,6 +675,7 @@ def fixing_stresses(issuance, ticker, day, spot, history, exposure, books, price
 
 
 def cash_dividend_schedule(request, tape, ticker, strike, end):
+    """Detachments paid to a spot hedge; a synthetic index future receives the pricing yield instead."""
     imported = [EffectiveCashDividend(**item.model_dump(), source="imported") for item in request.cash_dividends
                 if item.ticker.upper() == ticker and strike <= item.ex_date <= end]
     snapshot = tape.get("cash_dividends_yahoo", {}) if request.cash_dividend_source == "yahoo" else {}
@@ -686,6 +705,10 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
     if request.mode == "launch":
         end = strike
     cash_dividends, dividend_snapshot = cash_dividend_schedule(request, tape, ticker, strike, end)
+    synthetic = pricer.synthetic_future(ticker)
+    ignored_dividends = []
+    if synthetic:
+        ignored_dividends, cash_dividends = cash_dividends, []
     stop = bisect_left(dates, (end + timedelta(days=1)).isoformat())
     expected = set(sessions[session_start:bisect_right(sessions, end.isoformat())])
     day_set = set(expected)
@@ -711,6 +734,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
     active = True
     previous_day, previous_spot, position_index = strike, spots[start], start
     previous_note_price = 0.
+    previous_liability = 0.
     market_index = -1
     volatility_usage = defaultdict(int)
     stress_results = [] if detail and request.compute_fixing_stress and request.mode != "launch" else None
@@ -782,8 +806,13 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                            "maturity": issuance.maturity.isoformat(),
                            "payment_date": issuance.product.payment_date.isoformat(),
                            "observations": [d.isoformat() for d in issuance.observations],
-                           "schedule": issuance.product.frozen_schedule}
-            books = [Book(rule, (price_client - terms.distribution_fee) * nominal, margin, peak=margin)
+                           "schedule": issuance.product.frozen_schedule,
+                           "carry": {"rate_source": request.rates_source, "short_rate": pricer.short_rate(strike),
+                                     "curve": pricer.rate_curve(strike),
+                                     "dividend_yield": pricer.dividend_yield(ticker, strike),
+                                     "dividend_source": pricer.dividend_source(ticker),
+                                     "index_hedge": "synthetic_future" if synthetic else "spot"}}
+            books = [Book(rule, (price_client - terms.distribution_fee) * nominal, margin, nominal=nominal, peak=margin)
                      for rule in rules]
             if request.mode == "launch":
                 break
@@ -798,6 +827,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
         note_value = -exposure["price"] * nominal
         gap_risks = {}
         portfolio_shocks = {}
+        same_close = request.fixing_execution and tradable and (day == strike or (was_active and not active))
         for book in books:
             rule = book.rule
             guard = (OptionGuard(pricer, ticker, day, spot, rule)
@@ -806,7 +836,17 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
             fees_before, funding_before = book.fees, book.funding - book.borrow
             spot_pnl = book.shares * (spot - previous_spot)
             dividend_accrued = 0.
-            book.fund(pricer, yearfrac(previous_day, day), previous_spot)
+            book.fund(pricer, previous_day, day, previous_spot, previous_liability,
+                      max(0., yearfrac(previous_day, issuance.product.payment_date)), borrow=not synthetic)
+            if synthetic and day > previous_day:
+                # The future's basis pays the pricing yield continuously; realized detachments are not the desk's risk.
+                accrual = pricer.dividend_yield(ticker, previous_day) * previous_spot * yearfrac(previous_day, day)
+                book.cash += book.shares * accrual
+                book.spot_cash += book.shares * accrual
+                book.dividend_carry += book.shares * accrual
+                dividend_accrued += book.shares * accrual
+                if book.combined_hedge:
+                    book.option_spot_cash += book.option_spot_shares * accrual
             for dividend in dividends_by_ex.get(day, ()):
                 accrued = book.shares * dividend.amount
                 book.dividend_due[dividend.payment_date] += accrued
@@ -850,59 +890,33 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
             if tradable:
                 option_event = execute(book, ticker, day, spot, pricer, quotes, orders, detail=detail, guard=guard) or option_event
             option_delta_review = request.review_delta_after_option and book.combined_hedge and option_event
-            option_value = 0.
-            option_risks, option_positions = {}, []
-            book.option_marks.clear()
-            for contract, quantity in book.positions.items():
-                risk = pricer.vanilla(contract, ticker, day, spot, require)
-                option_risks[contract] = risk
-                quote = quotes.get(ticker, day, contract) if quoted else None
-                if quoted and not quote:
-                    book.model_marks += 1
-                units = quantity * contract.multiplier
-                mid = (quote.bid + quote.ask) / 2 if quote else risk["price"]
-                value = mid * units
-                option_value += value
-                book.option_marks[contract] = value, risk.get("delta", 0.) * units
-                if detail:
-                    option_positions.append({
-                        **option_detail(contract), "quantity": quantity, "value": value,
-                        "implied_vol": risk.get("implied_vol"), "mark_source": "quote" if quote else "model",
-                        "unit_price": mid, "model_price": risk["price"],
-                        "delta_per_unit": risk.get("delta"), "vega_per_unit": risk.get("vega"),
-                        "delta_units": risk["delta"] * units if "delta" in risk else None,
-                        "vega": risk["vega"] * units if "vega" in risk else None,
-                    })
-            book.option_value = option_value
-            delta_product_units = -exposure.get("delta", 0.) * nominal
-            delta_options_units = portfolio_greek(book.positions, option_risks, "delta")
-            delta = (delta_product_units + book.shares + delta_options_units) * spot * .01
-            vega_product = -exposure.get("vega", 0.) * nominal
-            vega_options = portfolio_greek(book.positions, option_risks, "vega")
-            vega = vega_product + vega_options
-            dv01 = -exposure.get("dv01", 0.) * nominal + portfolio_greek(book.positions, option_risks, "dv01")
-            share_value = book.shares * spot
-            pending_div = sum(book.dividend_due.values())
-            total = book.cash + note_value + pending_note + share_value + option_value + pending_div
-            change = 0. if book.prev_equity is None else total - book.prev_equity
-            if at_fixing:
-                book.worst_fixing_pnl = change if book.worst_fixing_pnl is None else min(book.worst_fixing_pnl, change)
-            book.worst_day = min(book.worst_day, change)
-            book.peak = max(book.peak, total)
-            book.max_drawdown = max(book.max_drawdown, book.peak - total)
-            book.max_delta = max(book.max_delta, abs(delta))
-            book.max_vega = max(book.max_vega, abs(vega))
-            if "vega" in require:
-                book.last_vega = vega
-                if tradable:
-                    book.abs_vega_total += abs(vega)
-                    book.vega_sessions += 1
-            notional, stress_loss = guard.measure(book.positions) if guard else (equivalent_option_notional(book.positions, spot), None)
-            book.max_option_notional = max(book.max_option_notional, notional)
-            book.max_option_stress_loss = max(book.max_option_stress_loss, stress_loss or 0.)
-            breach = guard is not None and any(guard.breach(notional, stress_loss))
-            book.option_limit_breach_days += bool(tradable and breach)
-            book.prev_equity = total
+
+            def mark_options(count_model_marks=True):
+                value, risks, positions = 0., {}, []
+                book.option_marks.clear()
+                for contract, quantity in book.positions.items():
+                    risk = pricer.vanilla(contract, ticker, day, spot, require)
+                    risks[contract] = risk
+                    quote = quotes.get(ticker, day, contract) if quoted else None
+                    if quoted and not quote and count_model_marks:
+                        book.model_marks += 1
+                    units = quantity * contract.multiplier
+                    mid = (quote.bid + quote.ask) / 2 if quote else risk["price"]
+                    value += mid * units
+                    book.option_marks[contract] = mid * units, risk.get("delta", 0.) * units
+                    if detail:
+                        positions.append({
+                            **option_detail(contract), "quantity": quantity, "value": mid * units,
+                            "implied_vol": risk.get("implied_vol"), "mark_source": "quote" if quote else "model",
+                            "unit_price": mid, "model_price": risk["price"],
+                            "delta_per_unit": risk.get("delta"), "vega_per_unit": risk.get("vega"),
+                            "delta_units": risk["delta"] * units if "delta" in risk else None,
+                            "vega": risk["vega"] * units if "vega" in risk else None,
+                        })
+                book.option_value = value
+                return risks, positions
+
+            option_risks, option_positions = mark_options()
             gap_mark, gap_fixing = None, None
             if tradable and active and book.rule.barrier_gaps:
                 gaps = active_barrier_gaps(issuance, book.rule, day, spot, venue)
@@ -923,7 +937,58 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                         "contractual_gamma": exposure["gamma"] * gamma_factor, "gapped_gamma": gapped["gamma"] * gamma_factor,
                         "used_for_delta": False, "target_units": None,
                     }
-            journal = None
+            journal = {} if detail else None
+            if tradable:
+                observation, shock = None, None
+                if active and rule.vega_days and rule.vega_target:
+                    config = rule.vega_target
+                    observation = short_signals.get((config.window_sessions, config.trend_sessions), {}).get(day_text)
+                    shock_key = (config.spot_shock, config.vol_shock)
+                    if shock_key not in portfolio_shocks:
+                        portfolio_shocks[shock_key] = PortfolioShock(pricer, issuance, ticker, day, spot, history,
+                                                                    exposure["price"], *shock_key)
+                    shock = portfolio_shocks[shock_key]
+                signal(book, ticker, day, spot, market_index, active, exposure, option_risks, pricer, quotes, venue,
+                       gap_mark=gap_mark, gap_fixing=gap_fixing, option_delta_review=option_delta_review, journal=journal,
+                       guard=guard, short_observation=observation, portfolio_shock=shock)
+                # Desk practice: the initial hedge and the contractual unwind trade in the fixing close itself.
+                if same_close and book.pending is not None:
+                    execute(book, ticker, day, spot, pricer, quotes, orders, detail=detail, guard=guard)
+                    option_risks, option_positions = mark_options(count_model_marks=False)
+            option_value = book.option_value
+            delta_product_units = -exposure.get("delta", 0.) * nominal
+            delta_options_units = portfolio_greek(book.positions, option_risks, "delta")
+            delta = (delta_product_units + book.shares + delta_options_units) * spot * .01
+            vega_product = -exposure.get("vega", 0.) * nominal
+            vega_options = portfolio_greek(book.positions, option_risks, "vega")
+            vega = vega_product + vega_options
+            dv01 = -exposure.get("dv01", 0.) * nominal + portfolio_greek(book.positions, option_risks, "dv01")
+            share_value = book.shares * spot
+            pending_div = sum(book.dividend_due.values())
+            total = book.cash + note_value + pending_note + share_value + option_value + pending_div
+            if book.prev_equity is not None:
+                change = total - book.prev_equity
+            else:
+                # Only a hedge traded in the strike close moves the book off its initial margin that day.
+                change = total - book.initial_margin if same_close else 0.
+            if at_fixing:
+                book.worst_fixing_pnl = change if book.worst_fixing_pnl is None else min(book.worst_fixing_pnl, change)
+            book.worst_day = min(book.worst_day, change)
+            book.peak = max(book.peak, total)
+            book.max_drawdown = max(book.max_drawdown, book.peak - total)
+            book.max_delta = max(book.max_delta, abs(delta))
+            book.max_vega = max(book.max_vega, abs(vega))
+            if "vega" in require:
+                book.last_vega = vega
+                if tradable:
+                    book.abs_vega_total += abs(vega)
+                    book.vega_sessions += 1
+            notional, stress_loss = guard.measure(book.positions) if guard else (equivalent_option_notional(book.positions, spot), None)
+            book.max_option_notional = max(book.max_option_notional, notional)
+            book.max_option_stress_loss = max(book.max_option_stress_loss, stress_loss or 0.)
+            breach = guard is not None and any(guard.breach(notional, stress_loss))
+            book.option_limit_breach_days += bool(tradable and breach)
+            book.prev_equity = total
             if detail:
                 pnl_explain = reconcile_pnl(change, product_effects, option_effects, spot_pnl,
                                             fees_before - book.fees, book.funding - book.borrow - funding_before,
@@ -932,7 +997,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                 gamma_product = -exposure["gamma"] * nominal * gamma_move
                 gamma_options = portfolio_greek(book.positions, option_risks, "gamma") * gamma_move
                 single = option_positions[0] if len(option_positions) == 1 else {}
-                journal = {
+                journal.update({
                     "date": day_text, "market_session": tradable, "spot": spot, "active": active,
                     "pnl": total, "change": change, "cash": book.cash, "note": note_value,
                     "pnl_explain": pnl_explain,
@@ -955,24 +1020,12 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                     "option_notional": notional, "option_stress_loss": stress_loss, "option_limit_breach": breach,
                     "note_cash": amount_due, "dividend_cash": dividend_payment, "orders": orders,
                     "fixing": at_fixing, "barrier_gap": gap_mark,
-                }
+                })
                 book.rows.append(journal)
-            if tradable:
-                observation, shock = None, None
-                if active and rule.vega_days and rule.vega_target:
-                    config = rule.vega_target
-                    observation = short_signals.get((config.window_sessions, config.trend_sessions), {}).get(day_text)
-                    shock_key = (config.spot_shock, config.vol_shock)
-                    if shock_key not in portfolio_shocks:
-                        portfolio_shocks[shock_key] = PortfolioShock(pricer, issuance, ticker, day, spot, history,
-                                                                    exposure["price"], *shock_key)
-                    shock = portfolio_shocks[shock_key]
-                signal(book, ticker, day, spot, market_index, active, exposure, option_risks, pricer, quotes, venue,
-                       gap_mark=gap_mark, gap_fixing=gap_fixing, option_delta_review=option_delta_review, journal=journal,
-                       guard=guard, short_observation=observation, portfolio_shock=shock)
         daily_progress()
         previous_day, previous_spot = day, spot
         previous_note_price = exposure["price"]
+        previous_liability = max(0., -(note_value + pending_note))
         if not active and not pending_note and all(not (book.shares or book.positions or book.dividend_due) for book in books):
             break
     settled = not active and not pending_note and all(
@@ -987,6 +1040,9 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
         "volatility_usage": dict(volatility_usage),
         **({"dividend_data": {
             "source": request.cash_dividend_source,
+            "yield_source": pricer.dividend_source(ticker),
+            "index_hedge": "synthetic_future" if synthetic else "spot",
+            "ignored_rows": [item.model_dump(mode="json") for item in ignored_dividends if item.ex_date <= previous_day],
             "yahoo_error": dividend_snapshot.get("error", None if dividend_snapshot else "Série Yahoo indisponible.")
             if request.cash_dividend_source == "yahoo" else None,
             "yahoo_fetched_at": dividend_snapshot.get("fetched_at"),
@@ -1017,7 +1073,8 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                 "reviewed": book.reviewed, "rebalances": book.fills, "rejected": book.rejected,
                 "model_marks": book.model_marks, "capped_orders": book.limit_days,
                 "skipped_signals": book.skipped_signals,
-                "funding": book.funding, "borrow": book.borrow,
+                "funding": book.funding, "borrow": book.borrow, "funding_ftp": book.ftp,
+                "dividend_carry": book.dividend_carry if synthetic else None,
                 "option_attribution": book.option_attribution.summary(
                     book.option_value + book.option_cash, -book.option_fees,
                     complete=option_explain_enabled or book.option_orders == 0),

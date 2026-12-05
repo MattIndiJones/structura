@@ -498,7 +498,7 @@ def test_forward_review_selects_the_current_strike_and_sizes_the_residual(limit,
     book = Book(request.rules[0], 10_000., 0., positions={old: -30})
     pricer = SimpleNamespace(
         request=request,
-        forward=lambda spot, _maturity: spot,
+        forward=lambda _ticker, _asof, spot, _maturity: spot,
         vanilla=lambda contract, *_: {"price": 2., "delta": -.30, "vega": .1},
     )
     day = date(2024, 2, 1)

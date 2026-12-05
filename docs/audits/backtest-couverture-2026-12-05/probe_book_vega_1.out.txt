@@ -1,0 +1,10 @@
+Revue vega toutes les 1 séance(s)
+Book     P&L    -81,206  frais  13,100  plafonnés 15   {'orders': 61, 'contracts': 449700, 'premium': 554301.326120325, 'option_fees': 11086.026522406508, 'spot_fees': 2014.1584121398737, 'mean_tenor_days': 75.22950819672131}
+Émission 2024-01-02  P&L    -17,209  frais     437   {'orders': 12, 'contracts': 9828, 'premium': 12747.673785580731, 'option_fees': 254.9534757116152, 'spot_fees': 182.08164969998924, 'mean_tenor_days': 124.16666666666667}
+Émission 2024-02-01  P&L    -17,006  frais     442   {'orders': 14, 'contracts': 11540, 'premium': 14121.005847008806, 'option_fees': 282.42011694017646, 'spot_fees': 160.07915149998692, 'mean_tenor_days': 115.0}
+Émission 2024-03-01  P&L    -13,975  frais   2,702   {'orders': 64, 'contracts': 177690, 'premium': 113343.85756011226, 'option_fees': 2266.8771512022454, 'spot_fees': 435.29735601995907, 'mean_tenor_days': 51.890625}
+Émission 2024-04-02  P&L    -17,440  frais   4,118   {'orders': 97, 'contracts': 212280, 'premium': 174554.77460174952, 'option_fees': 3491.0954920349945, 'spot_fees': 626.7054288199414, 'mean_tenor_days': 63.22680412371134}
+Émission 2024-05-02  P&L    -11,945  frais   5,777   {'orders': 138, 'contracts': 252512, 'premium': 251944.48632761717, 'option_fees': 5038.88972655235, 'spot_fees': 737.9496541599151, 'mean_tenor_days': 82.01449275362319}
+Émission 2024-06-03  P&L    -14,220  frais     475   {'orders': 18, 'contracts': 18054, 'premium': 16179.537793455998, 'option_fees': 323.5907558691201, 'spot_fees': 151.25186951998325, 'mean_tenor_days': 121.83333333333333}
+Isolées  P&L    -91,794  frais  13,951   {'orders': 343, 'contracts': 681904, 'premium': 582891.3359155245, 'option_fees': 11657.826718310502, 'spot_fees': 2293.365109719775}
+Position options du book toutes les 20 séances : [('2024-01-02', 0), ('2024-01-30', -225), ('2024-02-27', -787), ('2024-03-26', -3843), ('2024-04-25', -3843), ('2024-05-24', -100000), ('2024-06-21', -26003), ('2024-07-19', -14838), ('2024-08-16', -11589), ('2024-09-13', -6919), ('2024-10-11', -8230)]

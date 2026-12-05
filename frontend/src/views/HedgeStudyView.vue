@@ -57,6 +57,7 @@
               <label>Date d’arrêté<input v-model="form.endDate" class="hedge-input" type="date" :max="yesterday" required></label>
               <label>Nombre de dates de départ<input v-model.number="form.launchCount" class="hedge-input" type="number" min="1" max="36" required></label>
               <label v-if="form.launchCount > 1">Espacement en mois<input v-model.number="form.launchGap" class="hedge-input" type="number" min="1" max="36" required></label>
+              <label v-if="form.launchCount > 1 || form.tickers.length > 1" class="hedge-inline" title="Rejoue aussi les émissions ensemble : une couverture par sous-jacent sur le delta et le vega nets, P&amp;L, VaR et drawdown du book, chocs de fin de mois. Backtest uniquement."><input v-model="form.book" type="checkbox"> Book netté des émissions</label>
               <label>Produit<select v-model="form.terms.family" class="hedge-input"><option value="autocall_athena">Athena européen</option><option value="phoenix">Phoenix</option><option value="phoenix_memoire">Phoenix mémoire</option></select></label>
               <label>Nominal (€)<input v-model.number="form.terms.nominal" class="hedge-input" type="number" min="1" required></label>
               <label>Durée (mois)<input v-model.number="form.terms.months" class="hedge-input" type="number" min="3" max="60" required></label>
@@ -79,8 +80,14 @@
               <label>{{ form.market.model === 'heston' ? 'Vol initiale Heston' : 'Vol ATM' }} (%)<input v-model.number="form.market.volatility" class="hedge-input" type="number" min="2" max="150" step="any" required></label>
               <label>Moteur des vanilles<select v-model="form.vanilla_engine" class="hedge-input"><option value="bs">Black-Scholes sur forward</option><option value="mc">Monte Carlo</option></select></label>
               <label>Exécution des options<select v-model="form.option_execution" class="hedge-input"><option value="synthetic">Synthétique avec frais</option><option value="quotes">Bid/ask historique importé</option></select></label>
-              <label>Taux plat (%)<input v-model.number="form.market.rate" class="hedge-input" type="number" min="-20" max="50" step="any" required></label>
-              <label>Dividende initial (%)<input v-model.number="form.market.dividend" class="hedge-input" type="number" min="0" max="25" step="any" required></label>
+              <label>Exécution du hedge initial et du débouclage<select v-model="form.fixing_execution" class="hedge-input"><option :value="true">Dans la clôture du fixing</option><option :value="false">À la séance suivante</option></select></label>
+              <label>Taux<select v-model="form.rates_source" class="hedge-input"><option value="ecb">Courbe AAA BCE datée · €STR</option><option value="manual">Taux saisi</option></select></label>
+              <label v-if="form.rates_source === 'manual'">Taux plat (%)<input v-model.number="form.market.rate" class="hedge-input" type="number" min="-20" max="50" step="any" required></label>
+              <label>Funding de la note<select v-model="form.funding_convention" class="hedge-input"><option value="ftp">FTP · €STR + spread émetteur sur le passif</option><option value="ois">€STR seul sur le cash</option></select></label>
+              <label>Rendement du dividende<select v-model="form.dividend_yield_source" class="hedge-input"><option value="trailing">Glissant 12 mois daté (Yahoo)</option><option value="manual">Saisi</option></select></label>
+              <label v-if="form.dividend_yield_source === 'manual'">Dividendes encaissés par le hedge<select v-model="form.cash_dividend_source" class="hedge-input"><option value="yahoo">Détachements Yahoo et import</option><option value="manual">Import seul</option></select></label>
+              <label>Couverture des indices<select v-model="form.index_hedge" class="hedge-input"><option value="synthetic_future">Future synthétique (q de pricing)</option><option value="spot">Comptant et détachements</option></select></label>
+              <label>{{ form.dividend_yield_source === 'trailing' ? 'Dividende des indices (%)' : 'Dividende initial (%)' }}<input v-model.number="form.market.dividend" class="hedge-input" type="number" min="0" max="25" step="any" required></label>
               <label>Décroissance du dividende (% par an)<input v-model.number="form.market.dividend_decay" class="hedge-input" type="number" min="0" max="100" step="any" required></label>
               <label>Spread émetteur (pb)<input v-model.number="form.market.issuer_spread" class="hedge-input" type="number" min="0" step="any" required></label>
             </div>
@@ -97,7 +104,10 @@
                   <label>Asymétrie SSVI ρ<input v-model.number="form.market.smile_rho" class="hedge-input" type="number" min="-.99" max=".99" step="any" required></label>
                   <label>Intensité SSVI η<input v-model.number="form.market.smile_eta" class="hedge-input" type="number" min="0" max="2" step="any" required></label>
                 </template>
-                <label>Courbe de taux (année, %) <input v-model="form.rateCurve" class="hedge-input" placeholder="[[1, 2.5], [5, 3.0]]"></label>
+                <label v-for="ticker in form.tickers" :key="'q-' + ticker">Dividende de {{ ticker }} (%)
+                  <input v-model.number="form.tickerDividends[ticker]" class="hedge-input" type="number" min="0" max="25" step="any" placeholder="Hypothèse générale">
+                </label>
+                <label v-if="form.rates_source === 'manual'">Courbe de taux (année, %) <input v-model="form.rateCurve" class="hedge-input" placeholder="[[1, 2.5], [5, 3.0]]"></label>
                 <label>Courbe funding (année, pb) <input v-model="form.fundingCurve" class="hedge-input" placeholder="[[1, 60], [5, 90]]"></label>
                 <label>Vol des taux Hull–White (%)<input v-model.number="form.market.rate_volatility" class="hedge-input" type="number" min="0" max="20" step="any" required></label>
                 <label>Retour à la moyenne des taux<input v-model.number="form.market.rate_mean_reversion" class="hedge-input" type="number" min=".001" max="5" step="any" required></label>
@@ -215,6 +225,8 @@ const defaults = () => ({
   label: 'Étude de couverture', tickers: [], firstDate: iso(new Date(now.getFullYear() - 2, 0, 2)), endDate: yesterday,
   launchCount: 1, launchGap: 6, priceMode: 'client_price', vanilla_engine: 'bs',
   option_execution: 'synthetic', option_quotes: [], cash_dividends: [], dated_volatility: [], compute_dv01: false,
+  fixing_execution: true, rates_source: 'ecb', funding_convention: 'ftp', dividend_yield_source: 'trailing',
+  cash_dividend_source: 'yahoo', index_hedge: 'synthetic_future', tickerDividends: {}, book: true,
   terms: { family: 'autocall_athena', nominal: 1000000, months: 24, observation_months: 3, coupon: 2,
     autocall: 100, protection: 60, coupon_barrier: 70, settlement_days: 3, client_price: 100, target_margin: 2, distribution_fee: 1 },
   market: { model: 'constant', volatility: 22, rate: 3, dividend: 2, dividend_decay: 0, issuer_spread: 0,
@@ -301,7 +313,7 @@ function payload(mode) {
   const terms = scale({ ...src.terms }, termPct, .01)
   terms[src.priceMode === 'client_price' ? 'target_margin' : 'client_price'] = null
   const market = scale(scale({ ...src.market }, ratesPct, .01), ratesBp, .0001)
-  market.yield_curve = curve(src.rateCurve, .01, 'Courbe de taux')
+  market.yield_curve = src.rates_source === 'ecb' ? [] : curve(src.rateCurve, .01, 'Courbe de taux')
   market.funding_curve = curve(src.fundingCurve, .0001, 'Courbe de funding')
   return {
     label: src.label, tickers: src.tickers, launches, end_date: src.endDate, terms, market, mode,
@@ -310,6 +322,11 @@ function payload(mode) {
     vanilla_engine: src.vanilla_engine, option_execution: src.option_execution,
     option_quotes: src.option_execution === 'quotes' ? src.option_quotes : [],
     cash_dividends: src.cash_dividends, dated_volatility: src.dated_volatility,
+    fixing_execution: src.fixing_execution, rates_source: src.rates_source, funding_convention: src.funding_convention,
+    dividend_yield_source: src.dividend_yield_source, index_hedge: src.index_hedge, book: src.book,
+    cash_dividend_source: src.dividend_yield_source === 'trailing' ? 'yahoo' : src.cash_dividend_source,
+    ticker_dividends: src.tickers.filter(ticker => typeof src.tickerDividends[ticker] === 'number')
+      .map(ticker => ({ ticker, dividend: src.tickerDividends[ticker] / 100 })),
     parent_id: parentId.value, reuse_market: src.reuse_market,
     search: { ...src.search, tail_fraction: src.search.tail_fraction / 100,
       holdout_tickers: src.search.holdout_tickers.filter(ticker => src.tickers.includes(ticker)) },
@@ -396,6 +413,15 @@ function resume() {
   dst.fundingCurve = src.market.funding_curve.length ? JSON.stringify(src.market.funding_curve.map(([time, value]) => [time, value * 10000])) : ''
   dst.rules = src.rules.map(rule => scale({ ...rule }, ['option_moneyness'], 100))
   dst.search = { ...src.search, tail_fraction: src.search.tail_fraction * 100 }
+  // A study saved before the desk conventions replays its own: absent fields mean the archived behaviour.
+  Object.assign(dst, {
+    fixing_execution: src.fixing_execution ?? false, rates_source: src.rates_source ?? 'manual',
+    funding_convention: src.funding_convention ?? 'ois', dividend_yield_source: src.dividend_yield_source ?? 'manual',
+    cash_dividend_source: src.cash_dividend_source ?? 'manual', index_hedge: src.index_hedge ?? 'spot',
+    book: src.book ?? false,
+    tickerDividends: Object.fromEntries((src.ticker_dividends || []).map(row => [row.ticker, row.dividend * 100])),
+  })
+  delete dst.ticker_dividends
   dst.reuse_market = true
   form.value = dst
   storedDates = [...src.launches]

@@ -1,0 +1,9 @@
+Athena 2Y · desk delta -2,901 titres · vega 3,607 €/pt
+
+Spot -10% en une séance, hedge delta du book à la clôture précédente
+  vol parallèle +10 pts: produit seul (delta-couvert) 58,823 € · + puts 6M (-17,222) -3,679 € · + puts 24M (-7,516) 18,374 €
+  vol en racine du temps : 2Y +7 pts, 6M +14 pts: produit seul (delta-couvert) 45,953 € · + puts 6M (-17,222) -33,711 € · + puts 24M (-7,516) 16,255 €
+
+Spot -20% en une séance, hedge delta du book à la clôture précédente
+  vol parallèle +10 pts: produit seul (delta-couvert) 97,598 € · + puts 6M (-17,222) -21,383 € · + puts 24M (-7,516) 46,308 €
+  vol en racine du temps : 2Y +7 pts, 6M +14 pts: produit seul (delta-couvert) 82,843 € · + puts 6M (-17,222) -50,478 € · + puts 24M (-7,516) 41,317 €

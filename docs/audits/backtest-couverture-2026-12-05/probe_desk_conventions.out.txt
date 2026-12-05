@@ -1,0 +1,58 @@
+
+=== A  · référence (exécution à J+1, défaut archivé)
+  marge    -12,593 · q au strike 0.0200 (manual)
+  Produit seul    P&L    -22,327 · funding    7,673 dont FTP       0
+  Delta quotidien P&L    -30,800 · spot   -7,587 · coûts   203 · funding   6,990
+     titres au 02/01      0 · P&L du 03/01   -4,067
+     titres au 02/04  1,113 · P&L du 03/04   -5,598
+
+=== A' · exécution au fixing (strike et rappel)
+  marge    -12,593 · q au strike 0.0200 (manual)
+  Produit seul    P&L    -22,327 · funding    7,673 dont FTP       0
+  Delta quotidien P&L    -20,235 · spot    2,938 · coûts   203 · funding   7,030
+     titres au 02/01    992 · P&L du 03/01      906
+     titres au 02/04      0 · P&L du 03/04       -2
+
+  écart A' − A sur le delta quotidien : 10,565 €
+
+=== B' · détachement encaissé, q saisi à 2 %
+  marge    -12,593 · q au strike 0.0200 (manual)
+  Produit seul    P&L    -22,327 · funding    7,673 dont FTP       0
+  Delta quotidien P&L    -18,205 · spot    4,960 · coûts   203 · funding   7,038
+     titres au 02/01    992 · P&L du 03/01      906
+     titres au 02/04      0 · P&L du 03/04       -1
+
+=== B''· détachement encaissé, q glissant 12 mois
+  marge    -12,119 · q au strike 0.0300 (trailing)
+  Produit seul    P&L    -22,327 · funding    7,673 dont FTP       0
+  Delta quotidien P&L    -17,105 · spot    6,070 · coûts   197 · funding   7,022
+     titres au 02/01  1,214 · P&L du 03/01    1,797
+     titres au 02/04      0 · P&L du 03/04       -1
+
+=== C' · spread émetteur 0% · funding OIS
+  marge    -12,593 · q au strike 0.0200 (manual)
+  Produit seul    P&L    -22,327 · funding    7,673 dont FTP       0
+  Delta quotidien P&L    -20,235 · spot    2,938 · coûts   203 · funding   7,030
+     titres au 02/01    992 · P&L du 03/01      906
+     titres au 02/04      0 · P&L du 03/04       -2
+
+=== C' · spread émetteur 1% · funding OIS
+  marge     -8,749 · q au strike 0.0200 (manual)
+  Produit seul    P&L    -22,327 · funding    7,673 dont FTP       0
+  Delta quotidien P&L    -20,202 · spot    3,081 · coûts   212 · funding   6,929
+     titres au 02/01  1,086 · P&L du 03/01      932
+     titres au 02/04      0 · P&L du 03/04      -30
+
+=== C' · spread émetteur 0% · funding FTP
+  marge    -12,593 · q au strike 0.0200 (manual)
+  Produit seul    P&L    -22,327 · funding    7,673 dont FTP       0
+  Delta quotidien P&L    -20,235 · spot    2,938 · coûts   203 · funding   7,030
+     titres au 02/01    992 · P&L du 03/01      906
+     titres au 02/04      0 · P&L du 03/04       -2
+
+=== C' · spread émetteur 1% · funding FTP
+  marge     -8,749 · q au strike 0.0200 (manual)
+  Produit seul    P&L    -19,719 · funding   10,281 dont FTP   2,598
+  Delta quotidien P&L    -17,595 · spot    3,081 · coûts   212 · funding   9,536
+     titres au 02/01  1,086 · P&L du 03/01      960
+     titres au 02/04      0 · P&L du 03/04       -1

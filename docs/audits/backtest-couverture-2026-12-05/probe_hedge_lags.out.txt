@@ -1,0 +1,39 @@
+
+=== A · référence (dividendes manuels vides, comme le défaut Vue) · closed=True end=2024-04-05 · MC computed=379 reused=0
+issue {'desk_price': 1.002593, 'client_price': 1, 'margin': -12593.000000000067, 'strike_date': '2024-01-02'}
+lifecycle [('2024-04-02', '2024-04-05', 0.02), ('2024-04-02', '2024-04-05', 1)]
+  Produit seul     pnl=     -22,327  bridge=margin=-12,593, note=-17,407, spot=0, option=0, cost=-0, funding=7,673
+  Delta quotidien  pnl=     -30,800  bridge=margin=-12,593, note=-17,407, spot=-7,587, option=0, cost=-203, funding=6,990
+     order signal=2024-01-02 exec=2024-01-03 qty=992 mid=105.0
+     order signal=2024-01-03 exec=2024-01-04 qty=-75 mid=105.0
+     order signal=2024-03-28 exec=2024-04-02 qty=-115 mid=102.0
+     order signal=2024-04-02 exec=2024-04-03 qty=-1,113 mid=97.0
+     shares around recall [('2024-03-28', 1228, True), ('2024-04-02', 1113, False), ('2024-04-03', 0, False), ('2024-04-04', 0, False)]
+     P&L of 03/01 (unhedged first session) = -4,067
+     P&L of 03/04 (session after recall)   = -5,598
+
+=== B · même chemin, détachement de 3,00 importé · closed=True end=2024-04-05 · MC computed=0 reused=379
+issue {'desk_price': 1.002593, 'client_price': 1, 'margin': -12593.000000000067, 'strike_date': '2024-01-02'}
+lifecycle [('2024-04-02', '2024-04-05', 0.02), ('2024-04-02', '2024-04-05', 1)]
+  Produit seul     pnl=     -22,327  bridge=margin=-12,593, note=-17,407, spot=0, option=0, cost=-0, funding=7,673
+  Delta quotidien  pnl=     -28,770  bridge=margin=-12,593, note=-17,407, spot=-5,565, option=0, cost=-203, funding=6,997
+     order signal=2024-01-02 exec=2024-01-03 qty=992 mid=105.0
+     order signal=2024-01-03 exec=2024-01-04 qty=-75 mid=105.0
+     order signal=2024-03-28 exec=2024-04-02 qty=-115 mid=102.0
+     order signal=2024-04-02 exec=2024-04-03 qty=-1,113 mid=97.0
+     shares around recall [('2024-03-28', 1228, True), ('2024-04-02', 1113, False), ('2024-04-03', 0, False), ('2024-04-04', 0, False)]
+     P&L of 03/01 (unhedged first session) = -4,067
+     P&L of 03/04 (session after recall)   = -5,598
+
+=== C · spread émetteur 100 pb · closed=True end=2024-04-05 · MC computed=379 reused=0
+issue {'desk_price': 0.998749, 'client_price': 1, 'margin': -8748.999999999998, 'strike_date': '2024-01-02'}
+lifecycle [('2024-04-02', '2024-04-05', 0.02), ('2024-04-02', '2024-04-05', 1)]
+  Produit seul     pnl=     -22,327  bridge=margin=-8,749, note=-21,251, spot=0, option=0, cost=-0, funding=7,673
+  Delta quotidien  pnl=     -32,537  bridge=margin=-8,749, note=-21,251, spot=-9,209, option=0, cost=-212, funding=6,883
+     order signal=2024-01-02 exec=2024-01-03 qty=1,086 mid=105.0
+     order signal=2024-01-03 exec=2024-01-04 qty=-78 mid=105.0
+     order signal=2024-03-28 exec=2024-04-02 qty=-103 mid=102.0
+     order signal=2024-04-02 exec=2024-04-03 qty=-1,372 mid=97.0
+     shares around recall [('2024-03-28', 1475, True), ('2024-04-02', 1372, False), ('2024-04-03', 0, False), ('2024-04-04', 0, False)]
+     P&L of 03/01 (unhedged first session) = -4,511
+     P&L of 03/04 (session after recall)   = -6,928

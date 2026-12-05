@@ -1,0 +1,16 @@
+Probe D · Athena 6M, rappel 100 %, gap 2 pts (98 %), 3 séances avant la constatation du 2024-04-02
+  spot  delta contractuel  delta gappé  delta retenu
+  96.0             -1,698       -2,283        -1,698   
+  97.5             -1,830       -2,356        -1,830   
+  98.5             -2,000       -2,154        -2,154   gap actif
+  99.5             -1,906       -1,687        -1,687   gap actif
+  99.9             -1,902       -1,499        -1,499   gap actif
+ 100.1             -1,843       -1,373        -1,843   
+ 100.5             -1,785       -1,245        -1,785   
+ 102.0             -1,181         -720        -1,181   
+
+Probe F · Athena 2Y trimestriel, 22 % plat, au strike
+desk : delta -2,901 titres · vega 3,607 €/pt · gamma(1 %) 946 €
+put  6M 90 % fwd : vega/u 0.2094 → quantité -17,222 · prime brute 37,159 € · gamma(1 %) options -165 € · gamma net 781 €
+put 12M 90 % fwd : vega/u 0.3291 → quantité -10,958 · prime brute 45,758 € · gamma(1 %) options -82 € · gamma net 864 €
+put 24M 90 % fwd : vega/u 0.4799 → quantité -7,516 · prime brute 53,500 € · gamma(1 %) options -41 € · gamma net 905 €

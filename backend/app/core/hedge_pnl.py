@@ -12,11 +12,13 @@ class MarketEffects:
     volatility: float = 0.
     fixing: float = 0.
     quote_basis: float = 0.
+    # Dated rate curve and dividend yield moving between two closes (zero under flat manual inputs).
+    rates: float = 0.
 
     def __add__(self, other):
         return MarketEffects(self.theta + other.theta, self.spot + other.spot,
                              self.volatility + other.volatility, self.fixing + other.fixing,
-                             self.quote_basis + other.quote_basis)
+                             self.quote_basis + other.quote_basis, self.rates + other.rates)
 
 
 @dataclass
@@ -27,6 +29,7 @@ class OptionAttribution:
     theta: float = 0.
     expiry: float = 0.
     quote_basis: float = 0.
+    rates: float = 0.
     contracts: dict = field(default_factory=dict)
 
     def add(self, effects: MarketEffects, linear_delta: float):
@@ -36,6 +39,7 @@ class OptionAttribution:
         self.theta += effects.theta
         self.expiry += effects.fixing
         self.quote_basis += effects.quote_basis
+        self.rates += effects.rates
 
     def record_trade(self, option, day):
         key = (option["kind"], option["strike"], option["expiry"], option.get("multiplier", 1.))
@@ -51,6 +55,8 @@ class OptionAttribution:
                 "volatility": self.volatility, "theta": self.theta,
                 "expiry": self.expiry, "quote_basis": self.quote_basis,
             }
+            if self.rates:
+                components["rates"] = self.rates
             components["residual"] = gross - fsum(components.values())
         return {
             "gross": gross, "costs": costs, "net": gross + costs if costs is not None else None,
@@ -69,37 +75,48 @@ class ExplainPeriod:
     def product(self, pricer, issuance, ticker, history, previous_history, *,
                 previous_price, price, previous_flows, flows, was_active, at_fixing):
         nominal = pricer.request.terms.nominal
+        carry_changed = pricer.carry_changed(ticker, self.previous_day, self.day)
 
-        def signed_pv(entries, asof):
+        def signed_pv(entries, asof, carry=None):
             return -nominal * fsum(
-                pricer.cashflow_pv(flow["cf"], asof, payment)
+                pricer.cashflow_pv(flow["cf"], asof, payment, carry_asof=carry)
                 for flow in entries
                 if (payment := date.fromisoformat(flow["payment_date"])) > self.previous_day
             )
 
-        debt_theta = signed_pv(previous_flows, self.day) - signed_pv(previous_flows, self.previous_day)
+        debt_theta = (signed_pv(previous_flows, self.day, self.previous_day)
+                      - signed_pv(previous_flows, self.previous_day))
+        debt_rates = (signed_pv(previous_flows, self.day) - signed_pv(previous_flows, self.day, self.previous_day)
+                      if carry_changed else 0.)
         if not was_active:
-            return MarketEffects(theta=debt_theta)
+            return MarketEffects(theta=debt_theta, rates=debt_rates)
 
         clock = self.day - timedelta(days=1) if at_fixing else self.day
         clock_history = previous_history if at_fixing else history
 
-        def revalue(spot, vol_date):
+        def revalue(spot, vol_date, carry_date):
             return -nominal * pricer.exotic(issuance, ticker, clock, spot, *clock_history, (),
-                                           pricing_spot=spot, volatility_asof=vol_date)["price"]
+                                           pricing_spot=spot, volatility_asof=vol_date,
+                                           carry_asof=carry_date)["price"]
 
+        # Sequence: time, spot, volatility, then the dated curve and dividend; the fixing closes the day.
         initial = -nominal * previous_price
-        after_time = initial if clock == self.previous_day else revalue(self.previous_spot, self.previous_day)
-        after_spot = after_time if self.spot == self.previous_spot else revalue(self.spot, self.previous_day)
+        before = self.previous_day
+        after_time = initial if clock == before else revalue(self.previous_spot, before, before)
+        after_spot = after_time if self.spot == self.previous_spot else revalue(self.spot, before, before)
         current = -nominal * price
-        vol_changed = pricer.market_underlying(ticker, self.previous_day) != pricer.market_underlying(ticker, self.day)
+        vol_changed = pricer.volatility_changed(ticker, before, self.day)
         after_vol = after_spot
         if vol_changed:
-            after_vol = revalue(self.spot, self.day) if at_fixing else current
+            after_vol = revalue(self.spot, self.day, before) if at_fixing or carry_changed else current
+        after_rates = after_vol
+        if carry_changed:
+            after_rates = revalue(self.spot, self.day, self.day) if at_fixing else current
         # A newly fixed debt is valued at the fixing close, including any same-day settlement.
         new_flows = (flow for flow in flows if date.fromisoformat(flow["date"]) > self.previous_day)
-        fixing = current - after_vol + signed_pv(new_flows, self.day) if at_fixing else 0.
-        return MarketEffects(after_time - initial + debt_theta, after_spot - after_time, after_vol - after_spot, fixing)
+        fixing = current - after_rates + signed_pv(new_flows, self.day) if at_fixing else 0.
+        return MarketEffects(after_time - initial + debt_theta, after_spot - after_time, after_vol - after_spot, fixing,
+                             rates=after_rates - after_vol + debt_rates)
 
     def option(self, pricer, ticker, contract, position, previous_mark, quote, expiry_spot):
         at_expiry = expiry_spot is not None
@@ -107,17 +124,22 @@ class ExplainPeriod:
         mark_spot = expiry_spot if at_expiry else self.spot
         clock = mark_day - timedelta(days=1) if at_expiry else mark_day
 
-        def revalue(asof, spot, vol_date):
-            return position * pricer.vanilla(contract, ticker, asof, spot, volatility_asof=vol_date)["price"]
+        def revalue(asof, spot, vol_date, carry_date):
+            return position * pricer.vanilla(contract, ticker, asof, spot, volatility_asof=vol_date,
+                                             carry_asof=carry_date)["price"]
 
-        initial = revalue(self.previous_day, self.previous_spot, self.previous_day)
-        after_time = initial if clock == self.previous_day else revalue(clock, self.previous_spot, self.previous_day)
-        after_spot = after_time if mark_spot == self.previous_spot else revalue(clock, mark_spot, self.previous_day)
-        after_vol = revalue(clock, mark_spot, mark_day)
-        final = revalue(mark_day, mark_spot, mark_day) if at_expiry else after_vol
+        before = self.previous_day
+        initial = revalue(before, self.previous_spot, before, before)
+        after_time = initial if clock == before else revalue(clock, self.previous_spot, before, before)
+        after_spot = after_time if mark_spot == self.previous_spot else revalue(clock, mark_spot, before, before)
+        after_vol = revalue(clock, mark_spot, mark_day, before)
+        after_rates = (revalue(clock, mark_spot, mark_day, mark_day)
+                       if pricer.carry_changed(ticker, before, mark_day) else after_vol)
+        final = revalue(mark_day, mark_spot, mark_day, mark_day) if at_expiry else after_rates
         observed = position * (quote.bid + quote.ask) / 2 if quote and not at_expiry else final
         return MarketEffects(after_time - initial, after_spot - after_time, after_vol - after_spot,
-                             final - after_vol, (observed - final) - (previous_mark - initial))
+                             final - after_rates, (observed - final) - (previous_mark - initial),
+                             rates=after_rates - after_vol)
 
 
 def reconcile_pnl(change, product, option, spot_pnl, costs, funding, dividends):
@@ -130,6 +152,7 @@ def reconcile_pnl(change, product, option, spot_pnl, costs, funding, dividends):
         "funding": funding,
         "dividends": dividends,
         "quote_basis": option.quote_basis,
+        "rates": product.rates + option.rates,
     }
     factors["residual"] = change - fsum(factors.values())
     return {**factors, "theta_product": product.theta, "theta_options": option.theta}

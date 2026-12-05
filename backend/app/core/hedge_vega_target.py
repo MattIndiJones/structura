@@ -58,13 +58,17 @@ class PortfolioShock:
         return [contract.multiplier * (pricer.vanilla(contract, ticker, day, spot, volatility_shift=shift)["price"] - base)
                 for spot, shift in self.corners]
 
+    def _product_moves(self):
+        pricer = self.pricer
+        # Keep contractual observations already known at this close fixed.
+        return [pricer.request.terms.nominal * (self.product_price - pricer.exotic(
+            self.issuance, self.ticker, self.day, self.spot, *self.history, (), pricing_spot=spot, volatility_shift=shift,
+        )["price"]) for spot, shift in self.corners]
+
     def loss(self, positions, shares):
-        pricer, ticker, day = self.pricer, self.ticker, self.day
+        ticker, day = self.ticker, self.day
         if self.product_moves is None:
-            # Keep contractual observations already known at this close fixed.
-            self.product_moves = [pricer.request.terms.nominal * (self.product_price - pricer.exotic(
-                self.issuance, ticker, day, self.spot, *self.history, (), pricing_spot=spot, volatility_shift=shift,
-            )["price"]) for spot, shift in self.corners]
+            self.product_moves = self._product_moves()
         moves = [value + shares * (spot - self.spot) for value, (spot, _) in zip(self.product_moves, self.corners)]
         for contract, quantity in positions.items():
             if contract not in self.option_moves:

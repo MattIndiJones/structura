@@ -23,11 +23,40 @@
         {{ result.option_execution === 'quotes' ? 'Ordres d’options sur bid/ask importés.' : 'Primes et exécutions d’options synthétiques.' }}
         {{ result.cache.reused }} valeurs reprises · {{ result.cache.computed }} nouveaux calculs.
       </div>
-      <p v-if="!launchOnly && !request.cash_dividends.length" class="hedge-notice">Dividendes cash du hedge spot non importés. Les hypothèses de dividende alimentent le pricing.</p>
+      <p class="hedge-caption">Conventions · {{ conventionText }}</p>
+      <p v-if="!launchOnly && !request.cash_dividends.length && request.cash_dividend_source !== 'yahoo'" class="hedge-notice">Dividendes cash du hedge spot non importés. Les hypothèses de dividende alimentent le pricing.</p>
       <details v-if="result.exclusions.length" class="hedge-notice">
         <summary>{{ result.exclusions.length }} émission(s) écartée(s)</summary>
         <ul><li v-for="excluded in result.exclusions" :key="excluded.ticker + excluded.launch">{{ excluded.ticker }} · {{ day(excluded.launch) }} · {{ excluded.reason }}</li></ul>
       </details>
+    </section>
+
+    <section v-if="book" class="hedge-panel" aria-labelledby="hedge-book-title">
+      <header class="hedge-panel-head"><div><h2 id="hedge-book-title">Book netté des émissions</h2>
+        <p v-if="!book.error">{{ book.issuances.length }} émissions sur {{ book.underlyings.join(', ') }} · marge cumulée {{ euro(book.strategies[0]?.margin) }}</p></div></header>
+      <p v-if="book.error" class="hedge-notice" role="alert">Le book n’a pas pu être rejoué : {{ book.error }} Les émissions restent disponibles.</p>
+      <template v-else>
+        <div class="hedge-table-scroll">
+          <table class="hedge-table" aria-label="Book netté et émissions isolées">
+            <thead><tr><th>Règle</th><th>P&amp;L du book</th><th>Émissions isolées</th><th>Écart book − isolés</th><th>Frais book / isolés</th><th>Ordres spot</th><th>Ordres options</th><th>Drawdown</th><th>VaR 99 % 1 j</th><th>ES 97,5 %</th><th>Pire choc mensuel</th></tr></thead>
+            <tbody>
+              <tr v-for="item in book.strategies" :key="item.name">
+                <th scope="row">{{ item.name }}</th>
+                <td :class="signed(item.pnl)">{{ euro(item.pnl) }}</td>
+                <td>{{ euro(item.isolated?.pnl) }}</td>
+                <td :class="item.isolated ? signed(item.pnl - item.isolated.pnl) : ''">{{ item.isolated ? euro(item.pnl - item.isolated.pnl) : '—' }}</td>
+                <td>{{ euro(item.cost) }} / {{ euro(item.isolated?.cost) }}</td>
+                <td>{{ item.spot_orders }} / {{ item.isolated?.spot_orders ?? '—' }}</td>
+                <td>{{ item.option_orders }} / {{ item.isolated?.option_orders ?? '—' }}</td>
+                <td>{{ euro(item.drawdown) }}</td><td>{{ euro(item.var99) }}</td><td>{{ euro(item.es975) }}</td>
+                <td :class="signed(worstStress(item.name)?.value)">{{ worstStress(item.name) ? euro(worstStress(item.name).value) + ' · ' + worstStress(item.name).label + ' au ' + day(worstStress(item.name).date) : '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="hedge-caption">Une couverture par sous-jacent et par règle, sur le delta et le vega nets des émissions vivantes ; les bandes, budgets et limites de la règle s’appliquent au nominal vivant. Le P&amp;L isolé additionne les émissions rejouées seules. L’écart mêle le netting des ordres et des frais, le calendrier des revues (compté depuis la première émission dans le book, depuis chaque strike en isolé), la trésorerie, que le book garde jusqu’au dernier règlement, et le plafond en contrats, qui borne la poche du book alors que chaque émission isolée a le sien. Drawdown, VaR historique et ES portent sur le P&amp;L de marché des séances, hors marges d’émission. Chaque fin de mois, toutes les émissions vivantes sont revalorisées sous six chocs (spot −30, −20, −10, +10 %, vol ±5 pts), couverture comprise.</p>
+        <p v-if="book.strategies.some(item => item.capped_orders)" class="hedge-notice">Plafond en contrats atteint · {{ book.strategies.filter(item => item.capped_orders).map(item => item.name + ' : ' + item.capped_orders + ' ordre(s)').join(' · ') }}.</p>
+      </template>
     </section>
 
     <section v-if="activeCase.strategies.length" class="hedge-panel">
@@ -141,6 +170,16 @@ const request = computed(() => props.run.request)
 const cases = computed(() => result.value.cases)
 const modelLabel = computed(() => ({ constant: 'Vol constante', localvol: 'Dupire', heston: 'Heston' })[request.value.market.model])
 const launchOnly = computed(() => request.value.mode === 'launch')
+const conventionText = computed(() => {
+  const used = result.value.conventions || {}
+  return [
+    used.fixing_execution ? 'hedge initial et débouclage dans la clôture du fixing' : 'exécution à la séance suivant le signal',
+    used.rates_source === 'ecb' ? 'courbe AAA BCE datée, cash à l’€STR' : 'taux saisi',
+    used.funding_convention === 'ftp' ? 'funding FTP sur le passif de la note' : 'cash au taux de portage, sans FTP',
+    used.dividend_yield_source === 'trailing' ? 'dividende glissant 12 mois' : 'dividende saisi',
+    used.index_hedge === 'synthetic_future' ? 'indices en future synthétique' : 'indices au comptant',
+  ].join(' · ')
+})
 const caseId = ref('')
 const strategyName = ref('')
 const metric = ref('pnl')
@@ -161,6 +200,20 @@ const timeSeries = computed(() => {
   }))
 })
 const solver = computed(() => result.value.solver)
+const book = computed(() => result.value.book)
+const stressLabels = { 'spot_-30': 'spot −30 %', 'spot_-20': 'spot −20 %', 'spot_-10': 'spot −10 %', 'spot_+10': 'spot +10 %', 'vol_-5': 'vol −5 pts', 'vol_+5': 'vol +5 pts' }
+const worstStresses = computed(() => {
+  const worst = {}
+  for (const stress of book.value?.stresses || []) {
+    for (const [name, values] of Object.entries(stress.rules)) {
+      for (const [key, value] of Object.entries(values)) {
+        if (worst[name] === undefined || value < worst[name].value) worst[name] = { value, label: stressLabels[key] || key, date: stress.date }
+      }
+    }
+  }
+  return worst
+})
+const worstStress = name => worstStresses.value[name]
 const frontier = computed(() => [true, false].map(selected => ({
   label: selected ? 'Frontière admissible' : 'Autres règles',
   data: solver.value.frontier.filter(row => row.frontier === selected).map(row => ({

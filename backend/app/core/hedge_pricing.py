@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from bisect import bisect_right
+from dataclasses import dataclass
 from datetime import date, timedelta
-from math import exp, log, sqrt
+from math import exp, isfinite, log, sqrt
 
 from dateutil.relativedelta import relativedelta
 from scipy.special import ndtr
@@ -158,6 +159,61 @@ def _average_dividend(curve, fallback, maturity):
     return (integral + (maturity - start) * curve[-1][1]) / maturity
 
 
+RATE_STALE_DAYS = 7
+
+
+class RateHistory:
+    """ECB marks as published on or before each date: overnight carry and AAA zero curve."""
+
+    def __init__(self, snapshot):
+        if not snapshot or snapshot.get("error"):
+            raise ValueError((snapshot or {}).get("error") or "Taux BCE absents du marché figé.")
+        self.tenors = [float(tenor) for tenor in snapshot["tenors"]]
+        self.curves = snapshot["curve"]
+        self.curve_days = sorted(self.curves)
+        self.overnights = snapshot["overnight"]
+        self.overnight_days = sorted(self.overnights)
+        self._built = {}
+
+    @staticmethod
+    def _published(days, asof, label):
+        rank = bisect_right(days, asof.isoformat()) - 1
+        if rank < 0 or (asof - date.fromisoformat(days[rank])).days > RATE_STALE_DAYS:
+            raise ValueError(f"{label} de la BCE absent au {asof.strftime('%d/%m/%Y')}.")
+        return days[rank]
+
+    def curve(self, asof):
+        day = self._published(self.curve_days, asof, "Courbe AAA")
+        if day not in self._built:
+            self._built[day] = [[tenor, rate] for tenor, rate in zip(self.tenors, self.curves[day])]
+        return self._built[day]
+
+    def overnight(self, asof):
+        return self.overnights[self._published(self.overnight_days, asof, "Taux au jour le jour")]
+
+
+@dataclass(frozen=True)
+class DividendTape:
+    """Unadjusted closes and cash detachments of one underlying, frozen with the study."""
+    asset_class: str = "unknown"
+    days: tuple = ()
+    spots: tuple = ()
+    detachments: tuple = ()
+    start: str | None = None
+    error: str | None = None
+
+    @classmethod
+    def from_tape(cls, request, ticker, tape, asset_class):
+        snapshot = tape.get("cash_dividends_yahoo") or {}
+        imported = {row.ex_date.isoformat(): row.amount for row in request.cash_dividends
+                    if row.ticker.upper() == ticker}
+        rows = {row["ex_date"]: row["amount"] for row in snapshot.get("rows", [])}
+        rows.update(imported)
+        return cls(asset_class, tuple(tape.get("days", ())), tuple(tape.get("spots", ())),
+                   tuple(sorted(rows.items())), snapshot.get("start"),
+                   snapshot.get("error") or (None if snapshot else "Série Yahoo absente du marché figé."))
+
+
 def black_price(forward, strike, maturity, vol, discount, kind):
     root = vol * sqrt(maturity)
     d1 = log(forward / strike) / root + root / 2
@@ -174,7 +230,10 @@ VANILLA_SCRIPTS = {
 
 
 class HedgePricer:
-    def __init__(self, request: HedgeStudyRequest, cache: PriceCache, volatility_snapshots=None):
+    def __init__(self, request: HedgeStudyRequest, cache: PriceCache, volatility_snapshots=None, *,
+                 rates: RateHistory | None = None, dividend_tapes: dict[str, DividendTape] | None = None):
+        if request.rates_source == "ecb" and rates is None:
+            raise ValueError("Courbe BCE datée absente du marché figé.")
         self.request = request
         self.market = request.market
         self.cache = cache
@@ -184,10 +243,75 @@ class HedgePricer:
         self.volatility_snapshots = volatility_snapshots or {}
         self.rate_curves = [list(row) for row in self.market.yield_curve]
         self.funding_curves = [list(row) for row in self.market.funding_curve]
-        self.dividends = (
-            [[float(year), self.market.dividend * (1. - self.market.dividend_decay)**(year - 1)]
-             for year in range(1, 8)] if self.market.dividend_decay else []
-        )
+        self.rates = rates
+        self.dividend_tapes = dividend_tapes or {}
+        self.dividend_overrides = {row.ticker.upper(): row.dividend for row in request.ticker_dividends}
+        self._trailing = {}
+
+    # ---- dated carry: rate curve and dividend yield as known on a date ----
+
+    def rate_curve(self, asof):
+        return self.rates.curve(asof) if self.rates else self.rate_curves
+
+    def short_rate(self, asof):
+        return self.rates.curve(asof)[0][1] if self.rates else self.market.rate
+
+    def overnight_rate(self, asof):
+        return self.rates.overnight(asof)
+
+    def is_index(self, ticker):
+        tape = self.dividend_tapes.get(ticker)
+        return bool(tape and tape.asset_class == "index")
+
+    def synthetic_future(self, ticker):
+        return self.request.index_hedge == "synthetic_future" and self.is_index(ticker)
+
+    def dividend_source(self, ticker):
+        if ticker in self.dividend_overrides:
+            return "ticker"
+        if self.request.dividend_yield_source == "trailing" and not self.is_index(ticker):
+            return "trailing"
+        return "manual"
+
+    def dividend_yield(self, ticker, asof):
+        source = self.dividend_source(ticker)
+        if source == "ticker":
+            return self.dividend_overrides[ticker]
+        if source == "manual":
+            return self.market.dividend
+        key = ticker, asof
+        if key not in self._trailing:
+            self._trailing[key] = self._trailing_yield(ticker, asof)
+        return self._trailing[key]
+
+    def _trailing_yield(self, ticker, asof):
+        """Detachments of the last twelve months over the unadjusted close (dividend_profile's yield_declared)."""
+        tape = self.dividend_tapes.get(ticker)
+        if tape is None or tape.error:
+            raise ValueError(f"Détachements Yahoo indisponibles pour {ticker} : rendement glissant impossible. "
+                             "Saisir un rendement pour ce titre.")
+        window_start = (asof - timedelta(days=365)).isoformat()
+        if tape.start is None or tape.start > (asof - timedelta(days=364)).isoformat():
+            raise ValueError(f"Historique des détachements de {ticker} trop court pour un rendement glissant "
+                             f"au {asof.strftime('%d/%m/%Y')}.")
+        rank = bisect_right(tape.days, asof.isoformat()) - 1
+        while rank >= 0 and not (isfinite(tape.spots[rank]) and tape.spots[rank] > 0):
+            rank -= 1
+        if rank < 0:
+            raise ValueError(f"Clôture nue absente pour le rendement glissant de {ticker} au {asof}.")
+        total = sum(amount for ex_date, amount in tape.detachments if window_start < ex_date <= asof.isoformat())
+        return total / tape.spots[rank]
+
+    def dividend_curve(self, level):
+        decay = self.market.dividend_decay
+        return [[float(year), level * (1. - decay)**(year - 1)] for year in range(1, 8)] if decay else []
+
+    def carry_changed(self, ticker, start, end):
+        return (self.rate_curve(start) != self.rate_curve(end)
+                or self.dividend_yield(ticker, start) != self.dividend_yield(ticker, end))
+
+    def volatility_changed(self, ticker, start, end):
+        return self.market_underlying(ticker, start, carry_asof=end) != self.market_underlying(ticker, end)
 
     def volatility_input(self, ticker, asof):
         snapshot = self.dated.get((ticker, asof))
@@ -199,13 +323,14 @@ class HedgePricer:
     def volatility_observation(self, ticker, asof):
         return self.volatility_snapshots.get(ticker, {}).get("observations", {}).get(asof.isoformat())
 
-    def market_underlying(self, ticker, asof, vol_shift=0., *, vol_floor=-float("inf")):
+    def market_underlying(self, ticker, asof, vol_shift=0., *, vol_floor=-float("inf"), carry_asof=None):
         market = self.market
         snapshot = self.dated.get((ticker, asof))
         level, _ = self.volatility_input(ticker, asof)
         vol = max(vol_floor, level + vol_shift)
+        dividend = self.dividend_yield(ticker, carry_asof or asof)
         result = {"name": ticker, "ticker": ticker, "ccy": "EUR", "sigma": vol,
-                  "q": market.dividend, "dividend_curve": self.dividends,
+                  "q": dividend, "dividend_curve": self.dividend_curve(dividend),
                   "rho_rS": market.rate_spot_correlation}
         if market.model == "localvol":
             nodes = [[term, max(vol_floor, level + vol_shift)] for term, level in snapshot.atm_nodes] if snapshot else []
@@ -219,13 +344,16 @@ class HedgePricer:
                           xi=market.heston_xi)
         return result
 
-    def context(self, ticker, asof, horizon, spot_ratio, *, note, vol_shift=0., state=None, terms=None, vol_floor=-float("inf")):
+    def context(self, ticker, asof, horizon, spot_ratio, *, note, vol_shift=0., state=None, terms=None,
+                vol_floor=-float("inf"), carry_asof=None):
+        """`asof` dates the volatility; `carry_asof` (default: the same date) dates the curve and the dividend."""
         market = self.market
-        underlying = self.market_underlying(ticker, asof, vol_shift, vol_floor=vol_floor)
+        carry = carry_asof or asof
+        underlying = self.market_underlying(ticker, asof, vol_shift, vol_floor=vol_floor, carry_asof=carry)
         return ValuationContext(
-            underlyings=[underlying], corr_matrix=[[1.]], r=market.rate, T=horizon,
+            underlyings=[underlying], corr_matrix=[[1.]], r=self.short_rate(carry), T=horizon,
             N=self.request.paths, model=market.model, seed=self.request.seed,
-            yield_curve=self.rate_curves, funding_curve=self.funding_curves if note else [],
+            yield_curve=self.rate_curve(carry), funding_curve=self.funding_curves if note else [],
             funding_spread=market.issuer_spread if note else 0.,
             sigma_r=market.rate_volatility, a_r=market.rate_mean_reversion if market.rate_volatility else 0.,
             steps_per_year=self.request.grid, user_params=terms or {},
@@ -242,7 +370,7 @@ class HedgePricer:
         )
 
     def exotic(self, issuance, ticker, asof, spot, past_days, past_spots, required, *, gap_levels=(),
-               pricing_spot=None, volatility_asof=None, volatility_shift=0.):
+               pricing_spot=None, volatility_asof=None, volatility_shift=0., carry_asof=None):
         product = issuance.product
         replay_id = ["payoff", ticker, asof.isoformat(), product.script_snapshot, product.frozen_schedule,
                      product.market["user_params"], past_spots[0], past_days, past_spots]
@@ -298,7 +426,7 @@ class HedgePricer:
             ratio = base_ratio * (1. + spot_shift)
             context = self.context(ticker, volatility_asof or asof, horizon, ratio, note=True,
                                    vol_shift=volatility_shift + vol_shift, state=simulation_state, terms=terms,
-                                   vol_floor=.01 if volatility_shift else -float("inf"))
+                                   vol_floor=.01 if volatility_shift else -float("inf"), carry_asof=carry_asof or asof)
             context.maturity_payment_t = yearfrac(asof, product.payment_date)
             identity = ["exotic-mc", ticker, asof.isoformat(), script_text, product.frozen_schedule,
                         elapsed, state, context.to_dict(), rate_shift]
@@ -331,20 +459,28 @@ class HedgePricer:
                               price(rate_shift=-RATE_BUMP)["price"]) / 2
         return result
 
-    def cashflow_pv(self, amount, asof, payment):
+    def cashflow_pv(self, amount, asof, payment, *, carry_asof=None):
+        carry = carry_asof or asof
         return deterministic_cashflow_pv(
-            amount, yearfrac(asof, payment), r=self.market.rate, yield_curve=self.rate_curves,
+            amount, yearfrac(asof, payment), r=self.short_rate(carry), yield_curve=self.rate_curve(carry),
             funding_curve=self.funding_curves, funding_spread=self.market.issuer_spread,
         )
 
     def cash_rate(self, maturity):
+        """Carry of the entered flat rate or curve, kept for studies without a dated ECB curve."""
         return _zero_rate(self.rate_curves, self.market.rate, maturity)
 
-    def forward(self, spot, maturity):
-        q = _average_dividend(self.dividends, self.market.dividend, maturity)
-        return spot * exp((self.cash_rate(maturity) - q) * maturity)
+    def funding_spread(self, maturity):
+        return _zero_rate(self.funding_curves, self.market.issuer_spread, maturity)
 
-    def vanilla(self, contract, ticker, asof, spot, required=frozenset(), *, volatility_asof=None, volatility_shift=0.):
+    def forward(self, ticker, asof, spot, maturity):
+        level = self.dividend_yield(ticker, asof)
+        q = _average_dividend(self.dividend_curve(level), level, maturity)
+        rate = _zero_rate(self.rate_curve(asof), self.short_rate(asof), maturity)
+        return spot * exp((rate - q) * maturity)
+
+    def vanilla(self, contract, ticker, asof, spot, required=frozenset(), *, volatility_asof=None, volatility_shift=0.,
+                carry_asof=None):
         horizon = yearfrac(asof, contract.expiry)
         if horizon <= 0:
             intrinsic = spot - contract.strike if contract.kind == "call" else contract.strike - spot
@@ -353,7 +489,8 @@ class HedgePricer:
         def price(spot_shift=0., vol_shift=0., rate_shift=0.):
             shifted_spot = spot * (1. + spot_shift)
             context = self.context(ticker, volatility_asof or asof, horizon, 1., note=False, vol_shift=volatility_shift + vol_shift,
-                                   terms={"K": contract.strike / shifted_spot}, vol_floor=.01 if volatility_shift else -float("inf"))
+                                   terms={"K": contract.strike / shifted_spot}, vol_floor=.01 if volatility_shift else -float("inf"),
+                                   carry_asof=carry_asof or asof)
             engine = self.request.vanilla_engine
             identity = ["vanilla", ticker, asof.isoformat(), contract.expiry.isoformat(), contract.kind, engine,
                         shifted_spot, contract.strike, context.to_dict(), rate_shift]
@@ -367,8 +504,7 @@ class HedgePricer:
                     output = run_valuation(VANILLA_SCRIPTS[contract.kind], context, dr=rate_shift)
                     return {"price": output["price"] * shifted_spot,
                             "ic95": [v * shifted_spot for v in output["ic95"]]}
-                return self._black_option(contract, shifted_spot, horizon, rate_shift,
-                                          context.underlyings[0])
+                return self._black_option(contract, shifted_spot, horizon, rate_shift, context)
 
             return self.cache.get(identity, calculate)
 
@@ -387,9 +523,11 @@ class HedgePricer:
             result["dv01"] = (price(rate_shift=RATE_BUMP)["price"] - price(rate_shift=-RATE_BUMP)["price"]) / 2
         return result
 
-    def _black_option(self, contract, spot, horizon, rate_shift, underlying):
-        discount_rate = self.cash_rate(horizon) + rate_shift
-        dividend = _average_dividend(self.dividends, self.market.dividend, horizon)
+    def _black_option(self, contract, spot, horizon, rate_shift, context):
+        # Read the carry from the context: it is what the cache identity holds.
+        underlying = context.underlyings[0]
+        discount_rate = _zero_rate(context.yield_curve, context.r, horizon) + rate_shift
+        dividend = _average_dividend(underlying["dividend_curve"], underlying["q"], horizon)
         df = exp(-discount_rate * horizon)
         forward = spot * exp((discount_rate - dividend) * horizon)
         sigma = underlying["sigma"]

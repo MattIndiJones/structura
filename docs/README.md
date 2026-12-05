@@ -1,12 +1,28 @@
 # Notes du projet Structura
 
 [Backtest de couverture](projects/studies/BACKTEST_COUVERTURE.md)
-— Prix de lancement, rejeu des couvertures delta et vega, cache et sauvegarde des
-études, comparaison et validation du solveur par dates, sous-jacents et régimes.
+— Prix de lancement, rejeu des couvertures delta et vega, book netté des émissions (delta et
+vega nets par sous-jacent, VaR, drawdown, chocs de fin de mois, carte des barrières), cache et
+sauvegarde des études, comparaison et validation du solveur par dates, sous-jacents et régimes.
 
 [Audit du backtest de couverture React — 03/12/2026](audits/AUDIT_BACKTEST_COUVERTURE_2026-12-03.md)
 — Rapprochement des études archivées, contrôle des ordres et du rejeu, limites
 du classement et écarts entre le moteur et la méthodologie.
+
+[Audit Études — backtest d’un portefeuille de produits structurés — 05/12/2026](audits/AUDIT_BACKTEST_COUVERTURE_2026-12-05.md)
+— Revue complète du backtest de couverture sous l’angle desk, quatre sondes sur le moteur réel
+([scripts et sorties](audits/backtest-couverture-2026-12-05/)). Une campagne n’est pas un
+portefeuille (pas de netting ni de risque de book). Couverture initiale et débouclage décalés
+d’une séance, indices sans dividendes, taux figés, funding repris sur la vie, hedge vega 6 mois
+sur un produit long, vol de marquage réalisée, gap discontinu, solveur censuré. Front Vue obsolète,
+budget de calcul sur un seul Monte Carlo. Trois P1 du 03/12 corrigés. 54 tests ciblés verts.
+*Fait le 05/12* : lot « Conventions de desk » (M2 à M5) — exécution au fixing, courbe AAA BCE
+datée et €STR, funding FTP, q glissant 12 mois par titre, indices en future synthétique, Vue et
+React alignés, 15 tests dédiés. *Fait le 05/12* : M1, book netté des émissions — une couverture
+par sous-jacent sur le delta et le vega nets, trésorerie commune, VaR/ES et drawdown du book,
+chocs de fin de mois en Monte Carlo complet, vega par maturité résiduelle ; onglet React complet,
+synthèse Vue, 9 tests dédiés. La sonde montre que la poche vega vend la convexité du book au
+plus bas d’un krach (−75 597 € sous −10 % au lieu d’un gain). *Reste* : M6 à M9, B2 et suivants.
 
 [Sous-jacents quanto et compo — 26/11](projects/pricing/QUANTO_COMPO_2026-11-26.md)
 — Mode de change par sous-jacent : quanto au taux de la devise du sous-jacent (l'ancien drift
