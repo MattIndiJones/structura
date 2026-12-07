@@ -135,3 +135,8 @@ corrections de variance Heston/LSV et de α SABR), `local_vol.py` (portage propr
 `core/ccr/*`, gardes de `api/pricing.py`, `services/calibration_evidence.py` et
 `lsv_leverage.py` ; Pricer : `MarketParams.vue` (choix Historique / Quanto / Compo et
 taux de la devise), conversions de `requestState.js` et `loaders.js`, récapitulatifs.
+
+**Front React (07/12/2026).** Le front React avait gardé ses copies Vue d'avant ce chantier : son
+Pricer repricait un produit quanto ou compo sans traitement de change, sans le signaler. Les
+copies et l'écran sont alignés depuis le 07/12 (`docs/migration/QUANTO_COMPO_2026-12-07.md` du
+dépôt structura-react).

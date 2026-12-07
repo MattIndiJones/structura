@@ -41,7 +41,8 @@ mesure du deal, grille Dupire et levier LSV sous la mesure du sous-jacent). Vali
 Black-Scholes et par changement de numéraire ; prix historiques inchangés au bit. LSV quanto
 en cours de vie refusée. Twin Win
 plafonné après franchissement. Nouveau moniteur `WOF_MAX` : la Shark note worst-of se désactive
-sur le worst-of ([modèles de produits](projects/pricing/MODELES_PRODUITS_DESIGN.md)). *Fait, non commité.*
+sur le worst-of ([modèles de produits](projects/pricing/MODELES_PRODUITS_DESIGN.md)). Porté dans le
+front React le 07/12/2026. *Fait (`d9e0aab`).*
 
 [Audit global fonctionnel, technique et produit — 16/11](audits/AUDIT_GLOBAL_EXECUTIF_2026-11-16.md)
 — Synthèse exécutive et [rapport technique](audits/AUDIT_GLOBAL_TECHNIQUE_2026-11-16.md) sur `main`,
