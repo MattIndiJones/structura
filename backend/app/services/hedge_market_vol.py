@@ -42,14 +42,22 @@ def load_short_volatility_tape(ticker, start, end, warmup_sessions):
 
 def load_pricer_volatility(ticker, start, end, *, check=lambda: None):
     """Prepare exact dated Pricer windows from one qualified series of log returns."""
-    warmup = calibration_history_start(start, PRICER_WINDOW)
+    return _load_qualified_volatility(ticker, start, end, PRICER_WINDOW, MIN_RETURNS,
+                                      allow_off_session=True, label="du Pricer", check=check)
+
+
+def _load_qualified_volatility(ticker, start, end, window, minimum, *, allow_off_session, label, check,
+                               level_bounds=None):
+    warmup = calibration_history_start(start, window)
     history = load_hist_prices([ticker], warmup.isoformat(), end.isoformat(), adjusted=True, raw_history=True)
     days, prices = history.get("dates", []), history.get("prices", {}).get(ticker, [])
     if history.get("error") or not days or len(days) != len(prices):
-        raise ValueError(f"Historique ajusté indisponible pour la volatilité du Pricer de {ticker}.")
-    actual = set(history.get("observation_dates", {}).get(ticker, days))
+        raise ValueError(f"Historique ajusté indisponible pour la volatilité {label} de {ticker}.")
+    marked_observations = set(history.get("observation_dates", {}).get(ticker, days))
+    actual = {day for day, close in zip(days, prices)
+              if day in marked_observations and close and isfinite(close) and close > 0}
     if not actual:
-        raise ValueError(f"Historique de clôtures insuffisant pour la volatilité du Pricer de {ticker}.")
+        raise ValueError(f"Historique de clôtures insuffisant pour la volatilité {label} de {ticker}.")
     observed = sorted(actual)
     source = dict(history.get("sources", {}).get(ticker, {}))
     calendar = calibration_calendar(ticker, source, calibration_venue_reference)
@@ -59,10 +67,10 @@ def load_pricer_volatility(ticker, start, end, *, check=lambda: None):
         clock = clock.replace(tzinfo=timezone.utc)
     expected = []
     pending = set()
-    for label, exchange in calibration_session_days(calendar, date.fromisoformat(observed[0]), end):
-        day = label.date()
+    for session, exchange in calibration_session_days(calendar, date.fromisoformat(observed[0]), end):
+        day = session.date()
         local_now = clock.astimezone(exchange.tz)
-        if day == local_now.date() and clock < exchange.session_close(label).to_pydatetime():
+        if day == local_now.date() and clock < exchange.session_close(session).to_pydatetime():
             pending.add(day.isoformat())
         expected.append(day.isoformat())
     # Known provider gaps are not missing closes; the return spanning one is
@@ -73,7 +81,7 @@ def load_pricer_volatility(ticker, start, end, *, check=lambda: None):
     missing = sorted(sessions - actual)
     valid_days, closes = [], []
     for day, close in zip(days, prices):
-        if day in sessions and close and float(close) > 0.:
+        if day in sessions and day in actual:
             valid_days.append(day)
             closes.append(float(close))
     # kept_ends[j]: position in valid_days of the close ending the j-th kept return.
@@ -84,7 +92,7 @@ def load_pricer_volatility(ticker, start, end, *, check=lambda: None):
         kept_ends.append(index)
         kept.append(log(closes[index] / closes[index - 1]))
     returns = np.asarray(kept)
-    qualified_days = [day for day in days if day in sessions]
+    qualified_days = valid_days
 
     levels, observations, reasons = {}, {}, {}
 
@@ -92,7 +100,9 @@ def load_pricer_volatility(ticker, start, end, *, check=lambda: None):
         check()
         asof = start + timedelta(days=offset)
         day = asof.isoformat()
-        lower = calibration_history_start(asof, PRICER_WINDOW).isoformat()
+        if not allow_off_session and (day not in actual or day not in sessions or day in pending):
+            continue
+        lower = calibration_history_start(asof, window).isoformat()
         first_observed = bisect_left(observed, lower)
         if first_observed >= len(observed) or observed[first_observed] > day:
             reasons[day] = f"aucune clôture de {ticker} entre le {lower} et le {day}"
@@ -108,28 +118,31 @@ def load_pricer_volatility(ticker, start, end, *, check=lambda: None):
             continue
         left, right = bisect_left(valid_days, lower), bisect_right(valid_days, upper)
         stop = bisect_right(kept_ends, right - 1)
-        count = min(PRICER_WINDOW, stop - bisect_left(kept_ends, left + 1))
-        if count < MIN_RETURNS:
-            reasons[day] = f"{max(0, count)} rendements (minimum {MIN_RETURNS})"
+        count = min(window, stop - bisect_left(kept_ends, left + 1))
+        if count < minimum:
+            reasons[day] = f"{max(0, count)} rendements (minimum {minimum})"
             continue
         try:
             level = rms_volatility(returns[stop - count:stop], ticker)
         except ValueError as exc:
             reasons[day] = str(exc)
             continue
+        if level_bounds and not level_bounds[0] <= level <= level_bounds[1]:
+            reasons[day] = f"Niveau de volatilité hors des bornes : {level:.2%}."
+            continue
         levels[day] = level
         observations[day] = {"date": qualified_days[bisect_right(qualified_days, upper) - 1], "returns": count}
 
     if not levels:
-        raise ValueError(pricer_volatility_failure(ticker, reasons))
-    return {"provider": provider, "calendar": calendar, "series": ticker, "window": PRICER_WINDOW, "estimator": "RMS_LOG_RETURNS",
+        raise ValueError(pricer_volatility_failure(ticker, reasons, label=label))
+    return {"provider": provider, "calendar": calendar, "series": ticker, "window": window, "estimator": "RMS_LOG_RETURNS",
             "annualization": 252, "start": start.isoformat(), "end": end.isoformat(),
-            "levels": levels, "observations": observations, "provider_gaps": gaps}
+            "levels": levels, "observations": observations, "provider_gaps": gaps, "session_qualified": True}
 
 
-def pricer_volatility_failure(ticker, reasons):
+def pricer_volatility_failure(ticker, reasons, *, label="du Pricer"):
     """Name the cause at both ends of the period: the first day alone hid it."""
-    text = f"Volatilité du Pricer indisponible sur la période de {ticker}."
+    text = f"Volatilité {label} indisponible sur la période de {ticker}."
     if not reasons:
         return f"{text} Historique de clôtures insuffisant."
     first, last = min(reasons), max(reasons)
@@ -139,28 +152,10 @@ def pricer_volatility_failure(ticker, reasons):
     return text
 
 
-def load_realized_volatility(ticker, start, end):
-    warmup = calibration_history_start(start, REALIZED_WINDOW)
-    start_text, end_text = start.isoformat(), end.isoformat()
-    history = load_hist_prices([ticker], warmup.isoformat(), end_text, adjusted=True, raw_history=True)
-    if history.get("error"):
-        raise ValueError(f"Historique ajusté indisponible pour la vol réalisée de {ticker}.")
-    raw = zip(history.get("dates", []), history.get("prices", {}).get(ticker, []))
-    closes = sorted({day: close for day, close in raw if close and 0 < close < np.inf}.items())
-    levels = {}
-    if len(closes) > REALIZED_WINDOW:
-        dates, prices = zip(*closes)
-        log_returns = np.diff(np.log(prices))
-        windows = np.lib.stride_tricks.sliding_window_view(log_returns, REALIZED_WINDOW)
-        realized = np.sqrt(np.mean(windows ** 2, axis=1) * 252)
-        levels = {day: float(vol) for day, vol in zip(dates[REALIZED_WINDOW:], realized)
-                  if start_text <= day <= end_text and .02 <= vol <= 1.5}
-    if not levels:
-        raise ValueError(f"Vol réalisée indisponible sur la période de {ticker} avec {REALIZED_WINDOW} rendements valides.")
-    source = history.get("sources", {}).get(ticker) or {}
-    return {"series": ticker, "provider": source.get("provider") or history.get("provider") or "Cours ajustés",
-            "window": REALIZED_WINDOW, "estimator": "RMS_LOG_RETURNS", "annualization": 252,
-            "start": start_text, "end": end_text, "levels": levels}
+def load_realized_volatility(ticker, start, end, *, check=lambda: None):
+    return _load_qualified_volatility(ticker, start, end, REALIZED_WINDOW, REALIZED_WINDOW,
+                                      allow_off_session=False, label="réalisée à 60 séances", check=check,
+                                      level_bounds=(.02, 1.5))
 
 
 def load_vstoxx(start, end):

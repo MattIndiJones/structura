@@ -693,7 +693,8 @@ def test_stoxx_closings_are_filtered_and_converted_to_decimal(monkeypatch):
 def test_realized_vol_can_price_any_ticker_and_uses_only_trailing_closes(monkeypatch):
     ticker = "TEST.PA"
     strike = date(2024, 1, 2)
-    days = [(strike + timedelta(days=index - 60)).isoformat() for index in range(63)]
+    sessions = session_calendar("XPAR", 2024).sessions_in_range("2023-08-01", "2024-01-04")
+    days = [session.date().isoformat() for session in sessions[-63:]]
     prices = [100. * 1.01**index for index in range(61)] + [250., 240.]
     history = {"dates": days, "prices": {ticker: prices}, "sources": {ticker: {"provider": "TEST"}}}
 

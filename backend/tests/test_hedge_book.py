@@ -101,9 +101,13 @@ def test_fixing_execution_trades_each_issue_delta_in_its_own_close(cache, fixed)
     issuance = issue(request, "TEST.PA", strike, second["spot"], "XPAR")
     delta = pricer.exotic(issuance, "TEST.PA", strike, second["spot"], tape["days"][start:start + 1],
                           tape["spots"][start:start + 1], {"delta"})["delta"]
-    opening = [order for order in rows[strike.isoformat()]["orders"] if order["signal"] == strike.isoformat()]
-    assert len(opening) == 1 and opening[0]["date"] == strike.isoformat()
-    assert opening[0]["quantity"] == pytest.approx(round(delta * NOMINAL), abs=1)
+    day, before = strike.isoformat(), tape["days"][start - 1]
+    [opening] = [order for order in rows[day]["orders"] if order["kind"] == "spot"]
+    assert opening["date"] == opening["contractual_date"] == day
+    before_book = next(row for row in book["days"] if row["date"] == before)
+    planned = round(-before_book["delta_product"]["TEST.PA"] / (tape["spots"][start - 1] * .01))
+    assert rows[day]["shares"]["TEST.PA"] == round(planned + delta * NOMINAL)
+    assert opening["quantity"] == rows[day]["shares"]["TEST.PA"] - rows[before]["shares"]["TEST.PA"]
 
     last_end = max(line["end"] for line in book["issuances"])
     assert rows[last_end]["shares"]["TEST.PA"] == 0
@@ -185,5 +189,8 @@ def test_tail_risk_reads_the_empirical_tail():
     assert risk["observations"] == 200
     assert risk["var99"] == 48.  # third worst of 200
     assert risk["es975"] == pytest.approx(48.)  # mean of the five worst
-    assert tail_risk([]) == {"var99": None, "es975": None, "observations": 0}
+    assert risk["var99_tail_observations"] == 3
+    assert risk["es975_tail_observations"] == 5
+    assert tail_risk([]) == {"var99": None, "es975": None, "observations": 0,
+                             "var99_tail_observations": 0, "es975_tail_observations": 0}
     assert tail_risk([5., 6.])["var99"] == 0.

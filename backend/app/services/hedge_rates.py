@@ -9,6 +9,8 @@ from math import isfinite
 
 import httpx
 
+from ..core.calendars import add_business_days
+
 
 ECB_API = "https://data-api.ecb.europa.eu/service/data"
 ESTR_SERIES = "EST/B.EU000A2X2A25.WT"
@@ -20,6 +22,16 @@ EONIA_SPREAD = .00085
 CURVE_SERIES = "YC/B.U2.EUR.4F.G_N_A.SV_C_YM."
 CURVE_TENORS = {"3M": .25, "6M": .5, "1Y": 1., "2Y": 2., "3Y": 3., "5Y": 5., "7Y": 7., "10Y": 10.}
 LOOKBACK_DAYS = 10
+
+
+def overnight_publications(effective_dates):
+    """Map overnight reference dates to standard publication dates."""
+    publications = {}
+    for value in effective_dates:
+        day = date.fromisoformat(value)
+        published = add_business_days(day, 1, "EUR") if day >= ESTR_START else day
+        publications[value] = published.isoformat()
+    return publications
 
 
 def _fetch(series, start, end):
@@ -72,5 +84,7 @@ def load_ecb_rates(start: date, end: date) -> dict:
         "overnight_series": [EONIA_SERIES, ESTR_SERIES], "eonia_spread": EONIA_SPREAD,
         "curve_series": CURVE_SERIES + "SR_*", "tenors": list(CURVE_TENORS.values()),
         "overnight": dict(sorted(overnight.items())), "curve": dict(sorted(curve.items())),
+        "overnight_publications": overnight_publications(sorted(overnight)),
+        "overnight_carry": "REALIZED_EFFECTIVE_TARGET_ACT_360",
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }

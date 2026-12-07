@@ -12,7 +12,8 @@ from dateutil.relativedelta import relativedelta
 
 from .calendars import BusinessDayConvention, add_business_days, adjust, business_days_between
 from .hedge_pnl import ExplainPeriod, MarketEffects, OptionAttribution, reconcile_pnl
-from .hedge_pricing import HedgePricer, PriceCache, Vanilla, issue, yearfrac
+from .hedge_pricing import RATE_BUMP, HedgePricer, PriceCache, Vanilla, issue, yearfrac
+from .hedge_search import solver_snapshot
 from .hedge_study import EffectiveCashDividend, HedgeRule
 from .hedge_vega_target import PortfolioShock, short_volatility_signals, signed_vega_target
 
@@ -33,6 +34,9 @@ class Intent:
     option_risks_at_signal: dict[Vanilla, dict] = field(default_factory=dict)
     note_delta_at_signal: float | None = None
     gapped_delta_at_signal: float | None = None
+    contractual_spot_jump: float = 0.
+    contractual_date: date | None = None
+    missed_execution_date: date | None = None
 
 
 _BARRIER_PARAMETERS = {"recall": "M_AC_BAR", "protection": "M_KI_BAR", "coupon": "M_CPN_BAR"}
@@ -122,6 +126,7 @@ class Book:
     spot_orders: int = 0
     option_orders: int = 0
     reviewed: int = 0
+    option_reviews: int = 0
     fills: int = 0
     rejected: int = 0
     skipped_signals: int = 0
@@ -145,10 +150,15 @@ class Book:
     vega_target_unavailable: int = 0
     worst_fixing_pnl: float | None = None
     gap_days: int = 0
+    actionable_gap_days: int = 0
     gap_spot_orders: int = 0
     prev_equity: float | None = None
     dividend_due: dict = field(default_factory=lambda: defaultdict(float))
     rows: list = field(default_factory=list)
+    delta_review_deferred: bool = False
+    vega_review_deferred: bool = False
+    settled_on: date | None = None
+    deferred_fixing_events: list = field(default_factory=list)
 
     def scale(self, request):
         return request.terms.nominal if self.nominal is None else self.nominal
@@ -157,26 +167,29 @@ class Book:
     def combined_hedge(self):
         return bool(self.rule.delta_days and self.rule.vega_days)
 
-    def fund(self, pricer, previous_day, day, last_spot, liability=0., maturity=0., *, borrow=True):
+    def fund(self, pricer, previous_day, day, last_spot, liabilities=(), *, borrow=True):
         elapsed = yearfrac(previous_day, day)
         if elapsed <= 0:
             return
         market, request = pricer.market, pricer.request
-        spread = market.cash_spread if self.cash < 0 else 0.
-        if request.rates_source == "ecb":
-            # Overnight money-market carry, ACT/360, at the last fixing published before the period.
-            interest = self.cash * (pricer.overnight_rate(previous_day) + spread) * (day - previous_day).days / 360
-        else:
-            interest = self.cash * expm1((pricer.cash_rate(elapsed) + spread) * elapsed)
+        interest = pricer.cash_interest(self.cash, previous_day, day)
         ftp = 0.
-        if request.funding_convention == "ftp" and liability > 0:
-            # Treasury credits the issuer spread on what the note still owes, whatever the cash finances.
-            ftp = liability * expm1(pricer.funding_spread(maturity) * elapsed)
+        if request.funding_convention == "ftp":
+            ftp = ftp_interest(pricer, previous_day, elapsed, liabilities)
         borrowed = max(0., -self.shares) * last_spot * market.borrow_rate * elapsed if borrow else 0.
         self.funding += interest + ftp
         self.ftp += ftp
         self.borrow += borrowed
         self.cash += interest + ftp - borrowed
+
+    def defer_review(self, day, index):
+        closing = any((contract.expiry - day).days <= self.rule.roll_days for contract in self.positions)
+        self.delta_review_deferred |= bool(self.rule.delta_days and index % self.rule.delta_days == 0)
+        self.vega_review_deferred |= bool(self.rule.vega_days and (index % self.rule.vega_days == 0 or closing))
+
+    def defer_execution(self, day):
+        if self.pending is not None and self.pending.missed_execution_date is None:
+            self.pending = replace(self.pending, missed_execution_date=day)
 
     def record_order(self, orders, day, intent, kind, amount, mid, execution, multiplier, fee, contract=None,
                      *, used_gap=False):
@@ -199,12 +212,37 @@ class Book:
             "quantity": amount, "mid": mid, "execution": execution, "cost": friction,
             "option": option_detail(contract),
         })
+        if intent.contractual_date is not None:
+            orders[-1]["contractual_date"] = intent.contractual_date.isoformat()
         if used_gap:
             self.gap_spot_orders += 1
             orders[-1]["gap_observation"] = intent.gap_fixing.isoformat()
         if kind == "spot" and intent.option_delta_review:
             orders[-1]["option_delta_review"] = True
         return friction
+
+
+def ftp_interest(pricer, previous_day, elapsed, liabilities):
+    return sum(amount * expm1(pricer.funding_spread(max(0., yearfrac(previous_day, payment))) * elapsed)
+               for amount, payment in liabilities if amount > 0.)
+
+
+def pending_liabilities(pricer, flows, nominal, day):
+    return [(pricer.cashflow_pv(flow["cf"] * nominal, day, payment), payment)
+            for flow in flows if (payment := date.fromisoformat(flow["payment_date"])) > day]
+
+
+def pending_note_dv01(pricer, flows, nominal, day):
+    return -.5 * sum(
+        pricer.cashflow_pv(flow["cf"] * nominal, day, payment, rate_shift=RATE_BUMP)
+        - pricer.cashflow_pv(flow["cf"] * nominal, day, payment, rate_shift=-RATE_BUMP)
+        for flow in flows if (payment := date.fromisoformat(flow["payment_date"])) > day
+    )
+
+
+def next_execution_session(sessions, day):
+    rank = bisect_right(sessions, day.isoformat())
+    return date.fromisoformat(sessions[rank]) if rank < len(sessions) else date.max
 
 
 def option_detail(vanilla):
@@ -246,6 +284,7 @@ def execute(book, ticker, day, spot, pricer, quotes, orders, *, detail=False, gu
     if intent is None:
         return False
     request = pricer.request
+    order_start = len(orders)
     trades = []
     option_rejected = False
     if intent.option_targets is not None:
@@ -304,6 +343,13 @@ def execute(book, ticker, day, spot, pricer, quotes, orders, *, detail=False, gu
     target = intent.spot_if_rejected if option_rejected else intent.spot_size
     if intent.gap_fixing is not None and not used_gap:
         target = contractual_target
+    if intent.contractual_spot_jump:
+        lot = request.costs.spot_lot
+        target = book.shares if target is None else target
+        target = round((target + intent.contractual_spot_jump) / lot) * lot
+        if used_gap:
+            baseline = book.shares if contractual_target is None else contractual_target
+            contractual_target = round((baseline + intent.contractual_spot_jump) / lot) * lot
     if target is not None:
         amount = target - book.shares
         spot_fee = 0.
@@ -321,8 +367,11 @@ def execute(book, ticker, day, spot, pricer, quotes, orders, *, detail=False, gu
             book.option_spot_shares = option_spot
             if spot_fee:
                 book.option_spot_fees += spot_fee * min(1., max(0., transfer / amount))
-    if any(order["kind"] in {"spot", "option"} for order in orders):
+    if any(order["kind"] in {"spot", "option"} for order in orders[order_start:]):
         book.fills += 1
+    if intent.missed_execution_date is not None:
+        for order in orders[order_start:]:
+            order["missed_execution_date"] = intent.missed_execution_date.isoformat()
     return bool(trades or option_rejected)
 
 
@@ -524,7 +573,7 @@ def option_targets(book, ticker, day, spot, delta, vega, risks, pricer, quotes, 
 
 def signal(book, ticker, day, spot, index, active, exposure, option_risks, pricer, quotes, venue, *,
            gap_mark=None, gap_fixing=None, option_delta_review=False, journal=None, guard=None,
-           short_observation=None, portfolio_shock=None):
+           short_observation=None, portfolio_shock=None, next_trade=None):
     rule, request = book.rule, pricer.request
     previous_delta = portfolio_greek(book.positions, option_risks, "delta")
     lot = request.costs.spot_lot
@@ -538,12 +587,18 @@ def signal(book, ticker, day, spot, index, active, exposure, option_risks, price
                                   option_risks_at_signal=option_risks.copy() if journal is not None else {})
         return
     closing = {contract for contract in book.positions if (contract.expiry - day).days <= rule.roll_days}
-    option_due = rule.vega_days and (index % rule.vega_days == 0 or closing)
-    delta_due = rule.delta_days and (index % rule.delta_days == 0 or option_delta_review)
+    option_due = rule.vega_days and (index % rule.vega_days == 0 or closing or book.vega_review_deferred)
+    delta_due = rule.delta_days and (index % rule.delta_days == 0 or option_delta_review or book.delta_review_deferred)
+    if journal is not None and (book.delta_review_deferred or book.vega_review_deferred):
+        journal["deferred_review"] = {"delta": book.delta_review_deferred, "vega": book.vega_review_deferred}
+    book.delta_review_deferred = book.vega_review_deferred = False
+    if gap_fixing is not None and next_trade is None:
+        next_trade = add_business_days(day, 1, venue)
     forced_reduction = guard and any(guard.breach(*guard.measure(book.positions)))
     if not (option_due or delta_due or forced_reduction):
         return
     book.reviewed += 1
+    book.option_reviews += bool(option_due)
     nominal = book.scale(request)
     delta = exposure.get("delta", 0.) * -nominal
     vega = exposure.get("vega", 0.) * -nominal
@@ -562,7 +617,7 @@ def signal(book, ticker, day, spot, index, active, exposure, option_risks, price
         book.vega_target_reviews += 1
         book.vega_target_unavailable += decision["regime"] == "unavailable"
         stress_delta = delta
-        if gap_fixing is not None and add_business_days(day, 1, venue) < gap_fixing:
+        if gap_fixing is not None and next_trade < gap_fixing:
             stress_delta = gap_mark["gapped_delta"] / (spot * .01)
 
         def loss(positions):
@@ -592,7 +647,7 @@ def signal(book, ticker, day, spot, index, active, exposure, option_risks, price
     should_delta = rule.delta_days and (delta_due or targets is not None)
     contractual_target = spot_target(book, spot, delta, next_delta, request) if should_delta else None
     contractual_rejected = spot_target(book, spot, delta, previous_delta, request) if should_delta else None
-    use_gap = bool(should_delta and gap_fixing is not None and add_business_days(day, 1, venue) < gap_fixing)
+    use_gap = bool(should_delta and gap_fixing is not None and next_trade < gap_fixing)
     target, rejected_target = contractual_target, contractual_rejected
     gap_delta = None
     if use_gap:
@@ -712,6 +767,8 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
     stop = bisect_left(dates, (end + timedelta(days=1)).isoformat())
     expected = set(sessions[session_start:bisect_right(sessions, end.isoformat())])
     day_set = set(expected)
+    if request.mode != "launch":
+        day_set.add(end.isoformat())
     settlement_days = {
         (strike + timedelta(days=round(t * 365.25))).isoformat()
         for event in issuance.script.events for t in (event.payment_dates or [])
@@ -725,6 +782,9 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
             day_set.add(value)
     available = {dates[i]: i for i in range(start, stop)
                  if dates[i] in expected and isfinite(spots[i]) and spots[i] > 0}
+    previous_close_fills = {fill["date"]: fill for fill in tape.get("provider_gap_fills", [])}
+    execution_sessions = sorted(available.keys() - previous_close_fills.keys())
+    observed_sessions = set(execution_sessions)
     missing_observations = {day.isoformat() for day in issuance.observations if day <= end and day.isoformat() not in available}
     observations = set(issuance.observations)
     day_set.update(missing_observations)
@@ -734,8 +794,14 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
     active = True
     previous_day, previous_spot, position_index = strike, spots[start], start
     previous_note_price = 0.
-    previous_liability = 0.
+    previous_liabilities = ()
     market_index = -1
+    deferred_strike = deferred_close = None
+    horizon = None
+    horizon_days = request.search.validation_horizon_days if request.mode == "solve" else None
+    cutoff = strike + timedelta(days=horizon_days) if horizon_days is not None else None
+    if cutoff is not None and cutoff <= request.end_date:
+        day_set.add(cutoff.isoformat())
     volatility_usage = defaultdict(int)
     stress_results = [] if detail and request.compute_fixing_stress and request.mode != "launch" else None
     explain_enabled = detail and request.compute_pnl_explain and request.mode != "launch"
@@ -756,22 +822,22 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
     for day_text in sorted(day_set):
         check_cancel()
         day = date.fromisoformat(day_text)
-        tradable = day_text in available
+        if cutoff is not None and cutoff <= request.end_date and horizon is None and books and day > cutoff:
+            horizon = solver_snapshot(books, nominal, cutoff, previous_day, volatility_usage)
+        market_session = day_text in available
+        tradable = day_text in observed_sessions
         if day_text in missing_observations:
             if active:
                 raise ValueError(f"Fixing manquant pour {ticker} le {day}.")
             if day_text not in expected and day_text not in settlement_days and day_text not in dividend_days:
                 continue
-        if day_text in expected and not tradable and (active or any(book.shares or book.positions for book in books)):
+        if day_text in expected and not market_session and (active or any(book.shares or book.positions for book in books)):
             raise ValueError(f"Clôture manquante ou invalide pour {ticker} le {day}, séance ouverte ({venue}).")
         previous_position_index = position_index
-        if tradable:
+        if market_session:
             position_index = available[day_text]
             market_index += 1
         spot = spots[position_index]
-        volatility_level, vol_source = pricer.volatility_input(ticker, day)
-        volatility_observation = pricer.volatility_observation(ticker, day)
-        volatility_usage[vol_source] += 1
         was_active, previous_flows = active, realized_flows
         at_fixing = was_active and day in observations
         history = dates[start:position_index + 1], spots[start:position_index + 1]
@@ -781,6 +847,12 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
             realized_flows = exposure["flows"]
         else:
             exposure = {"price": 0., **dict.fromkeys(require, 0.)}
+        volatility_level, vol_source, volatility_observation = None, None, None
+        if active or any(contract.expiry > day for book in books for contract in book.positions):
+            volatility_level, vol_source = pricer.volatility_input(ticker, day)
+            volatility_observation = pricer.volatility_observation(ticker, day)
+            if active:
+                volatility_usage[vol_source] += 1
 
         period = ExplainPeriod(previous_day, day, previous_spot, spot) if (explain_enabled or option_explain_enabled) and issue_facts else None
         product_effects = MarketEffects()
@@ -822,13 +894,22 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
 
         amount_due = -sum(flow["cf"] * nominal for flow in realized_flows
                           if previous_day.isoformat() < flow["payment_date"] <= day_text)
-        pending_note = -sum(pricer.cashflow_pv(flow["cf"] * nominal, day, date.fromisoformat(flow["payment_date"]))
-                            for flow in realized_flows if flow["payment_date"] > day_text)
+        liabilities = pending_liabilities(pricer, realized_flows, nominal, day)
+        pending_note = -sum(amount for amount, _ in liabilities)
+        debt_dv01 = pending_note_dv01(pricer, realized_flows, nominal, day) if request.compute_dv01 else 0.
         note_value = -exposure["price"] * nominal
         gap_risks = {}
         portfolio_shocks = {}
-        same_close = request.fixing_execution and tradable and (day == strike or (was_active and not active))
+        if request.fixing_execution and market_session and not tradable and day == strike:
+            deferred_strike = day
+        if was_active and not active and not tradable:
+            deferred_close = day
+        opening = request.fixing_execution and tradable and active and (day == strike or deferred_strike is not None)
+        closing = request.fixing_execution and tradable and not active and (was_active or deferred_close is not None)
+        next_trade = next_execution_session(execution_sessions, day)
         for book in books:
+            if book.settled_on:
+                continue
             rule = book.rule
             guard = (OptionGuard(pricer, ticker, day, spot, rule)
                      if rule.vega_days and (rule.option_notional_limit or rule.option_stress) else None)
@@ -836,8 +917,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
             fees_before, funding_before = book.fees, book.funding - book.borrow
             spot_pnl = book.shares * (spot - previous_spot)
             dividend_accrued = 0.
-            book.fund(pricer, previous_day, day, previous_spot, previous_liability,
-                      max(0., yearfrac(previous_day, issuance.product.payment_date)), borrow=not synthetic)
+            book.fund(pricer, previous_day, day, previous_spot, previous_liabilities, borrow=not synthetic)
             if synthetic and day > previous_day:
                 # The future's basis pays the pricing yield continuously; realized detachments are not the desk's risk.
                 accrual = pricer.dividend_yield(ticker, previous_day) * previous_spot * yearfrac(previous_day, day)
@@ -884,10 +964,14 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                     book.cash += settlement
                     book.option_cash += settlement
                     orders.append({"kind": "expiry", "date": day_text, "cash": settlement,
-                                   "option": option_detail(contract)})
+                                   "option": option_detail(contract),
+                                   "close_source": "previous_close" if fixing in previous_close_fills else "observed"})
                     del book.positions[contract]
                     option_event = True
-            if tradable:
+            superseded = closing and book.pending is not None and book.pending.contractual_date is None
+            if closing:
+                book.pending = None
+            if tradable and not closing:
                 option_event = execute(book, ticker, day, spot, pricer, quotes, orders, detail=detail, guard=guard) or option_event
             option_delta_review = request.review_delta_after_option and book.combined_hedge and option_event
 
@@ -919,10 +1003,14 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
             option_risks, option_positions = mark_options()
             gap_mark, gap_fixing = None, None
             if tradable and active and book.rule.barrier_gaps:
-                gaps = active_barrier_gaps(issuance, book.rule, day, spot, venue)
-                if gaps:
+                detected_gaps = active_barrier_gaps(issuance, book.rule, day, spot, venue)
+                if detected_gaps:
                     book.gap_days += 1
-                    gap_fixing = gaps[0][5]
+                    actionable_gaps = [gap for gap in detected_gaps if next_trade < gap[5]]
+                    if actionable_gaps:
+                        gap_fixing = min(gap[5] for gap in actionable_gaps)
+                        book.actionable_gap_days += 1
+                    gaps = actionable_gaps or detected_gaps
                     overrides = tuple((parameter, rank, shifted) for rank, parameter, _, _, shifted, _ in gaps)
                     if overrides not in gap_risks:
                         gap_risks[overrides] = pricer.exotic(issuance, ticker, day, spot, *history, {"delta"},
@@ -935,10 +1023,25 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                                     "observation": fixing.isoformat()} for _, _, barrier, level, shifted, fixing in gaps],
                         "contractual_delta": exposure["delta"] * delta_factor, "gapped_delta": gapped["delta"] * delta_factor,
                         "contractual_gamma": exposure["gamma"] * gamma_factor, "gapped_gamma": gapped["gamma"] * gamma_factor,
-                        "used_for_delta": False, "target_units": None,
+                        "actionable": bool(actionable_gaps), "used_for_delta": False, "target_units": None,
                     }
             journal = {} if detail else None
-            if tradable:
+            if journal is not None and superseded:
+                journal["superseded_order"] = True
+            if not tradable and market_session and active:
+                book.defer_review(day, market_index)
+            if not tradable and market_session:
+                book.defer_execution(day)
+            if not tradable and was_active and not active:
+                book.pending = None
+            if tradable or (was_active and not active):
+                if opening and rule.delta_days:
+                    starting_delta = -exposure["delta"] * nominal
+                    target = spot_target(book, spot, starting_delta, 0., request)
+                    if target is not None:
+                        book.pending = Intent(day, target, target, signal_spot=spot,
+                                              contractual_date=deferred_strike or strike)
+                        execute(book, ticker, day, spot, pricer, quotes, orders, detail=detail)
                 observation, shock = None, None
                 if active and rule.vega_days and rule.vega_target:
                     config = rule.vega_target
@@ -950,11 +1053,14 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                     shock = portfolio_shocks[shock_key]
                 signal(book, ticker, day, spot, market_index, active, exposure, option_risks, pricer, quotes, venue,
                        gap_mark=gap_mark, gap_fixing=gap_fixing, option_delta_review=option_delta_review, journal=journal,
-                       guard=guard, short_observation=observation, portfolio_shock=shock)
-                # Desk practice: the initial hedge and the contractual unwind trade in the fixing close itself.
-                if same_close and book.pending is not None:
+                       guard=guard, short_observation=observation, portfolio_shock=shock, next_trade=next_trade)
+                if book.pending is not None and (closing or not tradable):
+                    book.pending = replace(book.pending, contractual_date=deferred_close or day)
+                if closing and book.pending is not None:
                     execute(book, ticker, day, spot, pricer, quotes, orders, detail=detail, guard=guard)
                     option_risks, option_positions = mark_options(count_model_marks=False)
+                    if book.positions:
+                        signal(book, ticker, day, spot, market_index, False, exposure, option_risks, pricer, quotes, venue)
             option_value = book.option_value
             delta_product_units = -exposure.get("delta", 0.) * nominal
             delta_options_units = portfolio_greek(book.positions, option_risks, "delta")
@@ -962,7 +1068,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
             vega_product = -exposure.get("vega", 0.) * nominal
             vega_options = portfolio_greek(book.positions, option_risks, "vega")
             vega = vega_product + vega_options
-            dv01 = -exposure.get("dv01", 0.) * nominal + portfolio_greek(book.positions, option_risks, "dv01")
+            dv01 = debt_dv01 - exposure.get("dv01", 0.) * nominal + portfolio_greek(book.positions, option_risks, "dv01")
             share_value = book.shares * spot
             pending_div = sum(book.dividend_due.values())
             total = book.cash + note_value + pending_note + share_value + option_value + pending_div
@@ -970,7 +1076,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                 change = total - book.prev_equity
             else:
                 # Only a hedge traded in the strike close moves the book off its initial margin that day.
-                change = total - book.initial_margin if same_close else 0.
+                change = total - book.initial_margin if opening else 0.
             if at_fixing:
                 book.worst_fixing_pnl = change if book.worst_fixing_pnl is None else min(book.worst_fixing_pnl, change)
             book.worst_day = min(book.worst_day, change)
@@ -998,7 +1104,10 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                 gamma_options = portfolio_greek(book.positions, option_risks, "gamma") * gamma_move
                 single = option_positions[0] if len(option_positions) == 1 else {}
                 journal.update({
-                    "date": day_text, "market_session": tradable, "spot": spot, "active": active,
+                    "date": day_text, "market_session": market_session, "execution_session": tradable,
+                    "close_source": ("observed" if tradable else
+                                     "previous_close" if day_text in previous_close_fills else "last_observed"),
+                    "spot": spot, "active": active,
                     "pnl": total, "change": change, "cash": book.cash, "note": note_value,
                     "pnl_explain": pnl_explain,
                     "pending_note": pending_note, "pending_dividend": pending_div, "shares": book.shares,
@@ -1015,6 +1124,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                     "delta_options_units": delta_options_units if "delta" in require else None,
                     "option_delta_review": option_delta_review,
                     "vega": vega if "vega" in require else None, "dv01": dv01 if "dv01" in require else None,
+                    "dv01_debt": debt_dv01 if "dv01" in require else None,
                     "vega_product": vega_product if "vega" in require else None,
                     "vega_options": vega_options if "vega" in require else None,
                     "option_notional": notional, "option_stress_loss": stress_loss, "option_limit_breach": breach,
@@ -1022,14 +1132,19 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                     "fixing": at_fixing, "barrier_gap": gap_mark,
                 })
                 book.rows.append(journal)
+            if not active and not liabilities and not (book.shares or book.positions or book.dividend_due or book.pending):
+                book.settled_on = day
         daily_progress()
         previous_day, previous_spot = day, spot
         previous_note_price = exposure["price"]
-        previous_liability = max(0., -(note_value + pending_note))
-        if not active and not pending_note and all(not (book.shares or book.positions or book.dividend_due) for book in books):
+        previous_liabilities = liabilities + [(-note_value, issuance.product.payment_date)]
+        if tradable:
+            deferred_strike = deferred_close = None
+        if all(book.settled_on for book in books):
             break
-    settled = not active and not pending_note and all(
-        not (book.shares or book.positions or book.dividend_due) for book in books)
+    settled = not active and all(book.settled_on for book in books)
+    if cutoff is not None and cutoff <= request.end_date and horizon is None:
+        horizon = solver_snapshot(books, nominal, cutoff, previous_day, volatility_usage)
     return {
         "id": f"{ticker}/{requested}", "ticker": ticker, "requested_launch": requested.isoformat(),
         "issue": issue_facts, "closed": settled, "end": previous_day.isoformat(),
@@ -1040,6 +1155,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
         "short_volatility_source": ({key: short_snapshot.get(key) for key in ("provider", "calendar", "error")}
                                     if short_windows else None),
         "lifecycle": realized_flows,
+        "solver_horizon": horizon,
         "volatility_usage": dict(volatility_usage),
         **({"dividend_data": {
             "source": request.cash_dividend_source,
@@ -1055,7 +1171,9 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
         "strategies": [] if request.mode == "launch" else [
             {
                 "name": book.rule.name, "pnl": book.prev_equity, "worst_day": book.worst_day,
+                "end": (book.settled_on or previous_day).isoformat(), "closed": book.settled_on is not None,
                 "worst_fixing_pnl": book.worst_fixing_pnl, "gap_days": book.gap_days, "gap_spot_orders": book.gap_spot_orders,
+                "actionable_gap_days": book.actionable_gap_days,
                 "drawdown": book.max_drawdown, "max_delta": book.max_delta, "max_vega": book.max_vega,
                 "drawdown_bp": book.max_drawdown * 10000 / nominal,
                 "day_loss_bp": -book.worst_day * 10000 / nominal,
@@ -1074,6 +1192,7 @@ def replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, che
                 "cost_bp": book.fees * 10000 / nominal,
                 "turnover": book.turnover, "spot_orders": book.spot_orders, "option_orders": book.option_orders,
                 "reviewed": book.reviewed, "rebalances": book.fills, "rejected": book.rejected,
+                "option_reviews": book.option_reviews,
                 "model_marks": book.model_marks, "capped_orders": book.limit_days,
                 "skipped_signals": book.skipped_signals,
                 "funding": book.funding, "borrow": book.borrow, "funding_ftp": book.ftp,

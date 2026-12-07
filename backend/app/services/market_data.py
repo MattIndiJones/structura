@@ -1,11 +1,13 @@
 """Yahoo Finance market data — realized vol, dividends, correlations, historical prices."""
 from __future__ import annotations
+import json
 import logging
 import math
 import time
 import threading
 from concurrent.futures import Future
 from copy import deepcopy
+from hashlib import sha256
 import numpy as np
 import pandas as pd
 from datetime import date, datetime, timedelta, timezone
@@ -304,7 +306,8 @@ def _load_hist_prices_uncached(tickers, start, end, adjusted, provider, allow_pa
         if selected is None and _HAS_YF:
             try:
                 history_range = {"period": "max"} if maximum_download else {"start": start}
-                frame = yf.Ticker(ticker).history(**history_range,
+                instrument = yf.Ticker(ticker)
+                frame = instrument.history(**history_range,
                     end=(requested_end+timedelta(days=1)).isoformat(), auto_adjust=adjusted)
                 if not frame.empty and "Close" in frame:
                     selected = market_storage.validate_frame(frame[['Close']], ('Close',))['Close']
@@ -312,6 +315,23 @@ def _load_hist_prices_uncached(tickers, start, end, adjusted, provider, allow_pa
                     if not selected.empty:
                         source = dict(provider=provider, storage="PROVIDER", fetched_at=datetime.utcnow().isoformat(),
                                       requested_start="1900-01-01" if maximum_download else start, requested_end=end, finality="UNVERIFIED_PROVIDER_BAR")
+                        try:
+                            metadata = instrument.get_history_metadata() or {}
+                        except Exception:
+                            metadata = {}
+                        source.update({target: metadata[field] for target, field in (
+                            ("currency", "currency"), ("exchange", "exchangeName"), ("timezone", "exchangeTimezoneName"),
+                        ) if metadata.get(field)})
+                        if not adjusted:
+                            source["unit_basis"] = "YAHOO_SPLIT_ADJUSTED_CLOSE"
+                            if "Stock Splits" in frame:
+                                source["split_events"] = {
+                                    row.date().isoformat(): float(ratio)
+                                    for row, ratio in frame["Stock Splits"].items()
+                                    if math.isfinite(ratio) and ratio > 0
+                                }
+                                source["split_coverage"] = [[selected.index[0].date().isoformat(),
+                                                             selected.index[-1].date().isoformat()]]
                         fetched[ticker] = selected
                         fetched_full[ticker] = maximum_download
                         if maximum_download:
@@ -335,8 +355,11 @@ def _load_hist_prices_uncached(tickers, start, end, adjusted, provider, allow_pa
             with market_storage.transaction() as pending:
                 pending.require_unchanged(expected)
                 for ticker,values in fetched.items():
+                    metadata = {key: sources[ticker][key] for key in (
+                        "currency", "exchange", "timezone", "unit_basis", "split_events", "split_coverage",
+                    ) if key in sources[ticker]}
                     store_history(ticker,values,adjusted,"1900-01-01" if fetched_full[ticker] else start,end,
-                                  transaction=pending, full_history=fetched_full[ticker])
+                                  transaction=pending, full_history=fetched_full[ticker], provider_metadata=metadata)
                     sources[ticker]['persisted'] = True
         except (OSError,ValueError) as exc:
             for ticker in fetched:
@@ -373,6 +396,14 @@ def load_yahoo_cash_dividends(ticker: str, start: date, end: date, *, expected_c
             raise ValueError("Devise du dividende Yahoo incompatible avec la cotation du sous-jacent.")
         rows = []
         seen = set()
+        observed = sorted({timestamp.date().isoformat() for timestamp, close in history["Close"].items()
+                           if start <= timestamp.date() <= end and math.isfinite(close) and close > 0})
+        if not observed:
+            raise ValueError("Aucune clôture Yahoo sur la période des détachements.")
+        splits = {}
+        if "Stock Splits" in history:
+            splits = {stamp.date().isoformat(): float(ratio) for stamp, ratio in history["Stock Splits"].items()
+                      if start <= stamp.date() <= end and math.isfinite(ratio) and ratio > 0}
         for timestamp, amount in history["Dividends"].items():
             day = timestamp.date()
             if not start <= day <= end or amount == 0.:
@@ -387,7 +418,28 @@ def load_yahoo_cash_dividends(ticker: str, start: date, end: date, *, expected_c
         logger.warning("Détachements Yahoo indisponibles pour %s: %s", ticker, type(exc).__name__)
         raise ValueError("Historique Yahoo des détachements indisponible.") from exc
     return {"provider": "YAHOO_FINANCE", "currency": currency, "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "first_observation": observed[0], "last_observation": observed[-1], "observed_days": observed,
+            "split_events": splits, "split_coverage": [[observed[0], observed[-1]]] if "Stock Splits" in history else [],
             "rows": sorted(rows, key=lambda row: row["ex_date"])}
+
+
+def _reference_history_path(ticker):
+    from ..runtime import data_path
+    return data_path("market_reference", sha256(ticker.upper().encode()).hexdigest() + ".json")
+
+
+def stored_yahoo_fixing_metadata(ticker):
+    """Reuse known events from the local reference store without loading the provider."""
+    try:
+        cache_path = market_storage.current_path(_reference_history_path(ticker))
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        source = cached.get("source", {})
+        return {key: value for key, value in (
+            ("currency", cached.get("currency")), ("split_events", cached.get("splits")),
+            ("split_coverage", source.get("split_coverage")), ("unit_basis", source.get("unit_basis")),
+        ) if value}
+    except (OSError, ValueError, AttributeError):
+        return {}
 
 
 def load_yahoo_reference_closes(
@@ -422,12 +474,9 @@ def load_yahoo_reference_closes(
         missing: list[str] = []
         for ticker in tickers:
             try:
-                from hashlib import sha256
-                import json
-                from ..runtime import data_path
                 from ..core.fixing_finality import POLICY_VERSION, qualify_close
                 from ..core.market_policy import freshness
-                cache_path = data_path("market_reference", sha256(ticker.upper().encode()).hexdigest()+".json")
+                cache_path = _reference_history_path(ticker)
                 expected = market_storage.versions([cache_path])
                 try:
                     cached = json.loads(market_storage.current_path(cache_path).read_text(encoding="utf-8"))
@@ -488,7 +537,10 @@ def load_yahoo_reference_closes(
                         "timezone": metadata.get("exchangeTimezoneName"),
                         "fetched_at": history_received_at,
                         "provider": "YAHOO_FINANCE", "price_type": "UNADJUSTED_CLOSE",
+                        "unit_basis": "YAHOO_SPLIT_ADJUSTED_CLOSE",
                     }
+                    if "Stock Splits" in hist:
+                        sources[ticker]["split_coverage"] = [[min(closes), max(closes)]]
                     try:
                         with market_storage.transaction() as pending:
                             pending.require_unchanged(expected)

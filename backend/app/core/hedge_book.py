@@ -9,18 +9,21 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
-from math import expm1, floor, inf, isfinite
+from math import floor, inf, isfinite
 
 from .hedge_backtest import (Book, Intent, OptionGuard, active_barrier_gaps, cash_dividend_schedule, execute,
-                             option_detail, portfolio_greek, signal)
+                             ftp_interest, next_execution_session, option_detail, pending_liabilities,
+                             pending_note_dv01, portfolio_greek, signal, spot_target)
 from .hedge_pricing import issue, yearfrac
 from .hedge_vega_target import PortfolioShock, short_volatility_signals
 
 # Month-end full revaluation of the book: spot moves at unchanged vol, then vol moves at unchanged spot.
 SCENARIOS = (("spot_-30", -.30, 0.), ("spot_-20", -.20, 0.), ("spot_-10", -.10, 0.), ("spot_+10", .10, 0.),
-             ("vol_-5", 0., -.05), ("vol_+5", 0., .05))
+             ("vol_-5", 0., -.05), ("vol_+5", 0., .05), ("crash_spot_-20_vol_+5", -.20, .05),
+             ("crash_spot_-20_term_vol", -.20, .05))
+TERM_VOL_SHOCKS = {"crash_spot_-20_term_vol": {"short_tenor_years": 1., "short_vol": .10}}
 # Residual contractual maturity of an issuance, in years.
 VEGA_BUCKETS = ((1., "< 1 an"), (2., "1 à 2 ans"), (3., "2 à 3 ans"), (inf, "> 3 ans"))
 VEGA_REPORT_SESSIONS = 5
@@ -31,12 +34,15 @@ OPTION_MEASURES = frozenset({"delta", "vega", "gamma"})
 def tail_risk(changes):
     """Historical one-day VaR at 99 % and expected shortfall at 97.5 % of the realized daily P&L, as losses."""
     if not changes:
-        return {"var99": None, "es975": None, "observations": 0}
+        return {"var99": None, "es975": None, "observations": 0,
+                "var99_tail_observations": 0, "es975_tail_observations": 0}
     ordered = sorted(changes)
     count = len(ordered)
-    var = -ordered[min(count - 1, floor(count * (1 - VAR_LEVEL)))]
+    var_rank = min(count - 1, floor(count * (1 - VAR_LEVEL)))
+    var = -ordered[var_rank]
     tail = ordered[:max(1, floor(count * (1 - ES_LEVEL)))]
-    return {"var99": max(0., var), "es975": max(0., -sum(tail) / len(tail)), "observations": count}
+    return {"var99": max(0., var), "es975": max(0., -sum(tail) / len(tail)), "observations": count,
+            "var99_tail_observations": var_rank + 1, "es975_tail_observations": len(tail)}
 
 
 def vega_bucket(years):
@@ -55,7 +61,6 @@ class Line:
     proceeds: float
     desk_price: float
     settlements: frozenset
-    days: frozenset = frozenset()
     started: bool = False
     active: bool = True
     settled: bool = False
@@ -69,6 +74,8 @@ class Line:
     flows: list = field(default_factory=list)
     note_value: float = 0.
     pending_note: float = 0.
+    debt_liabilities: list = field(default_factory=list)
+    dv01: float = 0.
     note_cash: float = 0.
     last_day: date | None = None
 
@@ -82,6 +89,8 @@ class Leg:
     venue: str
     available: dict
     expected: set
+    execution_sessions: list
+    previous_close_fills: set
     lines: list
     synthetic: bool
     dividends_by_ex: dict
@@ -117,8 +126,11 @@ class RuleBook:
     max_delta: float = 0.
     max_vega: float = 0.
     changes: list = field(default_factory=list)
+    market_change_pending: float = 0.
     risks: dict = field(default_factory=dict)
     rows: list = field(default_factory=list)
+    settled_on: date | None = None
+    bridge: dict = field(default_factory=dict)
 
     def fund(self, pricer, previous_day, day, legs, liabilities):
         """One treasury for the whole book: carry on net cash, FTP on each note, borrow on each short sleeve."""
@@ -127,15 +139,10 @@ class RuleBook:
             return
         market, request = pricer.market, pricer.request
         cash = self.treasury + sum(sleeve.cash for sleeve in self.sleeves.values())
-        spread = market.cash_spread if cash < 0 else 0.
-        if request.rates_source == "ecb":
-            interest = cash * (pricer.overnight_rate(previous_day) + spread) * (day - previous_day).days / 360
-        else:
-            interest = cash * expm1((pricer.cash_rate(elapsed) + spread) * elapsed)
+        interest = pricer.cash_interest(cash, previous_day, day)
         ftp = 0.
         if request.funding_convention == "ftp":
-            ftp = sum(liability * expm1(pricer.funding_spread(max(0., yearfrac(previous_day, payment))) * elapsed)
-                      for liability, payment in liabilities if liability > 0)
+            ftp = ftp_interest(pricer, previous_day, elapsed, liabilities)
         borrowed = sum(max(0., -sleeve.shares) * legs[ticker].previous_spot * market.borrow_rate * elapsed
                        for ticker, sleeve in self.sleeves.items() if not legs[ticker].synthetic)
         self.treasury += interest + ftp - borrowed
@@ -165,9 +172,10 @@ class BookShock(PortfolioShock):
 def _mark_options(sleeve, pricer, quotes, ticker, day, spot, *, count_model_marks=True):
     quoted = pricer.request.option_execution == "quotes"
     value, risks = 0., {}
+    measures = OPTION_MEASURES | {"dv01"} if pricer.request.compute_dv01 else OPTION_MEASURES
     sleeve.option_marks.clear()
     for contract, quantity in sleeve.positions.items():
-        risk = pricer.vanilla(contract, ticker, day, spot, OPTION_MEASURES)
+        risk = pricer.vanilla(contract, ticker, day, spot, measures)
         risks[contract] = risk
         quote = quotes.get(ticker, day, contract) if quoted else None
         if quoted and not quote and count_model_marks:
@@ -214,17 +222,17 @@ def _build_legs(request, tapes, lines, pricer, rules):
         stop = bisect_left(dates, (end + timedelta(days=1)).isoformat())
         available = {dates[i]: i for i in range(bisect_left(dates, first.isoformat()), stop)
                      if dates[i] in expected and isfinite(spots[i]) and spots[i] > 0}
+        filled = {item["date"] for item in tape.get("provider_gap_fills", [])}
         synthetic = pricer.synthetic_future(ticker)
         dividends, _ = cash_dividend_schedule(request, tape, ticker, first, end)
         by_ex = defaultdict(list)
         if not synthetic:
             for row in dividends:
                 by_ex[row.ex_date].append(row)
-        legs[ticker] = Leg(ticker, first, dates, spots, tape["venue"], available, expected, own, synthetic, by_ex,
+        legs[ticker] = Leg(ticker, first, dates, spots, tape["venue"], available, expected,
+                           sorted(available.keys() - filled), filled, own, synthetic, by_ex,
                            0 if synthetic else len(dividends), len(dividends) if synthetic else 0,
                            short_volatility_signals(tape.get("short_volatility", {}), windows))
-        for line in own:
-            line.days = frozenset(day for day in available if day >= line.strike.isoformat()) | line.settlements
     return legs
 
 
@@ -236,13 +244,15 @@ def _book_days(legs, lines, end):
                  for value in (row.ex_date, row.payment_date) if value <= end}
     for line in lines:
         days |= line.settlements
+    days.add(end.isoformat())
     ordered = sorted(days)
-    month_ends = {day for day, following in zip(ordered, [*ordered[1:], None])
+    observed = sorted({day for leg in legs.values() for day in leg.execution_sessions})
+    month_ends = {day for day, following in zip(observed, [*observed[1:], None])
                   if following is None or following[:7] != day[:7]}
     return ordered, month_ends
 
 
-def _sleeve_day(rb, sleeve, leg, day, previous_day, tradable, exposure, events, pricer, quotes, gap_cache, shocks):
+def _sleeve_day(rb, sleeve, leg, day, previous_day, market_session, tradable, exposure, events, pricer, quotes, gap_cache, shocks):
     """One close of one sleeve: carry, dividends, expiries, yesterday's orders, contractual trades and the review."""
     rule, request, ticker = sleeve.rule, pricer.request, leg.ticker
     spot, previous_spot = leg.spot, leg.previous_spot
@@ -277,37 +287,68 @@ def _sleeve_day(rb, sleeve, leg, day, previous_day, tradable, exposure, events, 
             settlement = quantity * contract.multiplier * pricer.vanilla(contract, ticker, contract.expiry, expiry_spot)["price"]
             sleeve.cash += settlement
             sleeve.option_cash += settlement
-            orders.append({"kind": "expiry", "date": day.isoformat(), "cash": settlement, "option": option_detail(contract)})
+            orders.append({"kind": "expiry", "date": day.isoformat(), "cash": settlement,
+                           "option": option_detail(contract),
+                           "close_source": "previous_close" if fixing in leg.previous_close_fills else "observed"})
             del sleeve.positions[contract]
             option_event = True
 
+    previous_nominal = sleeve.nominal
     live_nominal = sleeve.nominal = exposure["nominal"]
     guard = (OptionGuard(pricer, ticker, day, spot, rule, nominal=live_nominal)
              if rule.vega_days and (rule.option_notional_limit or rule.option_stress) else None)
+    started, ended = events.get("new", ()), events.get("ended", ())
+    fixing_events = [(day, line.delta * line.nominal, True) for line in started]
+    fixing_events += [(day, -line.previous_delta * line.nominal, False) for line in ended]
+    # A contractual operation may coincide with a normal T+1 intent, even after a missing observed close.
+    if request.fixing_execution and not tradable:
+        sleeve.deferred_fixing_events.extend(fixing_events)
     if tradable:
+        fixing_events = sleeve.deferred_fixing_events + fixing_events
+        sleeve.deferred_fixing_events.clear()
+    closing = request.fixing_execution and not live_nominal and any(not opened for _, _, opened in fixing_events)
+    if closing:
+        if sleeve.pending is not None and sleeve.pending.contractual_date is None:
+            orders.append({"kind": "superseded", "date": day.isoformat(), "signal": sleeve.pending.signal_date.isoformat()})
+        sleeve.pending = None
+    if tradable and not closing:
+        if request.fixing_execution and rule.delta_days and fixing_events:
+            lot = request.costs.spot_lot
+            jump = sum(units for _, units, _ in fixing_events)
+            fixing_day = min(event_day for event_day, _, _ in fixing_events)
+            first_observed = leg.execution_sessions and day.isoformat() == leg.execution_sessions[0]
+            if (not previous_nominal or first_observed) and sleeve.pending is None:
+                target = spot_target(sleeve, spot, -exposure["delta"] * live_nominal, 0., request)
+                jump = target - sleeve.shares if target is not None else 0.
+            if abs(jump) > 1e-8:
+                if sleeve.pending is None:
+                    sleeve.pending = Intent(day, option_spot_size=sleeve.option_spot_shares,
+                                            option_spot_if_rejected=sleeve.option_spot_shares)
+                sleeve.pending = replace(sleeve.pending, contractual_date=fixing_day, contractual_spot_jump=jump)
         option_event = execute(sleeve, ticker, day, spot, pricer, quotes, orders, guard=guard) or option_event
     risks = _mark_options(sleeve, pricer, quotes, ticker, day, spot)
+    if market_session and not tradable and live_nominal:
+        sleeve.defer_review(day, leg.market_index)
+    if market_session and not tradable:
+        sleeve.defer_execution(day)
+    if not tradable and not live_nominal and ended:
+        signal(sleeve, ticker, day, spot, leg.market_index, False, exposure, risks, pricer, quotes, leg.venue)
+        if sleeve.pending is not None:
+            sleeve.pending = replace(sleeve.pending, contractual_date=day)
     if tradable:
-        lot = request.costs.spot_lot
-        started, ended = events.get("new", ()), events.get("ended", ())
-        if request.fixing_execution and rule.delta_days and (started or ended):
-            # Desk practice: the delta an issue brings or releases trades in its own fixing close.
-            jump = (sum(line.delta * line.nominal for line in started)
-                    - sum(line.previous_delta * line.nominal for line in ended))
-            target = round((sleeve.shares + jump) / lot) * lot if live_nominal else 0.
-            if abs(target - sleeve.shares) > 1e-8:
-                sleeve.pending = Intent(day, target, target, option_spot_size=sleeve.option_spot_shares,
-                                        option_spot_if_rejected=sleeve.option_spot_shares)
-                execute(sleeve, ticker, day, spot, pricer, quotes, orders)
+        next_trade = next_execution_session(leg.execution_sessions, day)
         gap_mark, gap_fixing = None, None
         live = leg.live()
         if live and rule.barrier_gaps:
             contractual = gapped = 0.
             fixings, levels = [], []
+            detected = False
             for line in live:
                 units = -line.delta * line.nominal
                 contractual += units
-                gaps = active_barrier_gaps(line.issuance, rule, day, spot, leg.venue)
+                candidates = active_barrier_gaps(line.issuance, rule, day, spot, leg.venue)
+                detected |= bool(candidates)
+                gaps = [gap for gap in candidates if next_trade < gap[5]]
                 if gaps:
                     overrides = tuple((parameter, rank, shifted) for rank, parameter, _, _, shifted, _ in gaps)
                     key = (line.case_id, overrides)
@@ -320,8 +361,10 @@ def _sleeve_day(rb, sleeve, leg, day, previous_day, tradable, exposure, events, 
                                    "shifted": shifted, "observation": fixing.isoformat()}
                                   for _, _, barrier, level, shifted, fixing in gaps)
                 gapped += units
-            if fixings:
+            if detected:
                 sleeve.gap_days += 1
+            if fixings:
+                sleeve.actionable_gap_days += 1
                 gap_fixing = min(fixings)
                 gap_mark = {"levels": levels, "contractual_delta": contractual * spot * .01,
                             "gapped_delta": gapped * spot * .01, "used_for_delta": False, "target_units": None}
@@ -336,13 +379,16 @@ def _sleeve_day(rb, sleeve, leg, day, previous_day, tradable, exposure, events, 
         option_delta_review = request.review_delta_after_option and sleeve.combined_hedge and option_event
         signal(sleeve, ticker, day, spot, leg.market_index, bool(live_nominal), exposure, risks, pricer, quotes,
                leg.venue, gap_mark=gap_mark, gap_fixing=gap_fixing, option_delta_review=option_delta_review,
-               guard=guard, short_observation=observation, portfolio_shock=shock)
-        if request.fixing_execution and not live_nominal and ended and sleeve.pending is not None:
-            # The last issue of the underlying is gone: the whole sleeve unwinds in that fixing close.
+               guard=guard, short_observation=observation, portfolio_shock=shock, next_trade=next_trade)
+        if closing and sleeve.pending is not None:
+            fixing_day = min(event_day for event_day, _, opened in fixing_events if not opened)
+            sleeve.pending = replace(sleeve.pending, contractual_date=fixing_day)
             execute(sleeve, ticker, day, spot, pricer, quotes, orders, guard=guard)
             risks = _mark_options(sleeve, pricer, quotes, ticker, day, spot, count_model_marks=False)
+            if sleeve.positions:
+                signal(sleeve, ticker, day, spot, leg.market_index, False, exposure, risks, pricer, quotes, leg.venue)
     rb.risks[ticker] = risks
-    return orders
+    return [{**order, "ticker": ticker} for order in orders]
 
 
 def _stress_product(pricer, legs, day):
@@ -352,8 +398,9 @@ def _stress_product(pricer, legs, day):
         for line in leg.live():
             history = leg.history(line)
             for key, move, shift in SCENARIOS:
+                volatility_shift = _scenario_vol(key, shift, day, line.issuance.maturity)
                 shocked = pricer.exotic(line.issuance, ticker, day, leg.spot, *history, (),
-                                        pricing_spot=leg.spot * (1. + move), volatility_shift=shift)["price"]
+                                        pricing_spot=leg.spot * (1. + move), volatility_shift=volatility_shift)["price"]
                 moves[key][ticker] += line.nominal * (line.price - shocked)
     return moves
 
@@ -370,10 +417,31 @@ def _stress_hedge(rb, pricer, legs, day):
             total += sleeve.shares * (shocked_spot - leg.spot)
             for contract, quantity in sleeve.positions.items():
                 base = pricer.vanilla(contract, ticker, day, leg.spot)["price"]
-                shocked = pricer.vanilla(contract, ticker, day, shocked_spot, volatility_shift=shift)["price"]
+                volatility_shift = _scenario_vol(key, shift, day, contract.expiry)
+                shocked = pricer.vanilla(contract, ticker, day, shocked_spot, volatility_shift=volatility_shift)["price"]
                 total += quantity * contract.multiplier * (shocked - base)
         moves[key] = total
     return moves
+
+
+def _scenario_vol(key, shift, day, maturity):
+    term_shock = TERM_VOL_SHOCKS.get(key)
+    if term_shock and yearfrac(day, maturity) <= term_shock["short_tenor_years"]:
+        return term_shock["short_vol"]
+    return shift
+
+
+def _bridge(rb, legs, lines):
+    return {
+        "margin": rb.margin,
+        "note": sum(line.note_value + line.pending_note + line.note_cash + line.desk_price * line.nominal
+                    for line in lines if line.started),
+        "spot": sum(sleeve.shares * legs[ticker].spot + sleeve.spot_cash + sum(sleeve.dividend_due.values())
+                    for ticker, sleeve in rb.sleeves.items()),
+        "option": sum(sleeve.option_value + sleeve.option_cash for sleeve in rb.sleeves.values()),
+        "cost": -sum(sleeve.fees for sleeve in rb.sleeves.values()),
+        "funding": rb.funding - rb.borrow,
+    }
 
 
 def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None, progress=lambda _message: None):
@@ -389,7 +457,7 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
         if number % 20 == 0:
             progress(f"Book netté · {day_text}")
         day = date.fromisoformat(day_text)
-        tradable = {}
+        tradable, market_sessions, close_sources = {}, {}, {}
         for ticker, leg in legs.items():
             if day < leg.first:
                 continue
@@ -405,10 +473,14 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
             leg.spot = leg.spots[leg.position]
             if not leg.opened:
                 leg.opened, leg.previous_spot = True, leg.spot
-            tradable[ticker] = is_open
+            observed = is_open and day_text not in leg.previous_close_fills
+            tradable[ticker] = observed
+            market_sessions[ticker] = is_open
+            close_sources[ticker] = ("observed" if observed else
+                                     "previous_close" if day_text in leg.previous_close_fills else "last_observed")
         stress_day = day_text in month_ends
         market_day = any(tradable.values())
-        sessions += market_day
+        sessions += any(market_sessions.values())
         # Book vega is measured every few sessions and at month ends, daily when a rule hedges it.
         vega_day = vega_rules or stress_day or (market_day and sessions % VEGA_REPORT_SESSIONS == 0)
 
@@ -419,8 +491,6 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
                 continue
             leg = legs[line.ticker]
             starting = not line.started
-            if not (starting or day_text in line.days or stress_day):
-                continue
             if starting:
                 line.started = True
                 cash_in += line.proceeds
@@ -429,9 +499,12 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
             line.previous_delta = line.delta
             if line.active:
                 require = {"delta", "vega"} if vega_day else {"delta"}
+                if request.compute_dv01:
+                    require.add("dv01")
                 exposure = pricer.exotic(line.issuance, line.ticker, day, leg.spot, *leg.history(line), require)
                 line.active, line.flows, line.price = exposure["active"], exposure["flows"], exposure["price"]
                 line.delta, line.gamma = exposure.get("delta", 0.), exposure.get("gamma", 0.)
+                line.dv01 = exposure.get("dv01", 0.)
                 if vega_day:
                     line.vega, line.vega_day = exposure.get("vega", 0.), day
                 if not line.active:
@@ -441,11 +514,11 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
             due = -sum(flow["cf"] * line.nominal for flow in line.flows if lower < flow["payment_date"] <= day_text)
             line.note_cash += due
             cash_in += due
-            line.pending_note = -sum(pricer.cashflow_pv(flow["cf"] * line.nominal, day, date.fromisoformat(flow["payment_date"]))
-                                     for flow in line.flows if flow["payment_date"] > day_text)
+            line.debt_liabilities = pending_liabilities(pricer, line.flows, line.nominal, day)
+            line.pending_note = -sum(amount for amount, _ in line.debt_liabilities)
             line.note_value = -line.price * line.nominal
             line.last_day = day
-            if not line.active and not any(flow["payment_date"] > day_text for flow in line.flows):
+            if not line.active and not line.debt_liabilities:
                 line.settled = True
 
         exposures, product = {}, {}
@@ -467,13 +540,23 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
                                "buckets": buckets if measured else None,
                                "gamma": -sum(line.gamma * line.nominal for line in live) * .5 * (leg.spot * .01) ** 2}
         vega_reported = all(values["vega"] is not None for values in product.values())
+        live_note = sum(line.note_value for line in lines if line.started)
+        pending_note = sum(line.pending_note for line in lines if line.started)
+        debt_dv01 = sum(pending_note_dv01(pricer, line.flows, line.nominal, day)
+                        for line in lines if line.started and not line.settled) if request.compute_dv01 else None
+        product_dv01 = (debt_dv01 - sum(line.dv01 * line.nominal for line in lines if line.started and line.active)
+                        if request.compute_dv01 else None)
         shared_rows.append({
             "date": day_text,
             "spots": {ticker: leg.spot for ticker, leg in legs.items() if leg.opened},
-            "sessions": [ticker for ticker, is_open in tradable.items() if is_open],
+            "sessions": [ticker for ticker, is_open in market_sessions.items() if is_open],
+            "execution_sessions": [ticker for ticker, is_open in tradable.items() if is_open],
+            "close_sources": close_sources,
             "live": sum(len(legs[ticker].live()) for ticker in product),
             "live_nominal": {ticker: values["nominal"] for ticker, values in exposures.items()},
-            "note": sum(line.note_value + line.pending_note for line in lines if line.started),
+            "note": live_note + pending_note, "live_note": live_note, "pending_note": pending_note,
+            "note_cash": sum(line.note_cash for line in lines if line.started),
+            "dv01_product": product_dv01, "dv01_debt": debt_dv01,
             "new_margin": new_margin,
             "started": [line.case_id for rows in events.values() for line in rows["new"]],
             "ended": [line.case_id for rows in events.values() for line in rows["ended"]],
@@ -485,6 +568,8 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
 
         gap_cache, shocks = {}, {}
         for rb in books:
+            if rb.settled_on:
+                continue
             if previous_day is not None:
                 rb.fund(pricer, previous_day, day, legs, liabilities)
             rb.treasury += cash_in
@@ -492,7 +577,8 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
             orders = []
             for ticker, leg in legs.items():
                 if leg.opened:
-                    orders += _sleeve_day(rb, rb.sleeves[ticker], leg, day, previous_day, tradable[ticker],
+                    orders += _sleeve_day(rb, rb.sleeves[ticker], leg, day, previous_day,
+                                          market_sessions[ticker], tradable[ticker],
                                           exposures[ticker], events.get(ticker, {}), pricer, quotes, gap_cache, shocks)
             sleeves = rb.sleeves
             equity = rb.treasury + sum(
@@ -506,30 +592,44 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
             market_pnl = equity - rb.margin
             rb.peak = max(rb.peak, market_pnl)
             rb.drawdown = max(rb.drawdown, rb.peak - market_pnl)
+            rb.market_change_pending += market_change
             if market_day:
-                # Settlement-only days carry funding but no market move: they stay out of the risk sample.
-                rb.changes.append(market_change)
-                rb.worst_day = min(rb.worst_day, market_change)
+                # Sample changes between observed market closes, including intervening carry and cash events.
+                rb.changes.append(rb.market_change_pending)
+                rb.worst_day = min(rb.worst_day, rb.market_change_pending)
+                rb.market_change_pending = 0.
             delta, vega = {}, {}
             gamma = shared_rows[-1]["gamma_product"]
+            dv01 = product_dv01
             for ticker, values in product.items():
                 sleeve, risks, spot = sleeves[ticker], rb.risks.get(ticker, {}), legs[ticker].spot
                 units = values["delta_units"] + sleeve.shares + portfolio_greek(sleeve.positions, risks, "delta")
                 delta[ticker] = units * spot * .01
                 gamma += portfolio_greek(sleeve.positions, risks, "gamma") * .5 * (spot * .01) ** 2
+                if dv01 is not None:
+                    dv01 += portfolio_greek(sleeve.positions, risks, "dv01")
                 if values["vega"] is not None:
                     vega[ticker] = values["vega"] + portfolio_greek(sleeve.positions, risks, "vega")
             rb.max_delta = max(rb.max_delta, sum(map(abs, delta.values())))
             if vega_reported:
                 rb.max_vega = max(rb.max_vega, sum(map(abs, vega.values())))
+            bridge = _bridge(rb, legs, lines)
+            components = {key: value - rb.bridge.get(key, 0.) for key, value in bridge.items()}
+            rb.bridge = bridge
             rb.rows.append({
                 "date": day_text, "pnl": equity, "change": change, "market_change": market_change,
                 "shares": {ticker: sleeve.shares for ticker, sleeve in sleeves.items() if legs[ticker].opened},
                 "options": {ticker: sum(sleeve.positions.values()) for ticker, sleeve in sleeves.items() if sleeve.positions},
                 "option_value": sum(sleeve.option_value for sleeve in sleeves.values()),
-                "delta": delta, "vega": vega if vega_reported else None, "gamma": gamma,
+                "delta": delta, "vega": vega if vega_reported else None, "gamma": gamma, "dv01": dv01,
+                "treasury": rb.treasury + sum(sleeve.cash for sleeve in sleeves.values()),
+                "pnl_components": components,
                 "orders": orders,
             })
+            if all(line.settled for line in lines) and all(
+                    not (sleeve.shares or sleeve.positions or sleeve.dividend_due or sleeve.pending)
+                    for sleeve in sleeves.values()):
+                rb.settled_on = day
 
         if stress_day:
             moves = _stress_product(pricer, legs, day)
@@ -541,12 +641,10 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
                           for rb in books},
             })
 
-        liabilities = [(max(0., -(line.note_value + line.pending_note)), line.issuance.product.payment_date)
-                       for line in lines if line.started and not line.settled]
+        liabilities = [liability for line in lines if line.started and not line.settled
+                       for liability in [*line.debt_liabilities, (-line.note_value, line.issuance.product.payment_date)]]
         previous_day = day
-        if all(line.settled for line in lines) and all(
-                not (sleeve.shares or sleeve.positions or sleeve.dividend_due or sleeve.pending)
-                for rb in books for sleeve in rb.sleeves.values()):
+        if all(rb.settled_on for rb in books):
             break
 
     isolated = defaultdict(lambda: {"pnl": 0., "cost": 0., "spot_orders": 0, "option_orders": 0, "turnover": 0.,
@@ -563,7 +661,8 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
         "underlyings": sorted(legs),
         "nominal": request.terms.nominal,
         "end": previous_day.isoformat() if previous_day else None,
-        "scenarios": [{"key": key, "spot": move, "vol": shift} for key, move, shift in SCENARIOS],
+        "scenarios": [{"key": key, "spot": move, "vol": shift, **TERM_VOL_SHOCKS.get(key, {})}
+                      for key, move, shift in SCENARIOS],
         "vega_buckets": [label for _, label in VEGA_BUCKETS],
         "vega_report_sessions": VEGA_REPORT_SESSIONS,
         "hedges": {ticker: {"synthetic_future": leg.synthetic, "dividend_rows": leg.dividend_rows,
@@ -581,31 +680,25 @@ def replay_book(request, tapes, cases, pricer, rules, quotes, check=lambda: None
         "stresses": stresses,
         "strategies": [{
             "name": rb.rule.name, "pnl": rb.equity, "margin": rb.margin, "market_pnl": rb.equity - rb.margin,
+            "end": (rb.settled_on or previous_day).isoformat(), "closed": rb.settled_on is not None,
             "cost": sum(sleeve.fees for sleeve in rb.sleeves.values()),
             "turnover": sum(sleeve.turnover for sleeve in rb.sleeves.values()),
             "spot_orders": sum(sleeve.spot_orders for sleeve in rb.sleeves.values()),
             "option_orders": sum(sleeve.option_orders for sleeve in rb.sleeves.values()),
             "rebalances": sum(sleeve.fills for sleeve in rb.sleeves.values()),
+            "option_reviews": sum(sleeve.option_reviews for sleeve in rb.sleeves.values()),
             "rejected": sum(sleeve.rejected for sleeve in rb.sleeves.values()),
             "model_marks": sum(sleeve.model_marks for sleeve in rb.sleeves.values()),
             "skipped_signals": sum(sleeve.skipped_signals for sleeve in rb.sleeves.values()),
             "capped_orders": sum(sleeve.limit_days for sleeve in rb.sleeves.values()),
             "gap_days": sum(sleeve.gap_days for sleeve in rb.sleeves.values()),
+            "actionable_gap_days": sum(sleeve.actionable_gap_days for sleeve in rb.sleeves.values()),
             "funding": rb.funding, "funding_ftp": rb.ftp, "borrow": rb.borrow,
             "dividend_carry": (sum(sleeve.dividend_carry for sleeve in rb.sleeves.values())
                                if any(leg.synthetic for leg in legs.values()) else None),
             "drawdown": rb.drawdown, "worst_day": rb.worst_day, **tail_risk(rb.changes),
             "max_delta": rb.max_delta, "max_vega": rb.max_vega,
-            "bridge": {
-                "margin": rb.margin,
-                "note": sum(line.note_value + line.pending_note + line.note_cash + line.desk_price * line.nominal
-                            for line in started),
-                "spot": sum(sleeve.shares * legs[ticker].spot + sleeve.spot_cash + sum(sleeve.dividend_due.values())
-                            for ticker, sleeve in rb.sleeves.items()),
-                "option": sum(sleeve.option_value + sleeve.option_cash for sleeve in rb.sleeves.values()),
-                "cost": -sum(sleeve.fees for sleeve in rb.sleeves.values()),
-                "funding": rb.funding - rb.borrow,
-            },
+            "bridge": rb.bridge,
             "isolated": isolated.get(rb.rule.name),
             "rows": rb.rows,
         } for rb in books],

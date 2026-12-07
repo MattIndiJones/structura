@@ -36,12 +36,14 @@ def clean_series(series):
     return out.where(np.isfinite(out) & (out > 0)).dropna()
 
 
-def store_history(ticker, series, adjusted, requested_start, requested_end, *, transaction=None, full_history=False):
+def store_history(ticker, series, adjusted, requested_start, requested_end, *, transaction=None,
+                  full_history=False, provider_metadata=None):
     path = _path(ticker, adjusted)
     frame = market_storage.validate_frame(series.to_frame('close'))
     with (nullcontext(transaction) if transaction else market_storage.transaction()) as pending:
         stored = pending.path(path)
         scope = {}
+        metadata = dict(provider_metadata or {})
         if stored.exists() and not adjusted and not full_history:
             old = market_storage.validate_frame(pd.read_parquet(stored))
             scope = {key: old.attrs[key] for key in ("history_scope", "full_history_requested_end", "full_history_checked_at")
@@ -49,6 +51,13 @@ def store_history(ticker, series, adjusted, requested_start, requested_end, *, t
             frame = pd.concat([old, frame]).loc[lambda x: ~x.index.duplicated(keep="last")].sort_index()
             requested_start = min(requested_start, old.attrs.get("requested_start", requested_start))
             requested_end = max(requested_end, old.attrs.get("requested_end", requested_end))
+            for key in ("currency", "unit_basis", "exchange", "timezone"):
+                if key in old.attrs:
+                    metadata.setdefault(key, old.attrs[key])
+            if old.attrs.get("split_coverage"):
+                coverage = (*old.attrs["split_coverage"], *metadata.get("split_coverage", []))
+                metadata["split_coverage"] = sorted({tuple(bounds) for bounds in coverage})
+                metadata["split_events"] = {**old.attrs.get("split_events", {}), **metadata.get("split_events", {})}
         frame.attrs.update(ticker=ticker, provider="YAHOO_FINANCE", adjusted=bool(adjusted),
                            price_type="ADJUSTED_CLOSE" if adjusted else "UNADJUSTED_CLOSE",
                            requested_start=requested_start, requested_end=requested_end,
@@ -56,7 +65,7 @@ def store_history(ticker, series, adjusted, requested_start, requested_end, *, t
         if full_history:
             scope = dict(history_scope="MAX_AVAILABLE_REQUESTED", full_history_requested_end=requested_end,
                          full_history_checked_at=frame.attrs["fetched_at"])
-        frame.attrs.update(scope)
+        frame.attrs.update({**scope, **metadata})
         pending.parquet(path, frame)
 
 
@@ -97,6 +106,7 @@ def local_history(ticker, start, end, adjusted, *, prefer_full=False):
             if series.empty:
                 continue
             candidates.append((series, {"provider": "YAHOO_FINANCE", "storage": "AMC_PRICES", "field": field,
+                            "currency": frame.attrs.get("currency"),
                             "adjusted": bool(adjusted), "requested_start": frame.attrs.get("requested_start", series.index.min().date().isoformat()),
                             "requested_end": frame.attrs.get("requested_end", series.index.max().date().isoformat()),
                             "fetched_at": frame.attrs.get("fetched_at"), "finality": "UNVERIFIED_PROVIDER_BAR"}))

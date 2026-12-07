@@ -1,12 +1,13 @@
 """Desk conventions of the hedge backtest: fixing execution, dated carry, synthetic index future, FTP."""
 
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
+from backend.app.core.calendars import is_business_day
 from backend.app.core.hedge_pricing import DividendTape, HedgePricer, PriceCache, RateHistory
 from backend.app.core.hedge_study import HedgeStudyRequest
 from backend.app.db.models import Underlying
@@ -30,8 +31,11 @@ DAYS = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-04-02", "2024-04-03", "2
 SPOTS = [100., 98., 101., 105., 102., 102., 101., 100.]
 TAPE = {"TEST.PA": {"days": DAYS, "spots": SPOTS, "venue": "XPAR"}}
 
+WINTER_TARGET_DAYS = [date(2024, 1, 3) + timedelta(days=offset) for offset in range(90)]
 ECB = {"provider": "ECB", "start": "2024-01-02", "end": "2024-04-08", "tenors": [.25, 1., 5.],
-       "overnight": {"2023-12-29": .039, "2024-01-02": .039, "2024-01-03": .038, "2024-04-02": .039},
+       "overnight": {"2023-12-29": .039, "2024-01-02": .039,
+                     **{day.isoformat(): .038 for day in WINTER_TARGET_DAYS if is_business_day(day, "EUR")},
+                     "2024-04-02": .039},
        "curve": {"2023-12-29": [.03, .03, .03], "2024-01-02": [.03, .028, .025],
                  "2024-01-03": [.035, .033, .03], "2024-04-02": [.037, .034, .031]}}
 
@@ -238,7 +242,7 @@ def test_ecb_curve_prices_the_issue_carries_cash_overnight_and_explains_the_curv
     alone = case["strategies"][0]
     rows = rows_by_day(alone)
     cash = rows["2024-01-02"]["cash"]
-    # €STR fixed on the previous publication, ACT/360.
+    # The 2 January reference rate carries the cash to 3 January, ACT/360.
     assert rows["2024-01-03"]["pnl_explain"]["funding"] == pytest.approx(cash * .039 / 360)
     # The curve rose 50 bp between the two closes: a short note gains, and the move is not theta.
     assert rows["2024-01-03"]["pnl_explain"]["rates"] > 0

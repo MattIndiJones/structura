@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, select
 
 from ..core.audit import record_audit_event
-from ..core.compute_budget import ensure_budget, estimate_mc
+from ..core.compute_budget import BATCH_ABSOLUTE_WORK_LIMIT, WORKER_MEMORY_LIMIT_BYTES, ensure_budget
+from ..core.hedge_budget import estimate_hedge_campaign
 from ..core.hedge_study import HedgeStudyRequest
 from ..db.database import get_session
 from ..db.models import HedgeStudyRun, User
@@ -44,21 +45,33 @@ def create_run(body: HedgeStudyRequest, current: Actor, session: DbSession):
         raise HTTPException(422, "Choisir un arrêté antérieur à la date du jour.")
     if len(body.tickers) * len(body.launches) > 48:
         raise HTTPException(422, "Une campagne accepte au maximum 48 émissions.")
+    needs_options = body.mode == "solve" or (body.mode == "backtest" and any(rule.vega_days for rule in body.rules))
+    if needs_options:
+        if body.vanilla_engine == "bs" and body.market.rate_volatility > 0:
+            raise HTTPException(422, "Sélectionner Monte Carlo pour les options de couverture avec des taux Hull–White.")
+        earliest_calendar_tenor = {1: 28, 2: 59}
+        if any(rule.vega_days and rule.roll_days >= earliest_calendar_tenor.get(rule.option_months, 61)
+               for rule in body.rules):
+            raise HTTPException(422, "Le seuil de roll doit être inférieur à la durée minimale du ténor option.")
+        if body.option_execution == "quotes":
+            first = min(body.launches)
+            covered = {row.ticker.upper() for row in body.option_quotes if first <= row.date <= body.end_date}
+            missing = {ticker.upper() for ticker in body.tickers} - covered
+            if missing:
+                raise HTTPException(422, "Aucune cotation options sur la période pour : " + ", ".join(sorted(missing)) + ".")
     try:
-        ensure_budget(estimate_mc(
-            operation="hedge study", maturity_years=(body.terms.months + 1) / 12,
-            underlyings=1, paths=body.paths, model=body.market.model,
-            stochastic_rates=body.market.rate_volatility > 0, steps_per_year=body.grid,
-        ))
+        ensure_budget(estimate_hedge_campaign(body), memory_limit_bytes=WORKER_MEMORY_LIMIT_BYTES,
+                      work_limit=BATCH_ABSOLUTE_WORK_LIMIT)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     parent = _owned(session, body.parent_id, current) if body.parent_id else None
     requested = {ticker.upper() for ticker in body.tickers}
-    eligible = {entry["ticker"].upper() for group in list_underlyings_endpoint(current, session)
-                for entry in group["items"] if entry["ccy"].upper() == "EUR"}
+    catalogue = [entry for group in list_underlyings_endpoint(current, session) for entry in group["items"]]
+    eligible = {entry["ticker"].upper() for entry in catalogue if entry["ccy"].upper() == "EUR"}
     if parent:
         parent_request = HedgeStudyRequest.model_validate_json(parent.request_json)
-        eligible.update(symbol.upper() for symbol in parent_request.tickers)
+        known = {entry["ticker"].upper() for entry in catalogue}
+        eligible.update({symbol.upper() for symbol in parent_request.tickers} - known)
     if requested - eligible:
         unknown = ", ".join(sorted(requested - eligible))
         raise HTTPException(422, f"Sous-jacent hors du catalogue éligible en EUR : {unknown}.")

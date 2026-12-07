@@ -30,8 +30,12 @@ rejouer ensemble comme un book netté (voir [Book netté des émissions](#book-n
    précision Monte Carlo et les analyses. La fourchette de durée réagit aux
    hypothèses du formulaire et suppose des valorisations à calculer. Le cache,
    un rappel anticipé, la machine et la disponibilité des historiques peuvent
-   modifier la durée. Après lancement, la roue reprend l’étape remontée par le
-   moteur jusqu’à la fin du calcul ou à son annulation.
+   modifier la durée. L’API vérifie la charge et la mémoire estimées avant de
+   mettre en file la campagne entière. Elle tient compte des émissions, de
+   l’horizon, du modèle, des trajectoires, des règles, des analyses et des chocs.
+   Le service exécute une étude à la fois, dans un processus enfant avec une
+   limite de 30 minutes. La progression distingue attente, calcul, annulation
+   et échec. Un arrêt du serveur interrompt l’étude en cours.
 4. Relire les hypothèses du calcul en tête du résultat React. La **Synthèse** affiche
    le P&L, les règles de couverture simulées et la vol du scénario par arrêté. Elle
    permet aussi de classer les stratégies par P&L, frais ou drawdown.
@@ -39,19 +43,23 @@ rejouer ensemble comme un book netté (voir [Book netté des émissions](#book-n
    enregistrée. Sélectionner un arrêté pour vérifier les transactions et les flux.
    Les graphiques temporels indiquent la période effectivement affichée. Les
    graduations et les lectures par point donnent le jour, le mois et l’année.
+   L’en-tête du résultat indique les émissions demandées, rejouées et exclues.
+   Une campagne partielle affiche ses exclusions au-dessus des onglets. Le book
+   utilise les émissions rejouées et requiert au moins deux cas. Des résultats
+   individuels restent disponibles si le book échoue.
    Les études sont sauvegardées au lancement. **Dupliquer et
    modifier** conserve le lien avec l’original. **Recalculer avec les données
    archivées** reprend les bandes disponibles et les valorisations compatibles
-   avec le moteur courant. Une donnée absente ou une bande qui ne couvre pas
-   les dates demandées peut être rechargée. Le moteur courant peut changer la
-   qualification d’un ancien run.
+   avec le moteur courant. Une bande absente ou incomplète peut être rechargée.
+   Le résultat indique par titre quelles bandes ont changé. Le moteur courant
+   peut changer la qualification ou le résultat d’une ancienne étude recalculée.
 5. **Comparer deux études** rapproche les émissions par sous-jacent, strike
    effectif, arrêté et statut de règlement. Le rapprochement des stratégies
    porte sur la configuration effective, y compris les cadences, les bandes,
    les paramètres d’options et les gaps actifs. Les noms restent des libellés
    libres. Les configurations homonymes différentes sont signalées. Les
-   empreintes des bandes et du moteur, les termes du produit, les frais, le
-   marché et la précision qualifient les écarts entre variantes. Une empreinte
+   empreintes des bandes, du moteur et du producteur des marks, les termes du
+   produit, les frais, le marché et la précision qualifient les écarts entre variantes. Une empreinte
    indisponible sur une archive est visible dans le comparatif.
 6. Dans **Études sauvegardées**, ouvrir le calcul et choisir **Supprimer
    l’étude**. Après confirmation, les résultats, les hypothèses et la bande
@@ -63,6 +71,9 @@ L’onglet **Méthodologie** est accessible sans ouvrir d’étude. Sa présenta
 centralisée dans `src/features/studies/hedge/HedgeMethodology.tsx` du dépôt React.
 Lors d’une évolution des conventions de rejeu, de P&L ou de couverture, mettre à
 jour cet écran et la présente note avec le changement moteur.
+[Admission API](../../../backend/app/api/hedge_studies.py#L40) ·
+[Processus d’exécution](../../../backend/app/core/compute/hedge_worker.py#L18) ·
+[Journal, empreintes et cache](../../../backend/app/services/hedge_studies.py#L441)
 
 ## Conventions de rejeu
 
@@ -77,9 +88,9 @@ jour cet écran et la présente note avec le changement moteur.
 - Le desk porte le produit vendu. Le cash d’émission est reçu au strike dans cette
   version. Les flux du payoff restent des dettes jusqu’à leur date de règlement TARGET.
 - Le signal est calculé à la clôture. L’ordre vise la clôture de la séance
-  ouverte suivante, selon le calendrier du sous-jacent figé avec les cours.
-  Avec l’exécution au fixing, le hedge initial et le débouclage contractuel se
-  traitent dans la clôture du fixing (voir Conventions de desk).
+  négociable suivante, selon le calendrier et les clôtures observées figés avec
+  l’étude. Avec l’exécution au fixing, le hedge initial et le débouclage contractuel
+  peuvent se traiter dans l’enchère du fixing avec une clôture observée.
   Le strike correspond à la première séance ouverte à compter du départ demandé.
   Choisir un autre strike revient à changer la date de départ. L’émission est
   écartée avec la date et la place en cas de clôture absente ou invalide au
@@ -88,10 +99,12 @@ jour cet écran et la présente note avec le changement moteur.
   contractuel manquant bloque aussi le cas. Exception : une séance que le
   fournisseur laisse sans clôture alors que l’indice est calculé (les fériés
   suisses de `^STOXX50E` chez Yahoo) prend la clôture précédente pour le strike,
-  les constatations et les marks. Chaque reprise est affichée avec l’émission
-  (décision du 05/12/2026). Le rappel fixe la dette et génère
-  le signal de débouclage. Le financement du cash et l’emprunt des titres
-  suivent le temps calendaire.
+  les constatations et les marks. La séance reste dans le compte des cadences.
+  Le moteur reporte les ordres en attente et les événements de couverture du
+  fixing jusqu’à la prochaine clôture observée. Une revue échue est recalculée
+  à cette clôture. Les résultats identifient la date substituée et la date du
+  cours utilisé. Le délai de règlement contractuel court à partir du fixing
+  effectif. Le financement du cash et l’emprunt des titres suivent le temps calendaire.
 - Le hedge linéaire est une position en unités du spot. Sur un indice, c’est un
   équivalent spot synthétique, ou un future synthétique qui encaisse le rendement
   de pricing (voir Conventions de desk). Les options sont européennes et cash-settled sur le
@@ -105,62 +118,74 @@ jour cet écran et la présente note avec le changement moteur.
   la vol du scénario plat, la surface SSVI en Dupire ou l’implicite du prix Fourier
   Heston. Le vega couvert mesure un déplacement de niveau par scénario. Heston
   utilise ses paramètres saisis. Dupire peut utiliser une courbe ATM et une forme
-  SSVI datées. Le DV01 affichable mesure un choc parallèle de taux.
+  SSVI datées. Avec des taux stochastiques Hull–White, le moteur Monte Carlo est
+  requis pour les options de couverture. Le DV01 facultatif mesure l’effet d’un
+  choc parallèle de +1 pb sur le produit résiduel, ses dettes et les options de
+  couverture, aux positions détenues.
 - Les études conservent leurs données observées et hypothèses. Le cache enregistre
   l’état du payoff et les prix de base ou choqués par contexte, indépendant des
-  quantités et frais de trading. Une règle de trading modifiée redemande uniquement
-  les valorisations absentes. Une vol importée sur une date modifie les entrées de
-  cette date. Une correction de fixing peut également modifier les états suivants.
+  quantités et frais de trading. Une règle modifiée demande les mesures absentes
+  de la version de pricing compatible. Une vol importée sur une date modifie les
+  entrées de cette date. Une correction de fixing peut modifier les états suivants.
+  Le cache est séparé par propriétaire et par empreinte du producteur. Après un
+  calcul terminé, il conserve au plus 100 000 entrées par propriétaire et purge
+  d’abord les anciennes générations. Chaque étude conserve indépendamment son
+  résultat et la bande employée par le calcul.
 
 ### Conventions de desk
 
 Lot du 05/12/2026, réponse aux constats M2 à M5 de
 l’[audit du 05/12](../../audits/AUDIT_BACKTEST_COUVERTURE_2026-12-05.md). Une nouvelle
 étude part sur les conventions du desk. Une étude archivée, ou dupliquée depuis une
-archive, garde celles de son calcul : un champ absent de la requête vaut l’ancienne
-convention, et le rejeu redonne le même P&L.
+archive, reprend les conventions de sa requête. Un champ absent vaut la convention
+d’origine. Les résultats sauvegardés restent disponibles et une nouvelle exécution
+applique les corrections du moteur courant.
 
 | Champ de la requête | Nouvelle étude | Archive | Effet |
 |---|---|---|---|
-| `fixing_execution` | `true` | `false` | Hedge initial et débouclage dans la clôture du fixing |
+| `fixing_execution` | `true` | `false` | Hedge initial et débouclage dans l’enchère si la clôture est observée |
 | `rates_source` | `ecb` | `manual` | Courbe AAA BCE datée pour les marks, €STR pour le cash |
 | `funding_convention` | `ftp` | `ois` | Spread émetteur crédité sur le passif de la note |
 | `dividend_yield_source` | `trailing` | `manual` | Rendement glissant 12 mois daté, par titre |
 | `ticker_dividends` | `[]` | `[]` | Rendement saisi par titre, prioritaire |
 | `index_hedge` | `synthetic_future` | `spot` | Indice couvert en future synthétique |
 
-**Exécution au fixing.** Le desk achète son delta initial dans l’enchère de clôture qui
-fixe S₀, et déboucle au rappel ou à l’échéance dans l’enchère de constatation. Le signal
-et l’exécution partagent alors la même clôture. Le débouclage est contractuel : le delta
-après constatation est connu sans regarder le cours suivant, donc sans biais
-d’anticipation. Les rééquilibrages gardent le décalage d’une séance. Le P&L du jour du
-strike se mesure contre la marge initiale, pour que l’attribution rapproche aussi cette
-journée.
+**Exécution au fixing.** Le scénario suppose que le desk peut traiter le delta initial
+dans l’enchère qui fixe S₀, puis déboucler au rappel ou à l’échéance dans l’enchère de
+constatation. Si le cours est substitué, l’exécution attend une clôture observée. Une
+sortie contractuelle annule le signal de rééquilibrage devenu caduc. Le débouclage des
+options détenues est soumis aux conditions de cotation. Les nouvelles positions vega
+suivent leur cadence et visent la séance négociable suivante. Le P&L du jour du strike
+se mesure contre la marge initiale.
 
 **Taux datés.** La courbe zéro AAA de la zone euro (Svensson, série `YC` de la BCE,
 publiée depuis le 06/09/2004) valorise le produit et les options à chaque arrêté. Le cash
-est porté à l’€STR du jour en ACT/360, et à l’EONIA − 8,5 pb avant le 01/10/2019. Les deux
+capitalise les fixings overnight réalisés en ACT/360, y compris entre deux séances actions.
+La série porte sur l’€STR et sur l’EONIA − 8,5 pb avant le 01/10/2019. La date de référence
+du taux et sa date de publication sont distinguées dans la bande. Les deux
 séries sont lues sur le portail de données de la BCE au lancement et figées dans le
 snapshot de l’étude. Une variante avec les données figées les reprend si leur période
 couvre la sienne. Une publication de plus de 7 jours avant l’arrêté bloque le cas. La
 courbe AAA est souveraine : son écart avec l’OIS est une base que l’étude ne corrige pas.
 La courbe de taux saisie est alors refusée, pour qu’une seule source fasse foi.
 
-**Funding FTP.** Le produit est actualisé à OIS + spread émetteur. Avec le FTP, la
-trésorerie crédite chaque jour le spread sur le passif de la note de la veille, à la
-maturité résiduelle jusqu’au paiement. L’excédent de cash reste à l’€STR. Le gain de
-funding se réalise ainsi sur la vie effective du financement. Sans FTP, la marge annoncée
-à l’émission est reprise par l’accrétion du passif. Mesure d’instance (sonde C’, Athéna
-6 mois de 1 M€ rappelé au premier trimestre, spread de 100 pb) : marge +3 844 €, FTP
-encaissé 2 598 €, l’écart étant la part du financement perdue au rappel anticipé. Le
-funding reste hors du drift.
+**Funding FTP.** La courbe de référence, BCE ou saisie, est majorée du spread émetteur
+pour actualiser le produit et ses flux constatés à régler. Le spread intervient dans
+l’actualisation. Avec le FTP, le portage crédite le spread sur les valeurs de la veille.
+Le moteur prend le spread à la maturité de référence du produit résiduel vivant, puis à
+la date de paiement propre à chaque dette constatée. Le DV01 inclut ces dettes jusqu’à
+leur règlement et les présente séparément dans le journal du book. Le cash porte au
+taux de trésorerie et un spread débiteur s’applique si son solde est négatif. En mode
+sans FTP, le P&L ne reçoit aucun crédit FTP et conserve l’accrétion du passif.
+[Portage daté](../../../backend/app/core/hedge_pricing.py#L208) ·
+[Flux constatés et sensibilités](../../../backend/app/core/hedge_backtest.py#L219)
 
 **Dividende glissant.** À chaque arrêté, q = somme des détachements dont la date est dans
 les 365 jours précédents, divisée par le cours non ajusté de la dernière séance. Les
 lignes importées remplacent Yahoo à la même date de détachement. La décroissance saisie
 s’applique ensuite par année. Le chargement Yahoo remonte 370 jours avant le premier
-strike. Un titre sans détachement exploitable bloque le cas avec un message qui invite
-à saisir son rendement. Un rendement saisi par titre prime sur le glissant. Les indices
+strike. Une bande de détachements incomplète bloque le glissant. Une période complète
+sans détachement fournit un rendement de zéro. Un rendement saisi par titre prime sur le glissant. Les indices
 lisent le rendement saisi. Le glissant exige la source Yahoo pour les détachements cash,
 puisque la même série sert aux deux.
 
@@ -179,8 +204,8 @@ taux, puis fixing. Le facteur est nul avec un taux et un dividende saisis.
 ## Book netté des émissions
 
 La case **Book netté des émissions** rejoue aussi les émissions ensemble, en backtest, dès
-qu’une campagne en compte au moins deux. Elle est cochée sur une nouvelle étude et décochée
-sur une étude archivée qui ne la portait pas. Le rejeu par émission reste la vue de détail.
+que deux émissions au moins ont été rejouées. Elle est cochée sur une nouvelle étude et
+décochée sur une archive qui ne la portait pas. Le rejeu par émission reste accessible.
 Le book répond à la question du desk : combien coûte la couverture de ce flux d’émissions,
 et où se trouve son risque de queue. Code : [`hedge_book.py`](../../../backend/app/core/hedge_book.py),
 tests : [`test_hedge_book.py`](../../../backend/tests/test_hedge_book.py).
@@ -195,16 +220,21 @@ rappelle ou l’échoit. Chaque règle tient une seule couverture par sous-jacen
 
 Les bandes, la tolérance vega, le budget de la cible vega, le budget de perte en scénario et
 les limites de nominal options s’appliquent au **nominal vivant** du sous-jacent, recalculé
-chaque jour. Le plafond en contrats par ligne options reste un nombre fixe : il représente la
-liquidité de la ligne cotée, qui ne grandit pas avec le nombre d’émissions. Le book l’applique
-donc à sa poche, quand le rejeu isolé l’accorde à chaque émission.
+chaque jour. Le plafond en nombre de contrats reste un compte brut fixe pour la poche options
+de la règle et du sous-jacent. Il additionne les lots longs et courts de toutes les séries
+sans appliquer leurs multiplicateurs. Le rejeu isolé accorde ce plafond à chaque émission.
 
-**Fixing.** Avec l’exécution au fixing, le delta qu’apporte une nouvelle émission et celui
-que libère une émission rappelée ou échue se traitent dans la clôture de la constatation. La
-ligne spot achète `Σ δ des nouvelles × N − Σ δ de la veille des terminées × N` avant la revue.
-Quand plus aucune émission n’est vivante sur le sous-jacent, la cible devient nulle et le
-débouclage s’exécute dans la même clôture. Le reste suit la cadence de la règle, exécuté à la
-séance suivante.
+**Fixing.** Avec l’exécution au fixing, la ligne spot ajoute le delta des nouvelles émissions
+et retranche celui de la veille des lignes rappelées ou échues. Le moteur combine cette
+variation contractuelle avec la cible d’un ordre éventuel déjà prévu pour la même clôture,
+arrondit au lot et impute les frais sur l’ordre net. Un fixing à cours substitué reporte cette
+variation à une clôture observée. Les nouvelles positions vega et leurs ajustements suivent
+le calendrier de revue et l’exécution à la prochaine séance négociable. Lorsque la dernière
+émission du sous-jacent s’éteint, le book cherche à déboucler le spot et les options dans
+l’enchère du fixing observé. Un refus laisse les options en portefeuille jusqu’à une nouvelle
+tentative ou à leur échéance. Tant que des émissions restent vivantes, un événement options
+peut déclencher une revue du delta si le contrôle est activé.
+[Boucle de couverture par sous-jacent](../../../backend/app/core/hedge_book.py#L253)
 
 **Cadence.** Les séances se comptent depuis la première émission du sous-jacent : une
 fréquence de 5 revoit le book toutes les cinq séances de ce calendrier, quelle que soit la
@@ -214,31 +244,43 @@ revues ne tombent pas les mêmes jours.
 **Trésorerie.** Il y a une trésorerie par règle :
 
 - le portage s’applique au cash total, trésorerie et cash des couvertures ;
-- le FTP s’applique à chaque note jusqu’à sa date de paiement ;
+- le FTP s’applique au produit résiduel et à chaque dette constatée avec sa propre échéance ;
 - l’emprunt de titres s’applique à chaque sous-jacent vendu, hors future synthétique.
 
-Le book garde sa trésorerie jusqu’au dernier règlement. Une émission isolée cesse de la porter
-au sien.
+Chaque règle cesse de porter sa trésorerie lorsque les produits, dettes, couvertures, dividendes
+à payer et ordres en attente sont soldés. Le book traite ce critère sur l’ensemble de la
+campagne et le rejeu isolé sur chaque émission. Une clôture plus tardive d’une règle ne
+prolonge pas le financement d’une règle déjà soldée.
 
 **Mesures de risque.**
 
 - Le **P&L du book** est la somme des marges d’émission et du P&L de marché.
 - Le **drawdown** se mesure sur le P&L de marché, hors marges. C’est cohérent avec le rejeu par
   émission, dont le pic part de la marge.
-- La **VaR historique 99 %** sur une séance et l’**ES 97,5 %** sont le quantile et la moyenne
-  empiriques des variations de P&L de marché des séances de marché. Il n’y a ni pondération ni
-  lissage. Sur 220 séances, la VaR est la troisième pire séance et l’ES la moyenne des cinq
-  pires : ce sont des ordres de grandeur, pas des mesures réglementaires.
+- La **VaR historique 99 %** sur une séance et l’**ES 97,5 %** prennent le quantile et la moyenne
+  empiriques des pertes de marché, avec un plancher à zéro et sans lissage. L’échantillon
+  cumule les variations de marché entre clôtures observées, y compris les événements survenus
+  entre elles. Les événements postérieurs à la dernière clôture restent dans le P&L total et
+  le drawdown. Le résultat donne la taille de l’échantillon et de chaque queue. Sur 220 séances,
+  la VaR est la troisième pire séance et l’ES la moyenne des cinq pires. Ces mesures décrivent
+  le chemin rejoué.
 - Le **vega des émissions** est rangé par maturité contractuelle résiduelle (moins d’un an, 1 à
   2 ans, 2 à 3 ans, au-delà). Il est mesuré toutes les cinq séances, en fin de mois et à chaque
-  revue vega. La couverture vise le vega net tous buckets confondus : le bucket est affiché,
-  pas couvert séparément.
-- Les **chocs de fin de mois** sont spot −30, −20, −10 et +10 %, et vol ±5 points, appliqués à
-  tous les sous-jacents à la fois.
+  arrêté quand une règle vega est active. La couverture vise le vega parallèle net tous
+  buckets confondus.
+- Les **chocs de fin de mois** s’appliquent à tous les sous-jacents à la fois. Ils couvrent
+  spot −30, −20, −10 et +10 %, vol −5 et +5 points, ainsi que deux chocs conjoints.
+  Le premier combine spot −20 % et vol +5 points à toutes les maturités. Le deuxième
+  combine spot −20 % et vol +10 points jusqu’à 1 an de maturité résiduelle inclus, puis
+  +5 points au-delà. Le choc de vol est déterminé instrument par instrument, selon la
+  maturité contractuelle résiduelle du produit ou l’échéance résiduelle de la vanille.
+  Le moteur retient la dernière clôture observée de chaque mois couvert par l’étude, y
+  compris le dernier mois quand il est incomplet.
   - Chaque émission vivante est revalorisée par Monte Carlo complet, sans approximation par
     Greeks, les constatations passées restant acquises.
   - La couverture est revalorisée au même choc sans réajustement : titres × écart de spot,
-    options repricées à la vanille sous le choc.
+    options revalorisées au modèle sous le choc. Le contraste entre prix modèle et prix
+    coté reste figé. [Revalorisation de la couverture](../../../backend/app/core/hedge_book.py#L402)
 
 **Comparaison avec les émissions isolées.** Chaque règle du book s’affiche à côté de la somme
 des émissions rejouées seules sous la même règle. L’écart mêle quatre effets :
@@ -259,6 +301,10 @@ partout.
 - **React** :
   - un onglet **Book netté**, à côté de l’onglet **Émissions**, avec la synthèse, le P&L, les
     Greeks nets, le vega par bucket, la carte des barrières et les chocs ;
+  - un journal par règle et par arrêté avec trésorerie, produit vivant, dette à régler,
+    cash payé, ordres et rapprochement journalier du P&L. Le journal comptabilise l’écart
+    entre deux cumuls de marge, produit, couvertures, frais et financement. Il fournit le
+    DV01 net et sa poche dette si l’analyse est activée ;
   - un bouton **Échelle mensuelle** qui remplit les dates mois par mois depuis la première,
     jusqu’à l’arrêté, dans la limite de 48 émissions tous sous-jacents confondus et de
     36 dates.
@@ -266,10 +312,10 @@ partout.
 
 Un échec du book est signalé sans perdre les émissions.
 
-**Coût de calcul.** Les mesures Monte Carlo des émissions sont reprises du cache du rejeu par
-émission. Le book ajoute les chocs de fin de mois (six par émission vivante) et le vega par
-bucket. Sur la sonde de six émissions et quatre règles à 1 024 trajectoires, cela fait
-26 559 calculs Monte Carlo, 4 680 reprises et environ trois minutes sur ce poste.
+**Coût de calcul.** Les mesures Monte Carlo compatibles sont reprises du cache du rejeu par
+émission. Le book ajoute jusqu’à huit chocs à chaque fin de mois pour chaque émission
+vivante, ainsi que l’échantillonnage du vega par bucket. L’estimation d’admission inclut un
+forfait pour ces mesures. Le nombre de calculs effectifs dépend des rappels et du cache.
 
 **Limites.**
 
@@ -301,9 +347,10 @@ Le dimensionnement part du vega net du produit et de toutes les séries détenue
 Le moteur compare la conservation des anciennes séries, avec réduction partielle
 si la place manque, à leur remplacement. À couverture équivalente, le coût
 d’exécution estimé des options et du spot départage les deux solutions.
-Le plafond compte la somme des quantités
-absolues, et le vega non couvert reste dans les Greeks. Le mode **Strike conservé
-jusqu’au roll** reproduit la règle des études archivées.
+Le plafond compte la somme des quantités absolues. Le vega non couvert reste dans
+les Greeks. Le mode **Strike conservé jusqu’au roll** reprend l’option conservée
+tant que l’échéance reste hors de la fenêtre de roll. L’admission impose un seuil
+de roll strictement inférieur à 28 jours par mois de ténor saisi.
 
 ### Plafond en nominal et contrôle spot-vol
 
@@ -311,8 +358,10 @@ Dans **Couverture → Détails de la règle**, **Plafond options (% du nominal)*
 limite l’équivalent spot brut à `spot × somme(|contrats| × multiplicateur)`.
 Le spot utilisé est celui de chaque arrêté. Les deux sens de position entrent
 en valeur absolue, y compris si leurs Greeks se compensent. Saisir `100`
-plafonne cette valeur au nominal de l’émission. Saisir `0` désactive le
-plafond. Le plafond global en contrats s’applique toujours au dimensionnement.
+plafonne cette valeur au nominal de l’émission isolée ou au nominal vivant du
+sous-jacent dans le book. Saisir `0` désactive ce plafond. Le plafond brut en
+contrats compte les quantités absolues sur l’ensemble de la poche, quelle que
+soit la valeur de leur multiplicateur.
 
 **Limiter la perte sous choc spot-vol** fixe un choc relatif de spot, un choc
 absolu de vol en points et un budget de perte en % du nominal. Les quatre
@@ -335,8 +384,11 @@ une position détenue en dépassement jusqu’à la prochaine exécution. La
 synthèse distingue les réductions à la préparation ou à l’exécution d’une
 cible et les séances en dépassement sur le portefeuille détenu.
 
-Le vega d’une vanille est `(prime(σ + 1 pt) − prime(σ − 1 pt)) / 2`, en euros
-par point et par unité de sous-jacent. Le vega de position est `vega unitaire ×
+Le vega d’une vanille est une différence centrée, remise à l’échelle de 1 point
+de vol et exprimée en euros par unité de sous-jacent. Le moteur réduit le choc
+symétrique si nécessaire pour garder des niveaux valides. Une surface SSVI qui
+ne permet aucun des chocs symétriques testés entraîne un échec explicite. Le
+vega de position est `vega unitaire ×
 quantité signée × multiplicateur`. Un put acheté a un vega positif en
 Black-Scholes. Une vente porte le signe opposé. En Heston, le choc de niveau
 porte sur les volatilités initiale et long terme. En Dupire avec surface, il
@@ -502,7 +554,9 @@ le moteur calcule les Greeks d’une variante résiduelle qui déplace le seuil 
 la prochaine constatation concernée. Le calendrier passé, les flux et les marks
 du produit vendu utilisent le contrat. La règle gappée pilote le delta à la
 fréquence configurée. Le signal de vega conserve sa base contractuelle. Une
-exécution spot imputée au gap doit précéder la constatation ciblée.
+exécution spot imputée au gap doit précéder la constatation ciblée. Le journal
+distingue les détections, les gaps pour lesquels une clôture négociable intervient
+avant le fixing et les ordres effectivement imputés au gap.
 
 **Greeks** affiche les sensibilités contractuelles et gappées, les seuils, les
 cibles et les ordres exécutés. **Synthèse** affiche le pire P&L journalier sur
@@ -534,6 +588,12 @@ cohérente. L’import conserve les piliers et leurs niveaux.
 Importer des tableaux JSON dans les paramètres avancés. Les dates suivent
 `AAAA-MM-JJ`. Les montants, strikes et cours sont dans les mêmes unités que la série
 du sous-jacent. Les niveaux de vol sont décimaux.
+
+En bid/ask historique, l’admission exige des cotations dans la période de campagne
+pour chaque sous-jacent à couvrir. Le moteur contrôle ensuite chaque série et sa
+cotation au signal et à l’exécution. Une couverture nominale du fichier par titre
+ne suffit pas à démontrer l’exécutabilité des ordres. Les refus et les signaux sans
+série admissible sont comptés séparément.
 
 ```json
 [{"ticker":"EXEMPLE.PA","date":"2024-01-03","expiry":"2024-07-19","strike":90,"kind":"put","bid":2.12,"ask":2.24,"multiplier":100}]
@@ -569,12 +629,28 @@ vol GBM, la vol initiale Heston ou le niveau de la surface Dupire. Les autres
 paramètres du modèle restent ceux du scénario. Une surface importée peut porter
 des piliers ATM et la forme du smile par date.
 
-Les imports datés et le VSTOXX s’appliquent à leur date exacte. Pour chaque source,
-les résultats signalent la volatilité de secours si un arrêté est indisponible,
-y compris au strike. Une étude en source marché explicite exige au moins une
-observation de cette source sur les arrêtés de l’émission. Les niveaux et leur
-provenance sont figés dans l’étude et repris lors d’un rejeu avec ces données.
-Les études archivées conservent la source de volatilité de leur requête.
+Les imports datés et le VSTOXX s’appliquent à leur date exacte. Une surface importée
+est unique par titre et par date. Le résultat signale la volatilité de secours aux
+arrêtés sans source exploitable, y compris au strike. Un cas en source de marché
+explicite requiert au moins une observation de la source choisie qui valorise le
+produit vivant. Une observation uniquement après la constatation qui éteint le
+produit ne qualifie pas le cas. Le solveur contrôle aussi cette présence avant sa
+coupure. Les niveaux et leur provenance sont figés avec la bande. Les variantes
+héritent de la source de la requête dont elles partent.
+
+### Unités du spot, splits et provenance
+
+Le spot provient de la clôture hors ajustement de dividendes. Quand la source est Yahoo,
+la clôture peut être retraitée des splits. Le résultat conserve la devise, la base
+d’unités, les événements de split et les plages couvertes par les métadonnées disponibles.
+Une devise connue autre que l’EUR écarte l’émission. Un split détecté entre le strike
+et le dernier arrêté du cas l’écarte aussi, faute de reconstitution des unités
+contractuelles, des tailles de couverture et des strikes options. Une couverture de
+provenance absente ou incomplète reste visible comme telle. Les montants des dividendes
+et les primes et strikes importés doivent utiliser les unités de la série du sous-jacent.
+[Métadonnées des clôtures](../../../backend/app/services/market_data.py#L314) ·
+[Contrôle des unités à l’émission](../../../backend/app/services/hedge_studies.py#L322)
+
 ### Dividendes cash du hedge spot
 
 Dans **Marché et valorisation → Dividendes de pricing et du hedge**, les nouvelles
@@ -608,31 +684,50 @@ une précision identique pour la comparaison finale des stratégies.
 
 ## Solveur
 
-Le classement explore les règles saisies et une petite grille delta et
-delta-vega. Par défaut, il minimise la moyenne des drawdowns les plus élevés
-par émission. On peut sélectionner la moyenne des pertes terminales les plus
-élevées. Ces scores sont exprimés en points de base du nominal. Le tableau
-affiche aussi le P&L final moyen, les frais moyens, les ordres, refus et tailles
-plafonnées.
+Le classement explore les règles saisies et une petite grille delta et delta-vega. Les
+nouvelles études React ont un horizon commun de 90 jours calendaires après le strike
+effectif, configurable de 10 à 365 jours. Chaque règle est évaluée sur les mêmes émissions
+et jusqu’à la même coupure. Une émission ouverte contribue par son MtM, sa trésorerie et
+ses positions à la coupure. Un jour sans séance prend le dernier cours disponible et
+valorise le portefeuille sans traiter d’ordre. Après règlement complet et débouclage, le
+P&L est cristallisé. Le P&L à l’horizon soustrait la marge d’émission et s’exprime en points
+de base du nominal initial. Les métriques terminales hors marge portent sur les émissions
+entièrement soldées des titres de réglage, avec leur propre effectif.
 
-Une règle respecte le budget moyen de frais et les limites activées. Le
-drawdown, la pire perte journalière, le delta net pour +1 % spot et le vega
-net pour +1 point de vol sont plafonnés au pire niveau observé par émission.
-Zéro désactive une limite. L’option d’exclusion des refus porte sur les ordres
-options refusés. Les limites s’appliquent aux arrêtés simulés. Les scénarios
-au fixing restent consultables séparément.
+Le solveur minimise la moyenne des drawdowns les plus élevés par émission, ou la moyenne
+des pertes les plus élevées à la coupure. Le tableau affiche aussi le P&L et les frais moyens,
+les revues options, les signaux sans série admissible, les ordres exécutés, les refus et les
+tailles plafonnées. Le budget moyen porte sur les frais. Le drawdown, la pire perte
+journalière, le delta net pour +1 % spot et le vega net pour +1 point de vol sont plafonnés
+au pire niveau observé par émission. Zéro désactive une limite. L’exclusion des refus
+porte sur les ordres options refusés. Le filtre d’exécutabilité écarte aussi une règle dès
+qu’un signal option manque de série admissible.
 
-Le classement exploratoire apparaît à part de la validation hors
-échantillon. La référence de validation est le delta quotidien. Le réglage
-n’utilise que les émissions entièrement soldées avant le strike évalué et
-exclut les titres réservés. Le régime initial vient de la volatilité réalisée
-sur 60 séances ajustées, comparée aux terciles historiques connus avant le
-strike. La validation affiche le nombre d’émissions couvertes et de blocs
-indépendants par échantillon, titre et régime. L’intervalle de gain
-rééchantillonne ensemble les émissions dont les vies se recouvrent. La
-conclusion reste indéterminée si l’effectif est insuffisant, si l’intervalle
-n’établit pas de réduction du risque, si une contrainte est dépassée ou si la
-règle n’a pas pu être sélectionnée pour tout l’échantillon évalué.
+Le classement exploratoire apparaît à part de la validation hors échantillon. Le delta
+quotidien est la référence. Pour chaque strike évalué, le réglage utilise seulement les
+coupures observables strictement avant ce strike et exclut les titres réservés. Cette
+condition vaut aussi pour les titres rappelés avant la fin de leur horizon. Un incident
+postérieur à la coupure peut empêcher le calcul terminal tout en laissant le rejeu borné
+admissible. Si la source de volatilité demandée ne valorise aucune note vivante avant la
+coupure, l’horizon est écarté. La synthèse donne les dates et les effectifs demandés,
+rejoués, éligibles, incomplets, exclus et testés. Les requêtes historiques sans horizon
+explicite conservent leur règle de validation sur émissions entièrement soldées avant le
+strike et leurs définitions de P&L historiques.
+
+Le régime initial utilise 60 rendements de clôture ajustée, comparés à leurs terciles
+historiques calculés avant le strike. Une lacune connue du fournisseur écarte le rendement
+qui l’enjambe. Une clôture attendue et manquante invalide les fenêtres concernées. Le
+dernier cours retenu est daté et le régime reste indéterminé si la dernière séance est
+indisponible ou que la profondeur de l’échantillon est insuffisante. La validation affiche
+les effectifs et les blocs par échantillon, titre et régime. L’intervalle de gain rééchantillonne
+ensemble les émissions dont les horizons se recouvrent. La conclusion demeure indéterminée
+si l’effectif est insuffisant, si l’intervalle n’établit pas de réduction du risque, si une
+contrainte est dépassée ou si la règle n’a pu être sélectionnée pour tout l’échantillon évalué.
+La lecture « globale sur le même échantillon » limite son effectif éligible aux émissions
+pour lesquelles le réglage par régime a sélectionné une règle. Elle interprète son résultat
+sur ce sous-ensemble.
+[Construire et tester l’échantillon](../../../backend/app/core/hedge_search.py#L231) ·
+[Rejeu borné lorsqu’un calcul terminal échoue](../../../backend/app/services/hedge_studies.py#L339)
 
 La couverture taux par swap ou future, les books hétérogènes (produits, nominaux ou
 termes différents dans une même campagne) et la calibration automatique sur des chaînes

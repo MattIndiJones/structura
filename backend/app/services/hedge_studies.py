@@ -8,11 +8,13 @@ from datetime import date, timedelta
 import hashlib
 import json
 import logging
+from math import isfinite
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
 
 from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import text
 from sqlmodel import Session, select
 
 from ..core.calendars import OBSERVATION_CODES
@@ -20,23 +22,28 @@ from ..core.hedge_backtest import QuoteBook, replay_issuance
 from ..core.hedge_book import replay_book
 from ..core.hedge_pnl import add_archived_option_attribution
 from ..core.hedge_pricing import DividendTape, HedgePricer, PRICING_VERSION, PriceCache, RateHistory
-from ..core.hedge_search import historical_regime, solve_study, study_rules
+from ..core.hedge_search import historical_regime_observation, solve_study, study_rules
 from ..core.hedge_study import HedgeStudyRequest
 from ..core.valuation_context import canonical_fingerprint, canonical_json
 from ..core.venue_closures import venue_calendar
 from ..db.models import HedgePriceRecord, HedgeStudyRun, Underlying
 from ..db.underlyings_seed import seeded_asset_class
-from .calibration_sessions import calibration_session_days, provider_gap_days
+from .calibration_sessions import calibration_session_days, provider_gap_days, return_breaks
 from .hedge_market_vol import load_pricer_volatility, load_realized_volatility, load_short_volatility_tape, load_vstoxx
-from .hedge_rates import load_ecb_rates
-from .market_data import load_hist_prices, load_yahoo_cash_dividends
+from .hedge_rates import load_ecb_rates, overnight_publications
+from .market_data import load_hist_prices, load_yahoo_cash_dividends, stored_yahoo_fixing_metadata
 
 
 logger = logging.getLogger(__name__)
 ACTIVE = ("queued", "running")
 DELETED = "deleted"
 MAX_JOBS = 6
-BACKTEST_ENGINE_FILES = ("hedge_backtest.py", "hedge_pricing.py", "hedge_study.py", "hedge_pnl.py", "hedge_search.py", "hedge_vega_target.py")
+MAX_MARKS_PER_OWNER = 100_000
+BACKTEST_ENGINE_FILES = (
+    "hedge_backtest.py", "hedge_book.py", "hedge_pricing.py", "hedge_study.py", "hedge_pnl.py",
+    "hedge_search.py", "hedge_vega_target.py", "venue_closures.py",
+)
+BACKTEST_MARKET_FILES = ("calibration_sessions.py", "hedge_market_vol.py", "hedge_rates.py", "market_data.py", "market_history.py")
 HISTORICAL_VOLATILITY_SOURCES = {"pricer", "vstoxx", "realized"}
 # A trailing twelve-month yield at the first strike needs the detachments of the year before it.
 TRAILING_DIVIDEND_LOOKBACK_DAYS = 370
@@ -65,23 +72,28 @@ def load_tape(request, ticker):
     raw = load_hist_prices([ticker], start.isoformat(), end.isoformat(), adjusted=False, raw_history=True)
     if raw.get("error"):
         raise ValueError(f"{ticker} — {raw['error']}")
-    source = raw.get("sources", {}).get(ticker, {})
+    source = dict(raw.get("sources", {}).get(ticker, {}))
+    if source.get("provider") in {"YAHOO", "YAHOO_FINANCE"} and not source.get("split_coverage"):
+        stored = stored_yahoo_fixing_metadata(ticker)
+        if not source.get("currency") and stored.get("currency"):
+            source["currency"] = stored["currency"]
+        if stored.get("split_events"):
+            source["split_events"] = {**stored["split_events"], **source.get("split_events", {})}
+        if stored.get("split_coverage"):
+            source["split_coverage"] = stored["split_coverage"]
+        if not source.get("unit_basis") and stored.get("unit_basis"):
+            source["unit_basis"] = stored["unit_basis"]
     venue = venue_calendar(ticker, source)
     if venue not in OBSERVATION_CODES:
         raise ValueError(f"Calendrier d’observation indisponible pour {ticker}.")
     days, spots = raw.get("dates", []), raw.get("prices", {}).get(ticker, [])
     if not days or len(days) != len(spots):
         raise ValueError(f"Historique nu indisponible pour {ticker}.")
-    adjusted = {}
-    if request.mode == "solve":
-        adjusted = load_hist_prices([ticker], (min(request.launches) - timedelta(days=520)).isoformat(),
-                                    min(max(request.launches), end).isoformat(), adjusted=True, raw_history=True)
+    if source.get("currency") and source["currency"].upper() != "EUR":
+        raise ValueError(f"{ticker} — devise de cotation {source['currency']}, EUR requis.")
     return {
         "days": days, "spots": spots, "venue": venue, "source": source, "start": start.isoformat(),
-        "end": end.isoformat(), "regime_days": adjusted.get("dates") or [],
-        "regime_spots": adjusted.get("prices", {}).get(ticker, []),
-        "regime_source": adjusted.get("sources", {}).get(ticker, {}),
-        "regime_error": adjusted.get("error"),
+        "end": end.isoformat(),
     }
 
 
@@ -91,14 +103,14 @@ def _qualifies_tape(tape, request):
     desired_end = request.end_date
     if request.mode == "launch":
         desired_end = min(desired_end, max(request.launches) + timedelta(days=10))
-    return (tape["start"] <= min(request.launches).isoformat()
-            and tape["end"] >= desired_end.isoformat()
-            and (request.mode != "solve" or bool(tape["regime_days"])))
+    return tape["start"] <= min(request.launches).isoformat() and tape["end"] >= desired_end.isoformat()
 
 
 def _dated_snapshot(tape, source, start, end):
     snapshot = tape.get(source)
-    if snapshot and snapshot["start"] <= start.isoformat() and snapshot["end"] >= end.isoformat():
+    if (snapshot and not snapshot.get("error")
+            and snapshot.get("start", "9999") <= start.isoformat()
+            and snapshot.get("end", "") >= end.isoformat()):
         return snapshot
     return None
 
@@ -139,10 +151,55 @@ def freeze_spot_sessions(tape):
     tape["spot_sessions"] = [day.date().isoformat() for day, _ in calibration_session_days(tape["venue"], first, last)]
 
 
+REGIME_FIELDS = ("regime_start", "regime_end", "regime_days", "regime_spots", "regime_sessions",
+                 "regime_return_breaks", "regime_source", "regime_error")
+
+
+def load_regime_tapes(request, tapes, old_tapes, check, progress):
+    if request.mode != "solve":
+        return
+    first = min(request.launches) - timedelta(days=520)
+    start_text = first.isoformat()
+    for ticker, tape in tapes.items():
+        check()
+        if tape.get("error"):
+            continue
+        sessions = tape.get("spot_sessions", tape["days"])
+        last_index = bisect_left(sessions, max(request.launches).isoformat())
+        last_strike = sessions[last_index] if last_index < len(sessions) else (
+            sessions[-1] if sessions else request.end_date.isoformat()
+        )
+        end = min(request.end_date, date.fromisoformat(last_strike)) - timedelta(days=1)
+        end_text = end.isoformat()
+        old = old_tapes.get(ticker, {})
+        if (all(name in old for name in REGIME_FIELDS) and old["regime_start"] <= start_text
+                and old["regime_end"] >= end_text and not old["regime_error"]):
+            tape.update({name: old[name] for name in REGIME_FIELDS})
+            continue
+        progress(f"{ticker} · Chargement des clôtures ajustées pour les régimes")
+        history = load_hist_prices([ticker], start_text, end_text, adjusted=True, raw_history=True)
+        source = history.get("sources", {}).get(ticker, {})
+        expected = {session.date().isoformat() for session, _ in calibration_session_days(tape["venue"], first, end)}
+        actual = set(history.get("observation_dates", {}).get(ticker, history.get("dates", [])))
+        closes = {day: price for day, price in zip(history.get("dates", []), history.get("prices", {}).get(ticker, []))
+                  if day in actual and day in expected and price and isfinite(price) and price > 0}
+        known_gaps = (provider_gap_days(ticker, tape["venue"], first, end) & expected) - closes.keys()
+        days = sorted(closes)
+        breaks = return_breaks(days, sorted(expected - closes.keys()))
+        tape.update(
+            regime_start=start_text, regime_end=end_text, regime_days=days,
+            regime_spots=[closes[day] for day in days], regime_sessions=sorted(expected - known_gaps),
+            regime_return_breaks=[days[index] for index in breaks], regime_source=source,
+            regime_error=history.get("error") or (None if days else "Clôtures ajustées indisponibles pour les régimes."),
+        )
+
+
 def backtest_fingerprint(cache):
     core = Path(__file__).resolve().parents[1] / "core"
-    paths = [Path(__file__), *(core / name for name in BACKTEST_ENGINE_FILES)]
-    sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    services = Path(__file__).resolve().parent
+    paths = [Path(__file__), *(core / name for name in BACKTEST_ENGINE_FILES),
+             *(services / name for name in BACKTEST_MARKET_FILES)]
+    sources = {path.name: hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() for path in paths}
     return canonical_fingerprint([cache.implementation, sources])
 
 
@@ -170,13 +227,15 @@ def load_volatility_tapes(request, tapes, old_tapes, check, progress):
                 tape[source] = shared
             else:
                 snapshot = _dated_snapshot(old_tapes.get(ticker, {}), source, start, end)
+                if source == "realized" and snapshot and not snapshot.get("session_qualified"):
+                    snapshot = None
                 if snapshot is None:
                     if source == "pricer":
                         progress(f"{ticker} · Préparation de la volatilité du Pricer (252 séances)")
                         snapshot = load_pricer_volatility(ticker, start, end, check=check)
                     else:
                         progress(f"{ticker} · Préparation de la volatilité réalisée (60 séances)")
-                        snapshot = load_realized_volatility(ticker, start, end)
+                        snapshot = load_realized_volatility(ticker, start, end, check=check)
                 tape[source] = snapshot
         except ValueError as exc:
             tape["volatility_error"] = str(exc)
@@ -211,6 +270,9 @@ def load_rate_tapes(request, tapes, old_tapes, check, progress):
                 shared = load_ecb_rates(start, end)
             except ValueError as exc:
                 shared = {"start": start.isoformat(), "end": end.isoformat(), "provider": "ECB", "error": str(exc)}
+        if not shared.get("error") and "overnight_publications" not in shared:
+            shared = {**shared, "overnight_publications": overnight_publications(shared["overnight"]),
+                      "overnight_carry": "REALIZED_EFFECTIVE_TARGET_ACT_360"}
         tape["ecb_rates"] = shared
     check()
 
@@ -227,11 +289,18 @@ def load_cash_dividend_tapes(request, tapes, old_tapes, check, progress):
         if tape.get("error"):
             continue
         snapshot = _dated_snapshot(old_tapes.get(ticker, {}), "cash_dividends_yahoo", start, end)
+        if trailing and snapshot and not snapshot.get("first_observation"):
+            snapshot = None
         if snapshot is None:
             progress(f"{ticker} · Chargement des détachements Yahoo Finance")
             bounds = {"start": start.isoformat(), "end": end.isoformat()}
             try:
                 data = load_yahoo_cash_dividends(ticker, start, end, expected_currency=tape.get("source", {}).get("currency"))
+                if observed := data.pop("observed_days", None):
+                    observed_set = set(observed)
+                    expected = {session.date().isoformat() for session, _ in calibration_session_days(tape["venue"], start, end)}
+                    gaps = provider_gap_days(ticker, tape["venue"], start, end)
+                    data["observation_gaps"] = sorted(expected - observed_set - gaps)
                 snapshot = {**bounds, **data}
             except ValueError as exc:
                 snapshot = {**bounds, "provider": "YAHOO_FINANCE", "rows": [], "error": str(exc)}
@@ -260,6 +329,93 @@ def load_short_volatility_tapes(request, tapes, old_tapes, check, progress):
         tape["short_volatility"] = snapshot
 
 
+def _action_evidence(tape):
+    source = tape.get("source", {})
+    dividends = tape.get("cash_dividends_yahoo", {})
+    dividend_coverage = dividends.get("split_coverage") or []
+    gaps = dividends.get("observation_gaps", ())
+    supported_dividend_intervals = []
+    for first, last in dividend_coverage:
+        for gap in (day for day in gaps if first <= day <= last):
+            previous = (date.fromisoformat(gap) - timedelta(days=1)).isoformat()
+            if first <= previous:
+                supported_dividend_intervals.append([first, previous])
+            first = (date.fromisoformat(gap) + timedelta(days=1)).isoformat()
+        if first <= last:
+            supported_dividend_intervals.append([first, last])
+    return {
+        "currency": source.get("currency") or dividends.get("currency"),
+        "unit_basis": source.get("unit_basis"),
+        "split_events": {**(source.get("split_events") or {}), **(dividends.get("split_events") or {})},
+        "split_coverage": [*(source.get("split_coverage") or []), *supported_dividend_intervals],
+    }
+
+
+def _check_action_units(request, tape, ticker, evidence, start, end, rules):
+    spot_source = tape.get("source", {})
+    provider = str(spot_source.get("provider", "")).upper()
+    real_source = (provider and not provider.startswith(("SYNTHETIC", "SCENARIO", "TEST"))
+                   and spot_source.get("storage") != "SCENARIO")
+    asset_class = tape.get("asset_class") or seeded_asset_class(ticker)
+    trailing = request.dividend_yield_source == "trailing" and not any(
+        row.ticker.upper() == ticker for row in request.ticker_dividends
+    )
+    dividend_start = (date.fromisoformat(start) - timedelta(days=364)).isoformat() if trailing else start
+    imported = [row.ex_date.isoformat() for row in request.cash_dividends
+                if row.ticker.upper() == ticker and dividend_start <= row.ex_date.isoformat() <= end
+                and (request.mode != "launch" or trailing)]
+    quoted = request.option_execution == "quotes" and any(rule.vega_days for rule in rules)
+    prove_units = asset_class != "index" and real_source and (quoted or imported)
+    if prove_units:
+        start = min([start, *imported])
+    for day, ratio in sorted(evidence["split_events"].items()):
+        if start <= day <= end and ratio != 1.:
+            raise ValueError(f"{ticker} — split du {day} (ratio {ratio:g}) : unités contractuelles historiques non reconstituées.")
+    if prove_units:
+        coverage = evidence["split_coverage"]
+        days = calibration_session_days(tape["venue"], date.fromisoformat(start), date.fromisoformat(end))
+        for session, _ in days:
+            day = session.date().isoformat()
+            if not any(first <= day <= last for first, last in coverage):
+                raise ValueError(f"{ticker} — unités historiques des options ou dividendes invérifiables : "
+                                 f"couverture des splits absente au {day}.")
+
+
+def _replay_case(request, tape, ticker, requested, pricer, rules, quotes, check, advance, detail, facts):
+    volatility_source = request.selected_volatility_source
+    require_observed_vol = request.volatility_source is not None and volatility_source != "manual"
+    source = "dated" if volatility_source == "imported" else volatility_source
+
+    def replay(scope):
+        case = replay_issuance(scope, tape, ticker, requested, pricer, rules, quotes, check, advance, detail=detail)
+        _check_action_units(scope, tape, ticker, facts, case["issue"]["strike_date"], case["end"], rules)
+        case["volatility_marks"] = sum(case["volatility_usage"].values())
+        if require_observed_vol and not case["volatility_usage"].get(source):
+            raise ValueError(f"Aucune volatilité de la source choisie n’a valorisé une note en vie sur {ticker}.")
+        return case
+
+    try:
+        case = replay(request)
+    except ValueError as terminal_error:
+        horizon_days = request.search.validation_horizon_days if request.mode == "solve" else None
+        sessions = tape.get("spot_sessions", tape["days"])
+        start = bisect_left(sessions, requested.isoformat())
+        if horizon_days is None or start == len(sessions):
+            raise
+        cutoff = date.fromisoformat(sessions[start]) + timedelta(days=horizon_days)
+        if cutoff >= request.end_date:
+            raise
+        # A data problem after the cutoff cannot determine eligibility at the cutoff.
+        case = replay(request.model_copy(update={"end_date": cutoff}))
+        case["terminal_error"] = str(terminal_error)
+
+    horizon = case.get("solver_horizon")
+    if horizon and require_observed_vol and not horizon["volatility_usage"].get(source):
+        case["solver_horizon"] = None
+        case["solver_horizon_error"] = f"Aucune volatilité de la source choisie pendant l’horizon de {ticker}."
+    return case
+
+
 def run_study(request, tapes, cache, check=lambda: None, progress=lambda _message: None):
     rules = study_rules(request)
     quotes = QuoteBook(request.option_quotes if request.option_execution == "quotes" else [])
@@ -268,6 +424,7 @@ def run_study(request, tapes, cache, check=lambda: None, progress=lambda _messag
     rate_snapshot = next((tape["ecb_rates"] for tape in tapes.values() if "ecb_rates" in tape), None)
     rates = RateHistory(rate_snapshot) if request.rates_source == "ecb" else None
     asset_classes = {ticker: tape.get("asset_class") or seeded_asset_class(ticker) for ticker, tape in tapes.items()}
+    action_evidence = {ticker: _action_evidence(tape) for ticker, tape in tapes.items()}
     dividend_tapes = {ticker: DividendTape.from_tape(request, ticker, tape, asset_classes[ticker])
                       for ticker, tape in tapes.items() if not tape.get("error")}
     pricer = HedgePricer(request, cache, volatility_snapshots, rates=rates, dividend_tapes=dividend_tapes)
@@ -293,16 +450,17 @@ def run_study(request, tapes, cache, check=lambda: None, progress=lambda _messag
                 tape = tapes[ticker]
                 if tape.get("error"):
                     raise ValueError(tape["error"])
+                facts = action_evidence[ticker]
+                currencies = (tape.get("source", {}).get("currency"), tape.get("cash_dividends_yahoo", {}).get("currency"))
+                if mismatch := next((ccy for ccy in currencies if ccy and ccy.upper() != "EUR"), None):
+                    raise ValueError(f"{ticker} — devise de marché {mismatch}, EUR requis.")
                 if volatility_source in HISTORICAL_VOLATILITY_SOURCES and tape.get("volatility_error"):
                     raise ValueError(tape["volatility_error"])
-                case = replay_issuance(request, tape, ticker, requested, pricer, rules, quotes, check,
-                                       advance, detail=request.mode != "solve" and total <= 4 or not cases)
-                if request.volatility_source and volatility_source != "manual":
-                    source = "dated" if volatility_source == "imported" else volatility_source
-                    if not case["volatility_usage"].get(source):
-                        raise ValueError(f"Aucune volatilité de la source choisie n’est disponible sur les arrêtés de {ticker}.")
-                regime, level = historical_regime(tape, case["issue"]["strike_date"])
-                case.update(regime=regime, realized_vol=level)
+                detail = request.mode != "solve" and total <= 4 or not cases
+                case = _replay_case(request, tape, ticker, requested, pricer, rules, quotes, check, advance, detail, facts)
+                strike = case["issue"]["strike_date"]
+                regime, level, regime_asof = historical_regime_observation(tape, strike)
+                case.update(regime=regime, realized_vol=level, regime_asof=regime_asof)
                 if any(c["ticker"] == ticker and c["issue"]["strike_date"] == case["issue"]["strike_date"] for c in cases):
                     raise ValueError("Cette date ramène au même strike qu’une autre émission du titre.")
                 cases.append(case)
@@ -322,6 +480,10 @@ def run_study(request, tapes, cache, check=lambda: None, progress=lambda _messag
     result = {
         "version": PRICING_VERSION, "cases": cases, "exclusions": exclusions,
         "cache": {"reused": cache.hits, "computed": cache.misses},
+        "campaign": {
+            "requested": total, "replayed": len(cases), "excluded": len(exclusions),
+            "status": "partial" if exclusions else "complete",
+        },
         "option_execution": request.option_execution,
         "evaluated_rules": [rule.model_dump(mode="json") for rule in rules],
         "market_assumptions": "dated_and_manual" if volatility_source == "imported" else volatility_source,
@@ -329,13 +491,15 @@ def run_study(request, tapes, cache, check=lambda: None, progress=lambda _messag
             "fixing_execution": request.fixing_execution, "rates_source": request.rates_source,
             "funding_convention": request.funding_convention, "dividend_yield_source": request.dividend_yield_source,
             "index_hedge": request.index_hedge,
-            "rates": ({key: value for key, value in rate_snapshot.items() if key not in {"overnight", "curve"}}
+            "rates": ({key: value for key, value in rate_snapshot.items()
+                       if key not in {"overnight", "curve", "overnight_publications"}}
                       if rates else None),
         },
         "market_sources": {
             ticker: {
                 **{key: tape.get(key) for key in ("venue", "source", "regime_source", "regime_error")},
                 "asset_class": asset_classes[ticker],
+                "quote_units": action_evidence[ticker],
                 **({"volatility": {key: value for key, value in tape[volatility_source].items()
                                    if key not in {"levels", "observations"}}}
                    if volatility_source in tape else {}),
@@ -346,6 +510,8 @@ def run_study(request, tapes, cache, check=lambda: None, progress=lambda _messag
     }
     if book is not None:
         result["book"] = book
+    elif request.book and request.mode == "backtest":
+        result["book_unavailable"] = "Le book nécessite au moins deux émissions rejouées."
     return result
 
 
@@ -358,15 +524,31 @@ def detail(row, *, with_result=False):
     return result
 
 
-def _worker(engine, run_id, stop):
+def trim_mark_cache(session, owner_id, implementation, limit=MAX_MARKS_PER_OWNER):
+    """Keep the per-owner cache bounded, evicting older implementations first."""
+    count = session.execute(text("SELECT count(*) FROM hedge_price_records WHERE owner_id = :owner"),
+                            {"owner": owner_id}).scalar_one()
+    if count > limit:
+        session.execute(text("""
+            DELETE FROM hedge_price_records
+            WHERE owner_id = :owner AND key IN (
+                SELECT key FROM hedge_price_records WHERE owner_id = :owner
+                ORDER BY key LIKE :current_generation, rowid LIMIT :excess
+            )
+        """), {"owner": owner_id, "current_generation": implementation + "/%", "excess": count - limit})
+        session.commit()
+
+
+def _worker(engine, run_id, stopping):
     def check():
-        if stop.is_set():
+        if stopping():
             raise Cancelled()
 
     with Session(engine) as session:
         row = session.get(HedgeStudyRun, run_id)
+        if row is None or row.status not in ACTIVE:
+            return
         owner_id = row.owner_id
-        request = HedgeStudyRequest.model_validate_json(row.request_json)
         pending = []
 
         def flush():
@@ -398,6 +580,7 @@ def _worker(engine, run_id, stop):
 
         try:
             check()
+            request = HedgeStudyRequest.model_validate_json(row.request_json)
             row.status, row.progress = "running", "Chargement des historiques"
             session.add(row)
             session.commit()
@@ -426,6 +609,7 @@ def _worker(engine, run_id, stop):
                 if not tape.get("error"):
                     tape.setdefault("asset_class", catalogue_asset_class(session, ticker))
             load_volatility_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
+            load_regime_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
             load_rate_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
             load_cash_dividend_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
             load_short_volatility_tapes(request, tapes, old_tapes, check, lambda message: update(message, force=True))
@@ -437,6 +621,22 @@ def _worker(engine, run_id, stop):
             result = run_study(request, tapes, cache, check, update)
             result["tape_fingerprint"] = canonical_fingerprint(tapes)
             result["backtest_fingerprint"] = backtest_fingerprint(cache)
+            result["pricing_fingerprint"] = cache.implementation
+            if old_tapes:
+                bands = {
+                    "spot": ("days", "spots", "spot_sessions", "provider_gap_fills", "source", "venue"),
+                    "régime": ("regime_days", "regime_spots", "regime_sessions", "regime_return_breaks"),
+                    "volatilité": (request.selected_volatility_source,),
+                    "volatilité courte": ("short_volatility",),
+                    "taux": ("ecb_rates",),
+                    "dividendes": ("cash_dividends_yahoo",),
+                }
+                result["market_reuse"] = {
+                    ticker: {name: "reused" if all(tape.get(key) == old_tapes.get(ticker, {}).get(key)
+                                                   for key in keys) else "changed"
+                             for name, keys in bands.items() if any(tape.get(key) for key in keys)}
+                    for ticker, tape in tapes.items() if not tape.get("error")
+                }
             row.result_json = canonical_json(result)
             row.status, row.progress = "completed", "Calcul terminé"
         except Cancelled:
@@ -450,6 +650,35 @@ def _worker(engine, run_id, stop):
             row.status, row.progress = "failed", "Erreur de calcul. Consulter le journal de Structura."
         session.add(row)
         flush()
+        if row.status == "completed":
+            try:
+                trim_mark_cache(session, owner_id, cache.implementation)
+            except Exception:
+                session.rollback()
+                logger.exception("Could not trim the hedge pricing cache for study %s", run_id)
+
+
+def _dispatch(engine, run_id, stopping):
+    from ..core.compute.hedge_worker import run_hedge_process
+    from ..db.database import engine as application_engine
+
+    if engine is not application_engine:
+        # A caller's test engine and its fixtures are local to the current process.
+        _worker(engine, run_id, stopping)
+        return
+    try:
+        outcome = run_hedge_process(run_id, stopping)
+        if outcome is None:
+            return
+    except Exception:
+        logger.exception("Could not run hedge study process %s", run_id)
+        outcome = "failed", "Processus de calcul de couverture indisponible"
+    with Session(engine) as session:
+        row = session.get(HedgeStudyRun, run_id)
+        if row and row.status in ACTIVE:
+            row.status, row.progress = outcome
+            session.add(row)
+            session.commit()
 
 
 def submit(session, request, owner_id):
@@ -476,7 +705,7 @@ def submit(session, request, owner_id):
         stop = Event()
         run_id = row.id
         _jobs[run_id] = stop
-        future = _executor.submit(_worker, session.get_bind(), run_id, stop)
+        future = _executor.submit(_dispatch, session.get_bind(), run_id, stop.is_set)
     future.add_done_callback(lambda _: _forget(run_id))
     return row
 

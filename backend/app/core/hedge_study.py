@@ -227,6 +227,8 @@ class HedgeSearch(StudyInput):
     max_delta_bp: float = Field(0, ge=0)
     max_vega_bp: float = Field(0, ge=0)
     require_no_refusals: bool = False
+    require_executable_options: bool = False
+    validation_horizon_days: int | None = Field(None, ge=10, le=365)
 
 
 class HedgeStudyRequest(StudyInput):

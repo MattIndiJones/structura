@@ -5,7 +5,10 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import date, timedelta
-from math import exp, isfinite, log, sqrt
+from functools import lru_cache
+import hashlib
+from math import exp, expm1, isfinite, log, log1p, sqrt
+from pathlib import Path
 
 from dateutil.relativedelta import relativedelta
 from scipy.special import ndtr
@@ -24,7 +27,7 @@ from .valuation_runs import calculation_identity
 from .volatility_surface import TermSSVISurface
 
 
-PRICING_VERSION = 2
+PRICING_VERSION = 3
 YEAR = 365.25
 SPOT_BUMP = .005
 VOL_BUMP = .01
@@ -106,13 +109,24 @@ def issue(request: HedgeStudyRequest, ticker: str, strike: date, spot: float, ve
     return Issuance(product, observations, compiled)
 
 
+@lru_cache(maxsize=1)
+def _price_implementation():
+    implementation = calculation_identity()
+    implementation.pop("engine_version")
+    core = Path(__file__).parent
+    files = [Path(__file__), *sorted((core / "payscript").rglob("*.py"))]
+    implementation["pricing_sources"] = {
+        path.relative_to(core).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in files
+    }
+    return canonical_fingerprint(implementation)
+
+
 class PriceCache:
     """Cache each measure or repricing; shared independently of trading rules."""
 
     def __init__(self, read=None, write=None):
-        implementation = calculation_identity()
-        implementation.pop("engine_version")
-        self.implementation = canonical_fingerprint(implementation)
+        self.implementation = _price_implementation()
         self.values = {}
         self.read = read
         self.write = write
@@ -120,7 +134,7 @@ class PriceCache:
         self.misses = 0
 
     def get(self, identity, calculate):
-        key = canonical_fingerprint([PRICING_VERSION, self.implementation, identity])
+        key = self.implementation + "/" + canonical_fingerprint([PRICING_VERSION, identity])
         if key not in self.values and self.read:
             found = self.read(key)
             if found is not None:
@@ -163,7 +177,7 @@ RATE_STALE_DAYS = 7
 
 
 class RateHistory:
-    """ECB marks as published on or before each date: overnight carry and AAA zero curve."""
+    """ECB zero curves and realized overnight fixings indexed by effective date."""
 
     def __init__(self, snapshot):
         if not snapshot or snapshot.get("error"):
@@ -176,20 +190,34 @@ class RateHistory:
         self._built = {}
 
     @staticmethod
-    def _published(days, asof, label):
+    def _latest(days, asof, label):
         rank = bisect_right(days, asof.isoformat()) - 1
         if rank < 0 or (asof - date.fromisoformat(days[rank])).days > RATE_STALE_DAYS:
             raise ValueError(f"{label} de la BCE absent au {asof.strftime('%d/%m/%Y')}.")
         return days[rank]
 
     def curve(self, asof):
-        day = self._published(self.curve_days, asof, "Courbe AAA")
+        day = self._latest(self.curve_days, asof, "Courbe AAA")
         if day not in self._built:
             self._built[day] = [[tenor, rate] for tenor, rate in zip(self.tenors, self.curves[day])]
         return self._built[day]
 
     def overnight(self, asof):
-        return self.overnights[self._published(self.overnight_days, asof, "Taux au jour le jour")]
+        return self.overnights[self._latest(self.overnight_days, asof, "Taux au jour le jour")]
+
+    def cash_return(self, start, end, spread):
+        """Compound realized overnight fixings, including dates without an equity close."""
+        if end <= start:
+            return 0.
+        first = bisect_right(self.overnight_days, start.isoformat())
+        last = bisect_right(self.overnight_days, (end - timedelta(days=1)).isoformat())
+        effective = [start, *(date.fromisoformat(day) for day in self.overnight_days[first:last]), end]
+        log_growth = 0.
+        for left, right in zip(effective, effective[1:]):
+            rate = self.overnight(left) + spread
+            self.overnight(right - timedelta(days=1))
+            log_growth += log1p(rate * (right - left).days / 360)
+        return expm1(log_growth)
 
 
 @dataclass(frozen=True)
@@ -199,18 +227,25 @@ class DividendTape:
     days: tuple = ()
     spots: tuple = ()
     detachments: tuple = ()
-    start: str | None = None
+    first_observation: str | None = None
+    last_observation: str | None = None
+    observation_gaps: tuple = ()
     error: str | None = None
 
     @classmethod
     def from_tape(cls, request, ticker, tape, asset_class):
         snapshot = tape.get("cash_dividends_yahoo") or {}
-        imported = {row.ex_date.isoformat(): row.amount for row in request.cash_dividends
-                    if row.ticker.upper() == ticker}
+        imported = {}
+        for row in request.cash_dividends:
+            if row.ticker.upper() == ticker:
+                day = row.ex_date.isoformat()
+                imported[day] = imported.get(day, 0.) + row.amount
         rows = {row["ex_date"]: row["amount"] for row in snapshot.get("rows", [])}
         rows.update(imported)
         return cls(asset_class, tuple(tape.get("days", ())), tuple(tape.get("spots", ())),
-                   tuple(sorted(rows.items())), snapshot.get("start"),
+                   tuple(sorted(rows.items())), snapshot.get("first_observation", snapshot.get("start")),
+                   snapshot.get("last_observation", snapshot.get("end")),
+                   tuple(snapshot.get("observation_gaps", ())),
                    snapshot.get("error") or (None if snapshot else "Série Yahoo absente du marché figé."))
 
 
@@ -256,8 +291,12 @@ class HedgePricer:
     def short_rate(self, asof):
         return self.rates.curve(asof)[0][1] if self.rates else self.market.rate
 
-    def overnight_rate(self, asof):
-        return self.rates.overnight(asof)
+    def cash_interest(self, cash, previous_day, day):
+        spread = self.market.cash_spread if cash < 0 else 0.
+        if self.rates:
+            return cash * self.rates.cash_return(previous_day, day, spread)
+        elapsed = yearfrac(previous_day, day)
+        return cash * expm1((self.cash_rate(elapsed) + spread) * elapsed)
 
     def is_index(self, ticker):
         tape = self.dividend_tapes.get(ticker)
@@ -291,7 +330,7 @@ class HedgePricer:
             raise ValueError(f"Détachements Yahoo indisponibles pour {ticker} : rendement glissant impossible. "
                              "Saisir un rendement pour ce titre.")
         window_start = (asof - timedelta(days=365)).isoformat()
-        if tape.start is None or tape.start > (asof - timedelta(days=364)).isoformat():
+        if tape.first_observation is None or tape.first_observation > (asof - timedelta(days=364)).isoformat():
             raise ValueError(f"Historique des détachements de {ticker} trop court pour un rendement glissant "
                              f"au {asof.strftime('%d/%m/%Y')}.")
         rank = bisect_right(tape.days, asof.isoformat()) - 1
@@ -299,6 +338,12 @@ class HedgePricer:
             rank -= 1
         if rank < 0:
             raise ValueError(f"Clôture nue absente pour le rendement glissant de {ticker} au {asof}.")
+        if not tape.last_observation or tape.last_observation < tape.days[rank]:
+            raise ValueError(f"Historique des détachements de {ticker} incomplet au {asof.strftime('%d/%m/%Y')}.")
+        gap = bisect_right(tape.observation_gaps, window_start)
+        if gap < len(tape.observation_gaps) and tape.observation_gaps[gap] <= asof.isoformat():
+            raise ValueError(f"Clôture Yahoo absente le {tape.observation_gaps[gap]} : "
+                             f"rendement glissant non qualifié pour {ticker}.")
         total = sum(amount for ex_date, amount in tape.detachments if window_start < ex_date <= asof.isoformat())
         return total / tape.spots[rank]
 
@@ -322,6 +367,32 @@ class HedgePricer:
 
     def volatility_observation(self, ticker, asof):
         return self.volatility_snapshots.get(ticker, {}).get("observations", {}).get(asof.isoformat())
+
+    def _vega(self, price, ticker, asof, volatility_shift, *, carry_asof=None):
+        bump = VOL_BUMP
+        floor = .01 if volatility_shift else -float("inf")
+        level = self.market_underlying(ticker, asof, volatility_shift, vol_floor=floor, carry_asof=carry_asof)
+        if self.market.model == "constant":
+            bump = min(bump, level["sigma"] / 2)
+        elif self.market.model == "heston":
+            bump = min(bump, level["sigma"] / 2, sqrt(level["theta"]) / 2)
+        if self.market.model == "localvol":
+            for _ in range(5):
+                try:
+                    for direction in (-1, 1):
+                        underlying = self.market_underlying(
+                            ticker, asof, volatility_shift + direction * bump, vol_floor=floor,
+                            carry_asof=carry_asof,
+                        )
+                        TermSSVISurface(underlying["vol_surface"])
+                except ValueError:
+                    bump /= 2.
+                else:
+                    break
+            else:
+                raise ValueError(f"Vega SSVI indisponible pour {ticker} au {asof} : "
+                                 "aucun choc symétrique admissible sur la surface.")
+        return (price(vol_shift=bump)["price"] - price(vol_shift=-bump)["price"]) * VOL_BUMP / (2 * bump)
 
     def market_underlying(self, ticker, asof, vol_shift=0., *, vol_floor=-float("inf"), carry_asof=None):
         market = self.market
@@ -452,17 +523,18 @@ class HedgePricer:
                 result["delta"] = (up - down) / (2 * spot * SPOT_BUMP)
             result["gamma"] = (up + down - 2 * base["price"]) / (spot * SPOT_BUMP)**2
         if "vega" in required:
-            result["vega"] = (price(vol_shift=VOL_BUMP)["price"] -
-                              price(vol_shift=-VOL_BUMP)["price"]) / 2
+            result["vega"] = self._vega(price, ticker, volatility_asof or asof, volatility_shift,
+                                        carry_asof=carry_asof or asof)
         if "dv01" in required:
             result["dv01"] = (price(rate_shift=RATE_BUMP)["price"] -
                               price(rate_shift=-RATE_BUMP)["price"]) / 2
         return result
 
-    def cashflow_pv(self, amount, asof, payment, *, carry_asof=None):
+    def cashflow_pv(self, amount, asof, payment, *, carry_asof=None, rate_shift=0.):
         carry = carry_asof or asof
         return deterministic_cashflow_pv(
-            amount, yearfrac(asof, payment), r=self.short_rate(carry), yield_curve=self.rate_curve(carry),
+            amount, yearfrac(asof, payment), r=self.short_rate(carry) + rate_shift,
+            yield_curve=[[tenor, rate + rate_shift] for tenor, rate in self.rate_curve(carry)],
             funding_curve=self.funding_curves, funding_spread=self.market.issuer_spread,
         )
 
@@ -485,6 +557,8 @@ class HedgePricer:
         if horizon <= 0:
             intrinsic = spot - contract.strike if contract.kind == "call" else contract.strike - spot
             return {"price": max(0., intrinsic), **dict.fromkeys(required, 0.)}
+        if self.request.vanilla_engine == "bs" and self.market.rate_volatility:
+            raise ValueError("Sélectionner Monte Carlo pour les options de couverture avec des taux Hull–White.")
 
         def price(spot_shift=0., vol_shift=0., rate_shift=0.):
             shifted_spot = spot * (1. + spot_shift)
@@ -517,8 +591,8 @@ class HedgePricer:
             if "gamma" in required:
                 result["gamma"] = (up + down - 2 * result["price"]) / (spot * SPOT_BUMP)**2
         if "vega" in required:
-            # The symmetric repricings are one volatility point on each side.
-            result["vega"] = (price(vol_shift=VOL_BUMP)["price"] - price(vol_shift=-VOL_BUMP)["price"]) / 2
+            result["vega"] = self._vega(price, ticker, volatility_asof or asof, volatility_shift,
+                                        carry_asof=carry_asof or asof)
         if "dv01" in required:
             result["dv01"] = (price(rate_shift=RATE_BUMP)["price"] - price(rate_shift=-RATE_BUMP)["price"]) / 2
         return result
