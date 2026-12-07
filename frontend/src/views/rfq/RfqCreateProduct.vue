@@ -177,7 +177,8 @@
       <div v-if="createBasket[createActiveUnderlyingIdx]" class="mt-3 border-t border-slate-800 pt-3">
         <div class="label">Volatilité · {{ createBasket[createActiveUnderlyingIdx].ticker || 'sous-jacent' }}</div>
         <UnderlyingVolFields :au="createBasket[createActiveUnderlyingIdx]"
-                             :model="advanced.model" :horizon="form.T" :rate="advanced.r" />
+                             :model="advanced.model" :horizon="form.T" :rate="advanced.r"
+                             :basket-size="createBasket.length" />
       </div>
 
       <div v-if="createBasket.length > 1" class="mt-3 overflow-x-auto">

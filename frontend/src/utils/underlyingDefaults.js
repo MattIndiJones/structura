@@ -4,7 +4,7 @@ export function defaultUnderlying(n = 1, ccy = 'EUR') {
     name: `Sous-jacent ${n}`, ticker: '', ccy,
     sigma: 20, q: 2, sigma_fx: 0, rho_sfx: 0, ccyh: 0, fx_mode: '', r_ccy: null, ccyCurveEnabled: false, ccyCurve: [],
     dividendCurveEnabled: false, dividendDecay: 10,
-    v0: 4, kappa: 2, theta: 4, xi: 35, rho_h: -70, rho_rS: 40,
+    v0: 4, kappa: 2, theta: 4, xi: 35, rho_h: -70, rho_rS: 40, vol_corr_share: 100,
     alpha: 20, beta: 50, rho: -30, nu: 40,
     skew: 0, curvature: 0, showQuanto: false,
     asset_class: 'unknown', vol_surface: null, _smileDefaults: true, vol_level_source: 'default',
@@ -13,7 +13,7 @@ export function defaultUnderlying(n = 1, ccy = 'EUR') {
 
 export const PERCENT_MARKET_FIELDS = [
   'sigma', 'q', 'sigma_fx', 'rho_sfx', 'v0', 'theta', 'xi', 'rho_h',
-  'rho_rS', 'alpha', 'beta', 'rho', 'nu', 'skew', 'curvature',
+  'rho_rS', 'vol_corr_share', 'alpha', 'beta', 'rho', 'nu', 'skew', 'curvature',
 ]
 
 // Only follow the reference while the original variance assumptions are untouched.

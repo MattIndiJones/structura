@@ -103,6 +103,10 @@ function underlyingFields(u) {
     if (u.rho_sfx != null) fields.push({ key: 'rho_sfx', label: 'ρ spot/FX', value: pct(u.rho_sfx) })
     if (u.ccyh != null) fields.push({ key: 'ccyh', label: 'Basis FX', value: `${number(u.ccyh)} bp` })
   }
+  if (u.vol_corr_share != null && ['heston', 'sabr', 'lsv'].includes(model)
+      && (props.snapshot.underlyings || []).length > 1) {
+    fields.push({ key: 'vol_corr_share', label: 'Corr. des vols', value: pct(u.vol_corr_share) })
+  }
   if (u.rho_rS != null && props.snapshot.rateModel !== 'deterministic') {
     fields.push({ key: 'rho_rS', label: 'ρ spot/taux', value: pct(u.rho_rS) })
   }

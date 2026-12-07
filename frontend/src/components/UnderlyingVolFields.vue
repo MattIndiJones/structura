@@ -52,6 +52,13 @@
               <SensitiveValue mode="input"><input v-model.number="au.nu" @change="markModelManual" type="number" step="1" class="input" /></SensitiveValue></div>
           </template>
 
+          <!-- Correlation between the vols of a basket (Heston/LSV variance, SABR alpha) -->
+          <div v-if="basketSize > 1 && ['heston', 'lsv', 'sabr'].includes(model)">
+            <label class="label">Corr. des vols (% corr. spots)
+              <HelpTip text="Part de la corrélation des spots reprise par la vol de ce sous-jacent : deux vols sont corrélées à √(a × b) × la corrélation de leurs spots. 100 % : les vols bougent comme les spots. 0 % : vols indépendantes, le panier se décorrèle d'autant plus que la vol de vol est forte. Sans effet sur un sous-jacent seul." /></label>
+            <SensitiveValue mode="input"><input v-model.number="au.vol_corr_share" type="number" step="5" min="0" max="100" class="input" /></SensitiveValue>
+          </div>
+
           <!-- Dupire local vol params (also the calibration target for LSV) -->
           <template v-if="!au.vol_surface && (model === 'localvol' || model === 'lsv')">
             <div>
@@ -93,12 +100,13 @@ import SensitiveValue from './SensitiveValue.vue'
 import HelpTip from './HelpTip.vue'
 import MarketDataProvenance from './MarketDataProvenance.vue'
 
-const { au, model, horizon, rateModel, rate } = defineProps({
+const { au, model, horizon, rateModel, rate, basketSize } = defineProps({
   au: { type: Object, required: true },
   model: { type: String, required: true },
   horizon: { type: Number, required: true },
   rateModel: { type: String, default: 'deterministic' },
   rate: { type: Number, default: 3 },
+  basketSize: { type: Number, default: 1 },
 })
 
 function markModelManual() {

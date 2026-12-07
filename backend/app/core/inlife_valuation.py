@@ -184,6 +184,8 @@ def _engine_underlyings(market: dict, underlyings_json: list) -> list[dict]:
             "v0": g("v0", 0.04), "kappa": u.get("kappa") or 2.0,
             "theta": g("theta", 0.04), "xi": g("xi", 0.35),
             "rho_h": g("rho_h", -0.70), "rho_rS": g("rho_rS", 0.40),
+            # Booked before 07/12/2026: the vol legs move like the spots.
+            "vol_corr_share": g("vol_corr_share", 1.0),
             "alpha": g("alpha", 0.20), "beta": g("beta", 0.50),
             "rho": g("rho", -0.30), "nu": g("nu", 0.40),
             "skew": g("skew", -0.10), "curvature": g("curvature", 0.05),

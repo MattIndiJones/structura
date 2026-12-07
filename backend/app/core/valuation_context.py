@@ -301,8 +301,8 @@ def run_valuation(script, context: ValuationContext | dict, *,
 
 _PCT_FIELDS = {
     "sigma", "q", "dividend_decay", "sigma_fx", "rho_sfx", "v0",
-    "theta", "xi", "rho_h", "rho_rS", "alpha", "beta", "rho", "nu",
-    "skew", "curvature", "r_ccy",
+    "theta", "xi", "rho_h", "rho_rS", "vol_corr_share", "alpha", "beta",
+    "rho", "nu", "skew", "curvature", "r_ccy",
 }
 
 

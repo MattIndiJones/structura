@@ -882,10 +882,11 @@ def _heston_reference_loop(ts, n, N, dt, sq_dt, underlyings, r_eff, L, Z, Zv):
         V = np.array([u.get("v0", 0.04) for u in underlyings], dtype=np.float64)
         for step in range(ts):
             cZ = L @ Z[step, :, path]
+            cV = L @ Zv[step, :, path]  # the variance legs move with the spots
             for i, u in enumerate(underlyings):
                 rh, kap, th, xi = u.get("rho_h", -0.70), u.get("kappa", 2.0), u.get("theta", 0.04), u.get("xi", 0.35)
                 rhop = math.sqrt(max(0.0, 1.0 - rh * rh))
-                z_perp_var = Zv[step, i, path]
+                z_perp_var = cV[i]
                 zv = rh * cZ[i] + rhop * z_perp_var
                 V_old = float(V[i])
                 V_next = _heston_qe_scalar(V_old, kap, th, xi, dt, zv)
@@ -928,7 +929,7 @@ def _sabr_reference_loop(ts, n, N, dt, sq_dt, underlyings, r_eff, L, Z, Za):
         alpha = np.array([u.get("alpha", 0.20) for u in underlyings], dtype=np.float64)
         for step in range(ts):
             cZ = L @ Z[step, :, path]
-            za_raw = Za[step, :, path]
+            za_raw = L @ Za[step, :, path]  # the vol legs move with the spots
             for i, u in enumerate(underlyings):
                 rho_s, nu, beta = u.get("rho", -0.30), u.get("nu", 0.40), u.get("beta", 0.50)
                 z_S = cZ[i]

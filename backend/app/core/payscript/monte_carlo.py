@@ -175,6 +175,9 @@ def run_mc(script: CompiledScript,
 
     corr_repair: dict = {}
     L = cholesky(corr, n, repair_report=corr_repair)
+    # Stochastic-vol legs are correlated by the asset correlation itself; L may
+    # later become the rate-coupled block, whose rows are no longer unit.
+    vol_factor = L
 
     use_heston = model == "heston"
     use_lv     = model == "localvol"
@@ -405,12 +408,13 @@ def run_mc(script: CompiledScript,
     elif use_heston:
         S_base = _simulate_heston(ts, n, N_pairs, dt, sq_dt, underlyings,
                                    r_eff, L, Z, Zv, _sim_spot_mult, vol_add, r_path_base, Z_r,
-                                   vol_out=vol_base)
+                                   vol_out=vol_base, vol_factor=vol_factor)
     elif use_lsv:
         lv_grids, nK, lkm, lkx = lv_data
         S_base = _simulate_lsv(ts, n, N_pairs, dt, sq_dt, underlyings,
                                 r_eff, L, Z, Zv, lv_grids, nK, lkm, lkx, _sim_spot_mult, vol_add,
-                                r_path_base, Z_r, vol_out=vol_base, leverage_grids=lsv_leverage, local_vol_anchor=local_vol_anchor)
+                                r_path_base, Z_r, vol_out=vol_base, leverage_grids=lsv_leverage, local_vol_anchor=local_vol_anchor,
+                                vol_factor=vol_factor)
     elif use_lv:
         lv_grids, nK, lkm, lkx = lv_data
         S_base = _simulate_lv(ts, n, N_pairs, dt, sq_dt, underlyings,
@@ -419,7 +423,7 @@ def run_mc(script: CompiledScript,
     elif use_sabr:
         S_base = _simulate_sabr(ts, n, N_pairs, dt, sq_dt, underlyings,
                                  r_eff, L, Z, Za, _sim_spot_mult, vol_add, r_path_base, Z_r,
-                                 vol_out=vol_base)
+                                 vol_out=vol_base, vol_factor=vol_factor)
     else:
         S_base = _simulate_gbm(ts, n, N_pairs, dt, sq_dt, underlyings,
                                 r_eff, L, Z, _sim_spot_mult, vol_add, r_path_base, Z_r,
@@ -529,11 +533,12 @@ def run_mc(script: CompiledScript,
         if use_heston:
             S_anti = _simulate_heston(ts, n, N_pairs, dt, sq_dt, underlyings,
                                        r_eff, L, Z, Zv, _sim_spot_mult, vol_add, r_path_anti, Z_r_anti,
-                                       vol_out=vol_anti)
+                                       vol_out=vol_anti, vol_factor=vol_factor)
         elif use_lsv:
             S_anti = _simulate_lsv(ts, n, N_pairs, dt, sq_dt, underlyings,
                                     r_eff, L, Z, Zv, lv_grids, nK, lkm, lkx, _sim_spot_mult, vol_add,
-                                    r_path_anti, Z_r_anti, vol_out=vol_anti, leverage_grids=lsv_leverage, local_vol_anchor=local_vol_anchor)
+                                    r_path_anti, Z_r_anti, vol_out=vol_anti, leverage_grids=lsv_leverage, local_vol_anchor=local_vol_anchor,
+                                    vol_factor=vol_factor)
         elif use_lv:
             S_anti = _simulate_lv(ts, n, N_pairs, dt, sq_dt, underlyings,
                                    r_eff, L, Z, lv_grids, nK, lkm, lkx, _sim_spot_mult, vol_add,
@@ -541,7 +546,7 @@ def run_mc(script: CompiledScript,
         elif use_sabr:
             S_anti = _simulate_sabr(ts, n, N_pairs, dt, sq_dt, underlyings,
                                      r_eff, L, Z, Za, _sim_spot_mult, vol_add, r_path_anti, Z_r_anti,
-                                     vol_out=vol_anti)
+                                     vol_out=vol_anti, vol_factor=vol_factor)
         else:
             S_anti = _simulate_gbm(ts, n, N_pairs, dt, sq_dt, underlyings,
                                     r_eff, L, Z, _sim_spot_mult, vol_add, r_path_anti, Z_r_anti,

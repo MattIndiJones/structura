@@ -567,6 +567,22 @@ describe('le préremplissage depuis un AO garde ses dates', () => {
     expect(body.underlyings[0].theta).toBeCloseTo(0.08)
     expect(body.underlyings[0].xi).toBeCloseTo(0.45)
     expect(body.underlyings[0].rho_h).toBeCloseTo(-0.7)
+    // Saved before the vol correlation existed: the vols move like the spots.
+    expect(body.underlyings[0].vol_corr_share).toBe(1)
+  })
+
+  it('transmet la corrélation des vols saisie et la retrouve à la réouverture', async () => {
+    const store = await storeRenseigne()
+    await store.loadFromRfq({
+      ...AO,
+      params: {
+        ...AO.params,
+        underlyings: [{ name: 'LVMH', ticker: 'MC.PA', ccy: 'EUR', sigma: 0.3, q: 0.02, vol_corr_share: 0.6 }],
+      },
+    })
+    expect(store.underlyings[0].vol_corr_share).toBe(60)
+    store.underlyings[0].vol_corr_share = 35
+    expect(store.pricingBody().underlyings[0].vol_corr_share).toBeCloseTo(0.35)
   })
 })
 

@@ -26,6 +26,16 @@ describe('panier RFQ multi-sous-jacents', () => {
     expect(saved.rho_h).toBeCloseTo(-0.7)
   })
 
+  it('garde la corrélation des vols, 100 % quand le panier enregistré ne la porte pas', () => {
+    const [old, entered] = rfqBasketFromParams([
+      { ticker: 'BNPP.PA', sigma: 0.28 },
+      { ticker: 'GLE.PA', sigma: 0.35, vol_corr_share: 0.5 },
+    ])
+    expect(old.vol_corr_share).toBe(100)
+    expect(entered.vol_corr_share).toBe(50)
+    expect(rfqUnderlyingToParams(entered).vol_corr_share).toBeCloseTo(0.5)
+  })
+
   it('conserve chaque identité et chaque hypothèse propre au titre', () => {
     const rows = rfqBasketFromParams([
       { name: 'LVMH', ticker: 'MC.PA', ccy: 'EUR', sigma: 0.21, q: 0.018 },

@@ -119,7 +119,8 @@
         <div v-if="detailBasket[detailActiveUnderlyingIdx]" class="mt-3 border-t border-slate-800 pt-3">
           <div class="label">Volatilité · {{ detailBasket[detailActiveUnderlyingIdx].ticker || 'sous-jacent' }}</div>
           <UnderlyingVolFields :au="detailBasket[detailActiveUnderlyingIdx]"
-                               :model="detailAdvanced.model" :horizon="detailHorizon" :rate="detailAdvanced.r" />
+                               :model="detailAdvanced.model" :horizon="detailHorizon" :rate="detailAdvanced.r"
+                               :basket-size="detailBasket.length" />
         </div>
 
         <div v-if="detailBasket.length > 1" class="mt-3 overflow-x-auto border-t border-slate-800 pt-3">

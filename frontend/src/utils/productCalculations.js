@@ -76,6 +76,8 @@ function snapshotRows(snapshot = {}) {
         activeFields.has(field) && !(underlying.vol_surface && ['local_vol','lsv'].includes(model) && ['skew','curvature'].includes(field)))
     }
     addRow(rows, `ul:${index}:rho_rS`, group, 'Corrélation taux/sous-jacent', underlying.rho_rS ?? 0, 'percent', !!stochasticRates)
+    addRow(rows, `ul:${index}:vol_corr_share`, group, 'Corrélation des vols (part des spots)', underlying.vol_corr_share ?? 100,
+      'percent', ['heston', 'sabr', 'lsv'].includes(model) && (snapshot.underlyings || []).length > 1)
     const surface = underlying.vol_surface
     if (surface) {
       const active = ['local_vol', 'localvol', 'lsv'].includes(model)

@@ -55,6 +55,11 @@ def validate_model(model: str, underlyings) -> None:
             _check(0.0 <= u.get("beta", 1.0) <= 1.0, "beta", u.get("beta"), "dans [0, 1]")
             _check(abs(u.get("rho", 0.0)) <= 1.0, "rho", u.get("rho"), "dans [-1, 1]")
             _check(u.get("nu", 0.40) >= 0, "nu", u.get("nu"), ">= 0")
+        if model in ("heston", "lsv", "sabr"):
+            share = u.get("vol_corr_share", 1.0)
+            _check(isinstance(share, (int, float)) and not isinstance(share, bool)
+                   and math.isfinite(share) and 0.0 <= share <= 1.0,
+                   "vol_corr_share", share, "dans [0, 1] (part de la corrélation des spots)")
 
 
 def cholesky(corr: list[list[float]], n: int,
@@ -99,6 +104,44 @@ def cholesky(corr: list[list[float]], n: int,
                                             for row in C_fixed]
         C = C_fixed
     return np.linalg.cholesky(C)
+
+
+def _correlated_vol_shocks(raw: np.ndarray, factor: np.ndarray) -> np.ndarray:
+    """One step of stochastic-vol shocks, shape (n, N), correlated across assets like the spots.
+
+    Each asset's vol Brownian is rho * (its own spot driver) + sqrt(1 - rho^2) * (this leg).
+    Drawn independently per asset, that leg left two vols correlated at rho_i * rho_j * corr
+    only — 0.41 for French banks at 0.84 with rho_h -0.7. The vols dispersed and the basket
+    decorrelated: on a BNP / GLE / ACA worst-of in LSV, the 3-year worst-of put priced like a
+    Dupire basket at 0.81 (xi 35 %) and 0.63 (xi 100 %) instead of the 0.84 entered
+    (measurements of 07/12/2026). Correlated through the asset factor, two vols move at corr
+    when their rho match, the spot correlation is untouched and the joint matrix stays
+    positive by construction.
+
+    `factor` must carry a correlation, with unit rows: with a live rate factor the spot block
+    is chol(R - a a'), whose rows are shorter, so the engine passes chol(R), scaled by each
+    asset's `vol_corr_share` (vol_leg_factor). A single asset keeps its leg as drawn, bit
+    for bit."""
+    return raw if raw.shape[0] == 1 else factor @ raw
+
+
+def vol_leg_factor(spot_factor: np.ndarray, underlyings) -> np.ndarray:
+    """Factor of the assets' independent vol legs, from the spot factor and each
+    asset's `vol_corr_share` λ in [0, 1].
+
+    Two legs are correlated at sqrt(λ_i λ_j) ρ_ij, so two vols with the same rho
+    move at λ ρ_ij when both carry λ. The matrix D C D + (I − D²), D = diag(√λ),
+    is a correlation matrix and stays positive semidefinite for any λ in [0, 1].
+    Every λ at 1, the default, reuses the spot factor itself; every λ at 0 gives
+    the identity, the independent legs drawn before 07/12/2026. A desk sets it
+    below 1 to stress a basket whose vols disperse more than its spots."""
+    shares = np.array([float(u.get("vol_corr_share", 1.0)) for u in underlyings])
+    if len(shares) == 1 or np.all(shares == 1.0):
+        return spot_factor
+    scale = np.sqrt(shares)
+    legs = np.outer(scale, scale) * (spot_factor @ spot_factor.T)
+    np.fill_diagonal(legs, 1.0)
+    return cholesky(legs.tolist(), len(shares))
 
 
 # ── SABR vol ────────────────────────────────────────────────────────
@@ -274,7 +317,8 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
                      underlyings, r_eff: float, L: np.ndarray,
                      Z: np.ndarray, Zv: np.ndarray,
                      spot_mult=None, vol_add=None, r_path=None, Z_r=None,
-                     vol_out=None, *, factor_init=None, factor_out=None) -> np.ndarray:
+                     vol_out=None, *, factor_init=None, factor_out=None,
+                     vol_factor=None) -> np.ndarray:
     """Vectorized Heston QE simulation (Andersen 2007) — step-major, every
     path advanced together per step via numpy array ops (same structure as
     _simulate_lv/_simulate_lsv), using _heston_qe_vectorized for the QE draw
@@ -295,12 +339,16 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
     asset's inter-asset-correlated Brownian) before it feeds into both the
     variance process (zv) and the spot's own perp component (z_S_perp) — the
     rate shock therefore propagates into variance too via that shared factor,
-    same ordering as the simpler models."""
+    same ordering as the simpler models.
+
+    Zv: (ts, n, N) independent draws; each step is correlated across assets
+    by `vol_factor` (default L) — see _correlated_vol_shocks."""
     if n > 1:
         Z_flat = Z.reshape(ts, n, N).transpose(1, 0, 2).reshape(n, ts * N)
         Zc = (L @ Z_flat).reshape(n, ts, N).transpose(1, 0, 2)
     else:
         Zc = Z if L[0, 0] == 1.0 else L[0, 0] * Z
+    vol_factor = vol_leg_factor(L if vol_factor is None else vol_factor, underlyings)
 
     S = np.ones((ts + 1, n, N), dtype=np.float64)
     if spot_mult is not None:
@@ -318,6 +366,7 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
         dt = float(lengths[step])
         sq_dt = math.sqrt(dt)
         r_term = r_eff if r_path is None else r_path[step]
+        var_shocks = _correlated_vol_shocks(Zv[step], vol_factor)
         for i, u in enumerate(underlyings):
             rh  = u.get("rho_h", -0.70)
             kap = u.get("kappa", 2.0)
@@ -329,7 +378,7 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
             cz_i = _blend_rate_factor(Zc[step, i, :], Z_r[step], u.get("rho_rS", 0.0)) if Z_r is not None else Zc[step, i, :]
 
             # Variance BM: correlated with spot via rho_h
-            z_perp_var = Zv[step, i, :]             # independent component
+            z_perp_var = var_shocks[i]              # independent of the spots, not of the other variances
             zv = rh * cz_i + rhop * z_perp_var      # full variance Brownian W_V
 
             V_old  = V[i]
@@ -383,7 +432,8 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
                    underlyings, r_eff: float, L: np.ndarray,
                    Z: np.ndarray, Za: np.ndarray,
                    spot_mult=None, vol_add=None, r_path=None, Z_r=None,
-                   vol_out=None, *, factor_init=None, factor_out=None) -> np.ndarray:
+                   vol_out=None, *, factor_init=None, factor_out=None,
+                   vol_factor=None) -> np.ndarray:
     """Vectorized SABR SDE simulation (Euler-Maruyama) — step-major, every
     path advanced together per step via numpy array ops, same structure as
     _simulate_heston above. Formulas UNCHANGED from the original per-path
@@ -393,7 +443,8 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
     test_sabr_vectorized_matches_reference_loop for the correctness guards.
 
     dF = α*F^β*dW,  dα = ν*α*dZ,  corr(dW,dZ)=ρ per underlying.
-    Za: (ts, n, N) independent noise for vol Brownians.
+    Za: (ts, n, N) independent draws for the vol Brownians, correlated across
+    assets at each step by `vol_factor` (default L) — see _correlated_vol_shocks.
     r_path/Z_r: see _simulate_gbm — rho_rS blend applied to cZ[i] before it
     feeds into both the spot driver z_S and the vol-of-vol correlation z_a.
     """
@@ -402,6 +453,7 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
         Zc = (L @ Z_flat).reshape(n, ts, N).transpose(1, 0, 2)
     else:
         Zc = Z if L[0, 0] == 1.0 else L[0, 0] * Z
+    vol_factor = vol_leg_factor(L if vol_factor is None else vol_factor, underlyings)
 
     S = np.ones((ts + 1, n, N), dtype=np.float64)
     if spot_mult is not None:
@@ -419,6 +471,7 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
         dt = float(lengths[step])
         sq_dt = math.sqrt(dt)
         r_term = r_eff if r_path is None else r_path[step]
+        vol_shocks = _correlated_vol_shocks(Za[step], vol_factor)
         for i, u in enumerate(underlyings):
             rho_s = u.get("rho", -0.30)         # SABR rho (spot–vol corr)
             nu    = u.get("nu", 0.40)
@@ -426,7 +479,7 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
 
             z_S = _blend_rate_factor(Zc[step, i, :], Z_r[step], u.get("rho_rS", 0.0)) if Z_r is not None else Zc[step, i, :]
             # Vol Brownian correlated with spot via SABR rho
-            za_raw = Za[step, i, :]
+            za_raw = vol_shocks[i]
             z_a = rho_s * z_S + math.sqrt(max(0.0, 1.0 - rho_s**2)) * za_raw
 
             # Lognormal SDE for stochastic vol α
@@ -567,7 +620,8 @@ def _simulate_lsv(ts: int, n: int, N: int, dt: float, sq_dt: float,
                    underlyings, r_eff: float, L: np.ndarray, Z: np.ndarray, Zv: np.ndarray,
                    lv_grids, nK: int, logKmin: float, logKmax: float,
                    spot_mult=None, vol_add=None, r_path=None, Z_r=None,
-                   vol_out=None, *, leverage_grids=None, factor_init=None, factor_out=None, local_vol_anchor=None) -> np.ndarray:
+                   vol_out=None, *, leverage_grids=None, factor_init=None, factor_out=None, local_vol_anchor=None,
+                   vol_factor=None) -> np.ndarray:
     """Local-Stochastic Vol (Guyon & Henry-Labordère) — a stochastic variance
     process (the same Heston QE dynamics as _simulate_heston, but vectorized
     via _heston_qe_vectorized) whose effect on the spot is rescaled at every
@@ -614,6 +668,8 @@ def _simulate_lsv(ts: int, n: int, N: int, dt: float, sq_dt: float,
     else:
         Zc = Z if L[0, 0] == 1.0 else L[0, 0] * Z
 
+    vol_factor = vol_leg_factor(L if vol_factor is None else vol_factor, underlyings)
+
     S = np.ones((ts+1, n, N), dtype=np.float64)
     if spot_mult is not None:
         S[0] = _seed_spot(spot_mult)
@@ -637,6 +693,7 @@ def _simulate_lsv(ts: int, n: int, N: int, dt: float, sq_dt: float,
         dt = float(lengths[step])
         sq_dt = math.sqrt(dt)
         r_term = r_eff if r_path is None else r_path[step]
+        var_shocks = _correlated_vol_shocks(Zv[step], vol_factor)
         for i, u in enumerate(underlyings):
             kappa = u.get("kappa", 2.0)
             theta = u.get("theta", 0.04)
@@ -645,9 +702,10 @@ def _simulate_lsv(ts: int, n: int, N: int, dt: float, sq_dt: float,
             rhop  = math.sqrt(max(0.0, 1.0 - rho_h*rho_h))
             c_fx = heston_variance_shift(u)
 
-            # Variance Brownian, correlated with the spot driver via rho_h —
-            # same construction as _simulate_heston's zv.
-            zv_i = rho_h * Zc[step, i, :] + rhop * Zv[step, i, :]
+            # Variance Brownian, correlated with the spot driver via rho_h and
+            # with the other variances like the spots — same construction as
+            # _simulate_heston's zv, see _correlated_vol_shocks.
+            zv_i = rho_h * Zc[step, i, :] + rhop * var_shocks[i]
             V_old = V[i]
             V_next = _heston_qe_vectorized(
                 V_old, kappa, heston_effective_theta(theta, kappa, c_fx, V_old), xi, dt, zv_i)

@@ -139,6 +139,12 @@ class UnderlyingParams(BaseModel):
     xi: float = 0.35
     rho_h: float = Field(default=-0.70, ge=-1.0, le=1.0)
     rho_rS: float = Field(default=0.0, ge=-1.0, le=1.0)
+    # Share of the spot correlation carried by this asset's stochastic-vol leg
+    # (Heston/LSV variance, SABR alpha): two legs correlate at sqrt(s_i s_j) rho_ij,
+    # see payscript.diffusion.vol_leg_factor. 1 moves two vols like their spots,
+    # 0 is the independent leg used before 07/12/2026. Left out of the payload at 1.
+    vol_corr_share: float = Field(default=1.0, ge=0.0, le=1.0,
+                                  exclude_if=lambda value: value == 1.0)
     # SABR
     alpha: float = 0.20
     beta: float = Field(default=0.50, ge=0.0, le=1.0)

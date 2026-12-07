@@ -250,7 +250,8 @@
         <UnderlyingVolFields :au="au" :model="store.globalParams.model"
                              :horizon="store.globalParams.T"
                              :rate="store.globalParams.r"
-                             :rate-model="store.globalParams.rateModel" />
+                             :rate-model="store.globalParams.rateModel"
+                             :basket-size="store.underlyings.length" />
 
         <!-- Quanto / CCY -->
         <button class="text-xs text-slate-500 hover:text-blue-400 transition-colors mt-1"

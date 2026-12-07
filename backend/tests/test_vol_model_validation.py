@@ -108,6 +108,9 @@ def test_multi_asset_marginals_use_same_dynamics_as_correlated_mono(model):
     rng=np.random.default_rng(71)
     z=rng.standard_normal((ts,n,paths)); zv=rng.standard_normal(z.shape)
     correlated=np.einsum('ij,tjp->tip',chol,z)
+    # The vol legs move with the spots (07/12/2026): the mono replica receives
+    # the asset's correlated vol shock, as it receives its correlated spot shock.
+    correlated_vol=np.einsum('ij,tjp->tip',chol,zv)
     rates=engine._build_rate_term([],ts,dt,.03,0.)
     grid=engine._build_lv_grid(params,rates,ts,dt)
     def simulate(p,zz,vv,ll,gg,initial):
@@ -126,6 +129,6 @@ def test_multi_asset_marginals_use_same_dynamics_as_correlated_mono(model):
     multi=simulate(params,z,zv,chol,grid,initial)
     for i in range(n):
         mono_grid=([grid[0][i]],*grid[1:])
-        mono=simulate([params[i]],correlated[:,i:i+1],zv[:,i:i+1],np.eye(1),
+        mono=simulate([params[i]],correlated[:,i:i+1],correlated_vol[:,i:i+1],np.eye(1),
                        mono_grid,initial[i:i+1])
         np.testing.assert_allclose(multi[:,i],mono[:,0],atol=2e-14,rtol=2e-14)

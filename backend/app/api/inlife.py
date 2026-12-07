@@ -148,6 +148,7 @@ def _snapshot_underlying(u: UnderlyingParams) -> dict:
            if u.fx_mode else {}),
         "v0": u.v0 * 100, "kappa": u.kappa, "theta": u.theta * 100, "xi": u.xi * 100,
         "rho_h": u.rho_h * 100, "rho_rS": u.rho_rS * 100,
+        "vol_corr_share": u.vol_corr_share * 100,
         "alpha": u.alpha * 100, "beta": u.beta * 100,
         "rho": u.rho * 100, "nu": u.nu * 100,
         "skew": u.skew * 100, "curvature": u.curvature * 100,

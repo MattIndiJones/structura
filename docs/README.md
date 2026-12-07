@@ -1,5 +1,14 @@
 # Notes du projet Structura
 
+[Paniers en vol stochastique : variances corrélées comme les spots — 07/12](projects/pricing/CORRELATION_VOLS_PANIER_2026-12-07.md)
+— En Heston, SABR et LSV, les chocs de vol étaient tirés indépendamment par titre : un worst-of de
+banques se décorrélait (put à 3 ans pricé comme un panier Dupire à 0,63 au lieu de 0,84 en LSV
+ξ 100 %). Les jambes de vol passent désormais par le facteur de corrélation des actifs ; un titre
+seul est inchangé au bit près. Rappel aussi des constats Dupire / GBM / LSV et grille 52 contre 208
+pas de la même campagne. La part de la corrélation des spots reprise par les vols se règle par
+titre (« Corr. des vols », 100 % par défaut, 0 % = ancien comportement) dans le Pricer, la RFQ et
+la revalorisation des deals, en Vue comme en React. *Fait.*
+
 [Backtest de couverture](projects/studies/BACKTEST_COUVERTURE.md)
 — Prix de lancement, rejeu des couvertures delta et vega, book netté des émissions (delta et
 vega nets par sous-jacent, VaR, drawdown, chocs de fin de mois, carte des barrières), cache et

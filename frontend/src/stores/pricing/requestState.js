@@ -141,6 +141,8 @@ export function installRequestState(s) {
       xi: u.xi / 100,
       rho_h: u.rho_h / 100,
       rho_rS: u.rho_rS / 100,
+      // Absent from products saved before 07/12/2026: their vols then move like their spots.
+      vol_corr_share: (u.vol_corr_share ?? 100) / 100,
       alpha: u.alpha / 100,
       beta: u.beta / 100,
       rho: u.rho / 100,
