@@ -10,6 +10,7 @@ from jwt import PyJWTError as JWTError
 from pydantic import BaseModel, ConfigDict
 
 from .config import current_config
+from ..core.published_access import from_local_workstation
 
 
 class DevelopmentTarget(BaseModel):
@@ -49,7 +50,7 @@ def add_portal_cors(app, config):
 def require_access(request: Request, config):
     if not enabled(config):
         raise HTTPException(404, "Accès développeur désactivé.")
-    if not request.client or request.client.host not in {"127.0.0.1", "::1", "testclient"}:
+    if not from_local_workstation(request, allow_testclient=True):
         raise HTTPException(403, "Accès développeur limité au poste local.")
     origin = request.headers.get("origin")
     if origin and origin not in origins(config):

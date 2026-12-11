@@ -295,11 +295,11 @@ def get_current_simulation_admin(current: Annotated[User, Depends(get_current_us
 
 
 @router.get("/options", responses=returns(LoginOptions))
-def login_options():
+def login_options(request: Request):
     from ..hybrid.admin_workbench import options
     return {"registration_enabled": not current_config() and os.environ.get("STRUCTURA_BOOTSTRAP_PROFILE") == "simulation"
             and os.environ.get("STRUCTURA_WORKSHOP_CHILD") == "1"
-            and os.environ.get("STRUCTURA_ALLOW_REGISTRATION", "").lower() in {"1", "true", "yes"}, **options()}
+            and os.environ.get("STRUCTURA_ALLOW_REGISTRATION", "").lower() in {"1", "true", "yes"}, **options(request)}
 
 
 @router.get("/identity")
@@ -402,14 +402,14 @@ def development_session(body: DevelopmentTicket,
 
 
 @router.get("/me", responses=returns(CurrentUser))
-def me(current: Annotated[User, Depends(get_current_user)], token: Annotated[str, Depends(_oauth2)]):
+def me(request: Request, current: Annotated[User, Depends(get_current_user)], token: Annotated[str, Depends(_oauth2)]):
     from ..runtime import consultation_mode, business_today
     from ..hybrid.development import enabled
     config = current_config()
     origin = unverified_claims(token).get("developer_origin") if config else None
     from ..hybrid.admin_workbench import options
     return {
-        **options(),
+        **options(request),
         "id": current.id,
         "username": current.username,
         "email": current.email,

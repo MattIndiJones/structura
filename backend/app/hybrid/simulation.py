@@ -16,6 +16,7 @@ from jwt import PyJWTError as JWTError
 
 from .config import current_config
 from .control_services import owned_stop
+from ..core.published_access import from_local_workstation
 from .development import enabled
 
 
@@ -75,7 +76,7 @@ def create_app(config=None):
             raise HTTPException(404, "Simulation de développement désactivée.")
         authorization = request.headers.get("Authorization", "")
         try:
-            if not request.client or request.client.host not in {"127.0.0.1", "::1", "testclient"} or not authorization.startswith("Bearer "):
+            if not from_local_workstation(request, allow_testclient=True) or not authorization.startswith("Bearer "):
                 raise ValueError("Caller")
             payload = jwt.decode(authorization[7:], trust["public_key"], algorithms=["RS256"],
                 audience=str(config.installation_id), issuer=trust["installation_id"],

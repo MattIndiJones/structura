@@ -1,5 +1,17 @@
 # Notes du projet Structura
 
+[Publier Structura par un tunnel Cloudflare — 07/12](projects/platform/PUBLICATION_CLOUDFLARE_2026-12-07.md)
+— Pour présenter depuis un autre PC, ce PC restant le serveur. Le front appelle l'origine de la
+page quand elle est publiée (Vue et React). Les accès réservés au poste local (Admin sans mot de
+passe, tickets développeur, simulation) refusent toute requête relayée par Cloudflare. Mot de passe
+Admin choisi par script et audité, lanceur `cloudflared` qui refuse une version non protégée.
+Parcours vérifié derrière un proxy imitant Cloudflare ; `cloudflared` installé. Le 10/12 :
+tunnel `structura-pc-bureau`, adresses et Access configurés, jeton et mots de passe Admin posés
+par des `.bat`, service `cloudflared` parasite retiré. Mode d'emploi pour servir depuis un autre PC
+(non essayé). *Reste* : essai réel en 4G, plan B, commit ; démo prospects sur instance fictive
+isolée. Point de reprise :
+[REPRISE_PUBLICATION_2026-12-07.md](handoffs/REPRISE_PUBLICATION_2026-12-07.md).
+
 [Paniers en vol stochastique : variances corrélées comme les spots — 07/12](projects/pricing/CORRELATION_VOLS_PANIER_2026-12-07.md)
 — En Heston, SABR et LSV, les chocs de vol étaient tirés indépendamment par titre : un worst-of de
 banques se décorrélait (put à 3 ans pricé comme un panier Dupire à 0,63 au lieu de 0,84 en LSV
@@ -1195,6 +1207,7 @@ du 22/09 les prolongent. Ils ne signifient pas qu'aucune recette n'a eu lieu dep
 | `REPRISE_2026-07-27.md` | 27/07 | Deals de démo, exposition, VaR/ES, calcul parallèle | Historique | Écran VaR à tester en réel, méthodologie à challenger, calibration paramétrique recalculée à chaque étude ; bornes du formulaire ajoutées depuis (vérifié) |
 | `REPRISE_2026-07-30.md` | 30/07 | Audits RFQ, défauts de booking | Historique | Arbitrage du ténor du Pricer, mineurs RFQ, module Réinvestissement non reconfirmé ; nettoyage des deals sans objet, la base ne contient que des tests |
 | `REPRISE_2026-08-27.md` | 26-27/08 | Appels d'offres, conventions de dates, cours nus, dividendes, funding, note Marex | Historique | Champ repo et agrégation du spread au book (vérifié absents) ; deux conventions de maturité RFQ et Deal ; liste « À vérifier ». Fait depuis : calibration datée (`load_hist_vol(asof=…)`) |
+| `REPRISE_PUBLICATION_2026-12-07.md` | 07/12 | Présenter Structura à distance par un tunnel Cloudflare : options écartées, code et vérifications, état des deux dépôts | En cours, non commité ; Cloudflare, jeton et mots de passe faits le 10/12 | Mise en veille (Philippe), Windows Update, essai réel en 4G, plan B, commit ; mode d'emploi « autre PC serveur », non essayé ; plus tard, démo prospects sur instance fictive |
 
 ### `archive/`
 

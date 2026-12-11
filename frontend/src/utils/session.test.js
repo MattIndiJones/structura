@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apiFetch } from './api.js'
-import { saveSession, clearSession, sessionToken } from './session.js'
+import { saveSession, clearSession, sessionToken, installationUrl, servedLocally } from './session.js'
 import { destinationForContext } from './contextSwitch.js'
 const bnp = { installation_id:'bnp', kind:'organization', url:'http://127.0.0.1:8101' }
 const leonteq = { installation_id:'leonteq', kind:'organization', url:'http://127.0.0.1:8105' }
@@ -39,6 +39,29 @@ describe('sessions par onglet et installation', () => {
     expect(request.mock.calls[0][1].signal.aborted).toBe(true)
     resolve({ ok:true })
     await expect(pending).rejects.toMatchObject({ name:'AbortError' })
+  })
+})
+
+describe('page publiée par le tunnel Cloudflare', () => {
+  it('reste épinglée sur 127.0.0.1 quand la page vient de ce PC', () => {
+    for (const hostname of ['127.0.0.1', 'localhost', '[::1]']) {
+      vi.stubGlobal('location', { hostname })
+      expect(servedLocally()).toBe(true)
+      expect(installationUrl(bnp)).toBe('http://127.0.0.1:8101')
+    }
+  })
+  it('appelle sa propre origine depuis une adresse publique, jamais le 127.0.0.1 du poste distant', async () => {
+    vi.stubGlobal('location', { hostname:'structura.tpadvisoryservices.com' })
+    saveSession('admin-token', { installation_id:'admin', kind:'platform', url:'http://127.0.0.1:8000' })
+    const request = vi.fn(async () => ({ ok:true }))
+    vi.stubGlobal('fetch', request)
+    await apiFetch('/api/deals')
+    expect(request.mock.calls[0][0]).toBe('/api/deals')
+    expect(request.mock.calls[0][1].headers.Authorization).toBe('Bearer admin-token')
+  })
+  it('garde le contrôle de forme de l’adresse annoncée', () => {
+    vi.stubGlobal('location', { hostname:'structura.tpadvisoryservices.com' })
+    expect(() => installationUrl({ url:'https://evil.test' })).toThrow('Adresse d’installation invalide.')
   })
 })
 

@@ -9,6 +9,7 @@ from sqlmodel import SQLModel, Field
 from sqlalchemy import text
 
 from .config import credentials, read_config
+from ..core.published_access import from_local_workstation, proxied
 from ..db.migrations import BOOKKEEPING_TABLES
 
 
@@ -59,12 +60,15 @@ def config():
     return result
 
 
-def options():
+def options(request: Request | None = None):
+    # A page published through the tunnel offers neither the password-less
+    # Admin entry nor the organizations portal: both exist only on this PC.
     installation = config()
-    return {"admin_workbench": bool(installation), "development_admin_enabled": bool(installation
+    local = installation and not proxied(request)
+    return {"admin_workbench": bool(installation), "development_admin_enabled": bool(local
             and os.environ.get("STRUCTURA_DEVELOPER_ACCESS") == "1"),
             "platform_url": json.loads((installation.data_dir / "platform.json").read_text(encoding="utf-8"))["url"]
-                if installation else None}
+                if local else None}
 
 
 def seed(engine):
@@ -100,7 +104,7 @@ def _require_local_development(request: Request):
         raise HTTPException(404, "Accès Admin local désactivé.")
     origin = request.headers.get("origin")
     allowed = {installation.public_descriptor()["url"], f"http://localhost:{installation.port}"}
-    if not request.client or request.client.host not in {"127.0.0.1", "::1"} \
+    if not from_local_workstation(request) \
             or origin and origin not in allowed or request.headers.get("sec-fetch-site") == "cross-site" \
             or request.headers.get("X-Structura-Development") != "1":
         raise HTTPException(403, "Accès Admin limité au lanceur et au navigateur local.")
