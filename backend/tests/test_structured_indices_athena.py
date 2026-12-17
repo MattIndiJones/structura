@@ -500,6 +500,50 @@ def test_legacy_flat_contract_and_native_curve_constraints():
         AthenaPricing.model_validate({"model": "constant", "v0": .05})
 
 
+def _catalogue_surface(profile, sigma):
+    return {"version": 1, "profile": profile.id, "mode": "automatic",
+            "rho": profile.rho, "eta": profile.eta, "shape_scale": profile.shape_scale,
+            "max_expiry": profile.max_expiry, "atm_nodes": [[t, sigma] for t in profile.tenors]}
+
+
+def test_catalogue_smile_profiles_change_issue_and_live_mark_on_the_same_vintage():
+    from backend.app.core.structured_indices.pricing_catalogue import athena_pricing_catalogue
+
+    model = next(row for row in athena_pricing_catalogue().models if row.id == "localvol")
+    pricing = AthenaPricing(model=model.id, n_paths=512, skew=0., curvature=0., seed=42)
+    request = _issue(AthenaFixedCoupon(mode="fixed", fixed_coupon=.09), volatility=.20, pricing=pricing)
+    prices, marks = [], []
+    for profile in model.smile_profiles:
+        surface = _catalogue_surface(profile, request.market.volatility)
+        market = AthenaMarket.model_validate({**request.market.model_dump(), "vol_surface": surface})
+        assert market.model_dump(mode="json")["vol_surface"] == surface
+        issue = AthenaIssueRequest.model_validate({**request.model_dump(), "market": market})
+        prices.append(price_athena_issue(issue)["price"])
+        live = _market(STRIKE + timedelta(days=75), spot=4720., volatility=.25)
+        live_market = AthenaMarket.model_validate({
+            **live.model_dump(), "vol_surface": _catalogue_surface(profile, live.volatility)})
+        mark = AthenaMarkRequest(vintage=_vintage(), market=live_market, pricing=pricing, fixings=())
+        marks.append(price_athena_mark(mark)["residual_pv"])
+        with pytest.raises(ValidationError, match="SSVI"):
+            AthenaMarkRequest(vintage=_vintage(), market=live_market, fixings=(),
+                              pricing=pricing.model_copy(update={"skew": -.20}))
+    assert prices[0] != pytest.approx(prices[1])
+    assert marks[0] != pytest.approx(marks[1])
+
+
+def test_catalogue_smile_respects_the_declared_ten_year_ssvi_horizon():
+    from backend.app.core.structured_indices.pricing_catalogue import athena_pricing_catalogue
+
+    model = next(row for row in athena_pricing_catalogue().models if row.id == "localvol")
+    index, equity = model.smile_profiles
+    market = _market(STRIKE, volatility=.70)
+    with pytest.raises(ValidationError, match="SSVI wing slope"):
+        AthenaMarket.model_validate({**market.model_dump(), "vol_surface": _catalogue_surface(index, .70)})
+    equity_market = AthenaMarket.model_validate({
+        **market.model_dump(), "vol_surface": _catalogue_surface(equity, .70)})
+    assert equity_market.vol_surface.max_expiry == 10.
+
+
 def test_native_ssvi_surface_reaches_issue_and_current_spot_anchored_mtm():
     pricing = AthenaPricing(model="localvol", n_paths=512)
     request = _issue(AthenaFixedCoupon(mode="fixed", fixed_coupon=.09), volatility=.22, pricing=pricing)

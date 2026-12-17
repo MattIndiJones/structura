@@ -23,8 +23,6 @@ import collections
 import logging
 import multiprocessing
 import os
-import subprocess
-import sys
 import threading
 import time
 import traceback
@@ -32,10 +30,10 @@ import uuid
 from dataclasses import dataclass, field
 from importlib import import_module
 from multiprocessing.connection import wait as wait_for_connections
-from pathlib import Path
 from typing import Any, Callable
 
 from .pricing_progress import progress_sink
+from .windows_worker import WindowsWorker
 
 logger = logging.getLogger(__name__)
 
@@ -193,52 +191,6 @@ class Job:
         return body
 
 
-class _WindowsWorker:
-    def __init__(self, channel):
-        import _winapi
-
-        # Windows spawn in the desktop launcher can hang before Python's
-        # bootstrap consumes its startup pipe. Launch Python directly with
-        # only the worker's endpoint inherited.
-        current = _winapi.GetCurrentProcess()
-        handle = _winapi.DuplicateHandle(current, channel.fileno(), current, 0,
-                                        True, _winapi.DUPLICATE_SAME_ACCESS)
-        environment = os.environ.copy()
-        import_root = Path(__file__).resolve().parents[2 + len(_PACKAGE.split("."))]
-        environment["PYTHONPATH"] = os.pathsep.join(
-            filter(None, (str(import_root), environment.get("PYTHONPATH"))))
-        if sys.executable != sys._base_executable:
-            environment["__PYVENV_LAUNCHER__"] = sys.executable
-        try:
-            self._process = subprocess.Popen(
-                [sys._base_executable, "-m", f"{_PACKAGE}.core.compute.interactive_worker", str(handle)],
-                env=environment, stdin=subprocess.DEVNULL, close_fds=True,
-                startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]}),
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-        finally:
-            _winapi.CloseHandle(handle)
-        self.pid = self._process.pid
-
-    @property
-    def exitcode(self):
-        return self._process.poll()
-
-    def is_alive(self):
-        return self.exitcode is None
-
-    def join(self, timeout):
-        try:
-            self._process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            pass
-
-    def terminate(self):
-        self._process.terminate()
-
-    kill = terminate
-
-
 class _Slot:
     def __init__(self, context, target, warm_modules):
         parent, child = context.Pipe()
@@ -246,7 +198,7 @@ class _Slot:
         self.process = None
         try:
             if os.name == "nt":
-                self.process = _WindowsWorker(child)
+                self.process = WindowsWorker(child)
                 self.connection.send((_worker_main, target, warm_modules))
             else:
                 self.process = context.Process(target=_worker_main, args=(child, target, warm_modules),

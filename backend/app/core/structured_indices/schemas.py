@@ -1,11 +1,13 @@
 """Versioned inputs for the frozen-market Athena research pricer."""
 
 from datetime import date
+from decimal import Decimal
 from math import isclose
 from typing import Annotated, ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
+from .schedules import FOLLOWING_PREFIX, calendar_reference, following_schedule, skipped_observations
 from ..calendars import add_business_days
 from ..schemas import PricingRequest, UnderlyingParams, VolatilitySurfaceParams, validate_term_curve
 from ..simulation_grid import GridFrequency
@@ -28,6 +30,7 @@ AthenaPaymentCurrency = Literal["EUR", "USD", "GBP", "JPY", "CHF"]
 ATHENA_FX_CURRENCIES = ("USD", "GBP", "JPY", "CHF")
 ATHENA_FX_MODELS = ("constant",)
 MAX_MATURITY_MONTHS = 120
+FirstCallMonths = Annotated[int, Field(strict=True, ge=1, le=MAX_MATURITY_MONTHS)]
 ATHENA_TEMPLATE_VERSION = "athena-sx5e-v1"
 ATHENA_STEP_DOWN_VERSION = "athena-step-down-sx5e-v1"
 ATHENA_STEP_DOWN_MODELS = ("constant",)
@@ -120,6 +123,10 @@ class AthenaTerms(AthenaContract):
     observations: tuple[AthenaObservation, ...] = Field(min_length=1, max_length=MAX_MATURITY_MONTHS)
     calendar_reference: Reference
     observation_months: Literal[1, 3, 6, 12] = 12
+    first_call_months: FirstCallMonths | None = Field(
+        None, exclude_if=lambda value: value is None,
+        description="Premier rappel possible en mois depuis le strike, sur la grille de l’Athena classique.",
+    )
     call_barrier: Barrier = 1.0
     call_barriers: tuple[Barrier, ...] | None = Field(
         None, min_length=1, max_length=MAX_MATURITY_MONTHS, exclude_if=lambda value: value is None,
@@ -167,6 +174,15 @@ class AthenaTerms(AthenaContract):
             raise ValueError("Les constats doivent être uniques et ordonnés après le strike.")
         if (days[-1] - self.strike_date).days > 3700 or len(days) * self.observation_months > MAX_MATURITY_MONTHS:
             raise ValueError("Le pilote couvre des échéances d'au plus dix ans.")
+        if self.calendar_reference.startswith(FOLLOWING_PREFIX):
+            if self.calendar_reference != calendar_reference():
+                raise ValueError("Version de calendrier SX5E Following incompatible avec cette installation.")
+            if self.maturity_months is None:
+                raise ValueError("L'échéancier SX5E Following exige la maturité en mois.")
+        if self.first_call_months is not None:
+            if self.payoff_version != ATHENA_TEMPLATE_VERSION or self.maturity_months is None:
+                raise ValueError("Le premier rappel en mois exige un Athena classique avec une maturité en mois.")
+            skipped_observations(self.first_call_months, self.maturity_months, self.observation_months)
         if self.maturity_months is not None:
             if self.maturity_years is not None:
                 raise ValueError("Indiquer la maturité en mois ou en années.")
@@ -211,9 +227,16 @@ class AthenaTerms(AthenaContract):
         interval = self.observation_months if self.has_autocall else months
         if months % interval:
             raise ValueError("La fréquence des constats doit diviser la maturité.")
-        offsets = range(interval, months + 1, interval)
-        # Modified Following preserves the nominal month. The caller supplies the effective
-        # observation dates under its named calendar, so keep the actual business days.
+        if self.calendar_reference.startswith(FOLLOWING_PREFIX):
+            strike, events = following_schedule(self.strike_date, months, interval, self.settlement_lag,
+                                                self.first_call_months)
+            if strike != self.strike_date:
+                raise ValueError(f"Strike du {self.strike_date} sur séance XEUR fermée. Date effective attendue : {strike}.")
+            if days != tuple(event.observation_date for event in events):
+                raise ValueError(f"Constats incompatibles avec l'échéancier SX5E Following du {strike}.")
+            return
+        # Legacy caller-supplied Modified Following schedules preserve the nominal month.
+        offsets = range(self.first_call_months or interval, months + 1, interval)
         strike_month = self.strike_date.year * 12 + self.strike_date.month
         if len(days) != len(offsets) or any(
             day.year * 12 + day.month != strike_month + offset
@@ -231,6 +254,13 @@ class AthenaTerms(AthenaContract):
                 raise ValueError("Ce payoff exige un seul constat à échéance et aucun seuil de rappel.")
         elif not .8 <= self.call_barrier <= 1.2 or self.payoff.put_strike > self.call_barrier:
             raise ValueError("Le seuil de rappel Gear Put doit être de 80 à 120 % et au moins égal au strike du put.")
+
+    @property
+    def coupon_rank_offset(self) -> int:
+        """Periods that accrue from the strike before the first callable period."""
+        if self.first_call_months is None:
+            return 0
+        return skipped_observations(self.first_call_months, self.maturity_months, self.observation_months)
 
     @property
     def has_participation(self) -> bool:
@@ -475,17 +505,40 @@ class AthenaFixedCoupon(AthenaContract):
     fixed_coupon: CouponRate
 
 
+class AthenaBarrierAdjustment(AthenaContract):
+    objective: Literal["minimum", "exact"]
+    target_coupon_rate: CouponRate
+    maximum_barrier: Annotated[Barrier, Field(le=1)]
+    barrier_step: Annotated[ModelNumber, Field(ge=.001, le=.50)]
+
+    def grid(self, initial: float) -> tuple[float, ...]:
+        """Include both endpoints, even when the step does not divide the range."""
+        floor, limit, step = (Decimal(str(x)) for x in (initial, self.maximum_barrier, self.barrier_step))
+        if floor >= limit:
+            raise ValueError("La barrière maximale doit dépasser la barrière initiale.")
+        if floor + step * 100 < limit:
+            raise ValueError("La recherche est limitée à 101 barrières, bornes incluses. Augmentez le pas.")
+        n = int((limit - floor) // step)
+        points = [floor + i * step for i in range(n + 1)]
+        if points[-1] < limit:
+            points.append(limit)
+        return tuple(map(float, points))
+
+
 class AthenaSolvedCoupon(AthenaContract):
     mode: Literal["solve_to_target"]
     target_price: Level
     min_coupon: CouponRate
     max_coupon: CouponRate
+    barrier_adjustment: AthenaBarrierAdjustment | None = Field(None, exclude_if=lambda value: value is None)
     price_tolerance: float = Field(.01, strict=True, gt=0, le=.01, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> Self:
         if self.max_coupon < self.min_coupon:
             raise ValueError("La borne de coupon maximale doit être au moins égale à la borne minimale.")
+        if self.barrier_adjustment and not self.min_coupon <= self.barrier_adjustment.target_coupon_rate <= self.max_coupon:
+            raise ValueError("Le coupon cible doit être compris entre les bornes du coupon annuel.")
         return self
 
 
@@ -530,6 +583,12 @@ class AthenaIssueRequest(AthenaContract):
         if self.market.as_of != self.terms.strike_date:
             raise ValueError("L'instantané d'émission doit être daté du strike.")
         self._validate_issue_economics()
+        if isinstance(self.coupon, AthenaSolvedCoupon) and (adjustment := self.coupon.barrier_adjustment):
+            if self.terms.payoff_version != ATHENA_TEMPLATE_VERSION or self.terms.fx_mode is not None:
+                raise ValueError("L’ajustement de la protection exige un Athena classique en EUR natif.")
+            if adjustment.maximum_barrier > self.terms.call_barrier:
+                raise ValueError("La barrière maximale ne peut pas dépasser le seuil de rappel.")
+            adjustment.grid(self.terms.protection_barrier)
         self.terms.validate_pricing(self.pricing)
         self.market.validate_fx(self.terms)
         self.market.validate_model(self.pricing)

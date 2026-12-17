@@ -55,6 +55,17 @@ def _average_antithetic_flux_maps(base: dict, anti: dict) -> dict:
             )
     return averaged
 
+def projected_price_statistics(base, anti=None):
+    """Match the scalar path order, rounding and standard error for receipt-only payoffs."""
+    paired = np.asarray(base)
+    if anti is not None:
+        paired = (paired + np.asarray(anti)) / 2
+    price = np.add.accumulate(paired)[-1] / len(paired)
+    se = math.sqrt(float(np.var(paired, ddof=1)) / len(paired))
+    return {"price": round(float(price), 6),
+            "ic95": [round(float(price - 1.96*se), 6), round(float(price + 1.96*se), 6)]}
+
+
 @with_simulation_grid
 def run_mc(script: CompiledScript,
            underlyings,
@@ -116,9 +127,12 @@ def run_mc(script: CompiledScript,
            # Callable (ts, dt, n, N, rng) -> S (ts+1, n, N) replacing the
            # model's diffusion — the PRIIPs historical bootstrap
            # (core/priips_bootstrap.py). The payoff is evaluated as usual.
-           path_simulator=None):
+           path_simulator=None, _price_evaluator=None):
 
     t0 = time.perf_counter()
+    # Internal receipt-only projections reuse the exact same draws, calendar,
+    # discount factors and antithetic legs. All public analyses use PayScript.
+    evaluate_paths = _price_evaluator or _eval_paths
     if path_simulator is not None and (antithetic or barrier_monitoring == "continuous"
                                        or sigma_r > 0 or spot_mult is not None):
         raise ValueError(
@@ -476,7 +490,7 @@ def run_mc(script: CompiledScript,
     mat_t = maturity_payment_t if maturity_payment_t is not None else T
     mat_pay_df_base = _df_at_time(df_base, mat_t, dt, ts, r_eff)
 
-    payoffs_base, raw_base = _eval_paths(script, S_base, ts, n, N_pairs, dt, r_eff,
+    payoffs_base, raw_base = evaluate_paths(script, S_base, ts, n, N_pairs, dt, r_eff,
                                           user_params, step_map, mat_events, flux_map,
                                           record=True, df_arr=df_base,
                                           pay_map=pay_map, pay_df=pay_df_base,
@@ -569,7 +583,7 @@ def run_mc(script: CompiledScript,
         stop_times_anti: list[float] | None = [] if script.has_stop else None
         flows_anti = [] if per_path_flows else None
         labels_anti = [] if per_path_flows and per_path_flow_labels else None
-        payoffs_anti, raw_anti = _eval_paths(script, S_anti, ts, n, N_pairs, dt, r_eff,
+        payoffs_anti, raw_anti = evaluate_paths(script, S_anti, ts, n, N_pairs, dt, r_eff,
                                               user_params, step_map, mat_events, flux_map_anti,
                                               record=True, df_arr=df_anti,
                                               pay_map=pay_map,
@@ -595,6 +609,14 @@ def run_mc(script: CompiledScript,
                                               analysis_out=(anti_details := []) if analysis_out is not None else None)
         if analysis_out is not None:
             collect_analysis(S_anti, anti_details)
+
+    if _price_evaluator is not None:
+        # Only receipt fields are consumed. Keep scalar addition order for
+        # the discounted paths and omit the histogram, quantiles and fugit.
+        if antithetic:
+            flux_map = _average_antithetic_flux_maps(flux_map, flux_map_anti)
+        stats = projected_price_statistics(payoffs_base, payoffs_anti if antithetic else None)
+        return {**stats, "flux_table": flux_map}
 
     # Price: antithetic average of paired paths (lower variance).
     payoffs_avg = [(p1 + p2) / 2 for p1, p2 in zip(payoffs_base, payoffs_anti)] \

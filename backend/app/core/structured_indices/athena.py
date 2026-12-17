@@ -9,7 +9,9 @@ from math import fsum, isclose, isfinite
 from ..inlife_valuation import InLifeProduct, build_residual
 from ..payscript.catalogue import PRODUCTS
 from ..payscript.engine import eval_script_on_history
+from ..payscript.monte_carlo import projected_price_statistics
 from ..payscript.parser import parse_script, validate_observation_dates
+from .athena_classic import classic_evaluator
 from ..payscript.qualification import APPROVED_SOURCES
 from ..payscript.schedule_model import construire
 from ..product.calendar import freeze_calendar
@@ -90,7 +92,8 @@ def _year_fraction(day: date, origin: date) -> float:
 
 
 @lru_cache(maxsize=64)
-def _compile_schedule(payoff: str, strike_date: date, schedule: tuple[tuple[date, date], ...]):
+def _compile_schedule(payoff: str, strike_date: date, schedule: tuple[tuple[date, date], ...],
+                      coupon_rank_offset: int = 0):
     """Bind effective contractual dates without regenerating or rolling them."""
     compiled = parse_script(payoff)
     template = _QUALIFIED_SCRIPTS.get(payoff)
@@ -109,13 +112,16 @@ def _compile_schedule(payoff: str, strike_date: date, schedule: tuple[tuple[date
         start = -1 if qualifier else 0
         event.dates = obs_times[start:]
         event.payment_dates = pay_times[start:]
-        event.ranks = list(range(1, len(schedule) + 1))[start:]
+        # INDEX counts accrued periods from strike, including the non-call period.
+        event.ranks = list(range(1 + coupon_rank_offset, len(schedule) + 1 + coupon_rank_offset))[start:]
     validate_observation_dates(compiled.events)
     binding = next(constat for constat in compiled.constats if constat.role == "initial_fixing")
     binding.calendar_values = {"STARTDATE": strike_date.isoformat()}
     binding.calendar_currency = _CURRENCY
     compiled.origine = strike_date
-    compiled.echeancier = construire(compiled, {calendar: (observed, paid)})
+    # Calendar lookups use absolute ranks. Empty slots create no event or fixing.
+    padding = [None] * coupon_rank_offset
+    compiled.echeancier = construire(compiled, {calendar: (padding + observed, padding + paid)})
     return compiled, freeze_calendar(compiled)
 
 
@@ -136,6 +142,7 @@ def _contract(terms: AthenaTerms):
         _payoff(terms),
         terms.strike_date,
         tuple((row.observation_date, row.payment_date) for row in terms.observations),
+        terms.coupon_rank_offset,
     )
 
 
@@ -221,7 +228,7 @@ def _next_call(script, vintage: AthenaVintage, market: AthenaMarket, pricing: At
     if isinstance(terms.payoff, AutocallGearPutPayoff):
         coupon_periods = 1
     else:
-        coupon_periods = 1 + memory_periods if terms.coupon_barrier is not None else rank
+        coupon_periods = 1 + memory_periods if terms.coupon_barrier is not None else rank + terms.coupon_rank_offset
     amount = _NOMINAL * (1 + coupon_periods * coupon_per_observation)
     diagnostic = {
         "observation_date": observation.observation_date.isoformat(),
@@ -248,7 +255,8 @@ def _contract_spot(vintage: AthenaVintage, market: AthenaMarket) -> float:
 
 
 def _value_mc(script, vintage: AthenaVintage, market: AthenaMarket, pricing: AthenaPricing, *, state=None,
-              include_next_call: bool = False, memory_periods: int = 0) -> dict:
+              include_next_call: bool = False, memory_periods: int = 0, original_hash: str | None = None,
+              barrier_paths=None) -> dict:
     normalized_spot = _contract_spot(vintage, market) / _contract_strike(vintage)
     underlying = {
         "name": _UNDERLYING, "ticker": _UNDERLYING, "ccy": _CURRENCY,
@@ -286,16 +294,24 @@ def _value_mc(script, vintage: AthenaVintage, market: AthenaMarket, pricing: Ath
             "wof0_init": normalized_spot,
         },
     )
-    result = run_valuation(script, context)
-    price = result["price"] * _NOMINAL
-    if not isfinite(price) or price < 0:
-        raise ValueError("Valorisation Athena non finie ou négative.")
-    valuation = {"price": price, "confidence_interval": [value * _NOMINAL for value in result["ic95"]]}
+    evaluator = classic_evaluator(vintage.terms, pricing, original_hash or script.source_hash, barrier_paths)
+    result = run_valuation(script, context, _price_evaluator=evaluator)
+    if barrier_paths is not None and len(barrier_paths) != 1 + int(pricing.antithetic):
+        # A scalar fallback must never leave half a pair available for reuse.
+        barrier_paths.clear()
+    valuation = _price_from_result(result)
     if include_next_call:
         valuation["next_call"] = _next_call(
             script, vintage, market, pricing, result["flux_table"], memory_periods=memory_periods,
         )
     return valuation
+
+
+def _price_from_result(result):
+    price = result["price"] * _NOMINAL
+    if not isfinite(price) or price < 0:
+        raise ValueError("Valorisation Athena non finie ou négative.")
+    return {"price": price, "confidence_interval": [value * _NOMINAL for value in result["ic95"]]}
 
 
 def _solve_quoted_issue(settings: AthenaSolvedQuote, value, *, piecewise: bool):
@@ -386,57 +402,95 @@ def _price_quoted_issue(request: AthenaIssueRequest, script) -> dict:
     return _with_receipt("issue", request, result)
 
 
+def _solved_coupon(settings, low_price: float, high_price: float) -> float | None:
+    low, high = settings.min_coupon, settings.max_coupon
+    target, tolerance = settings.target_price, settings.price_tolerance
+    if abs(low_price - target) <= tolerance:
+        return low
+    if abs(high_price - target) <= tolerance:
+        return high
+    if low_price <= target <= high_price:
+        # The coupon multiplies fixed cash flows on unchanged paths.
+        candidate = low + (high - low) * (target - low_price) / (high_price - low_price)
+        return min(high, max(low, round(candidate, 6)))
+    return None
+
+
+def _solve_athena_issue(request, value):
+    settings = request.coupon
+    adjustment = settings.barrier_adjustment
+    initial = request.terms.protection_barrier
+    barriers = adjustment.grid(initial) if adjustment else (initial,)
+    solver = {"method": "affine_common_random_numbers", "target_price": settings.target_price,
+              "price_tolerance": settings.price_tolerance, "min_coupon": settings.min_coupon,
+              "max_coupon": settings.max_coupon}
+    if adjustment:
+        search = solver["barrier_search"] = {**adjustment.model_dump(mode="json"), "initial_barrier": initial,
+                                             "selected_barrier": None, "trials": []}
+    for barrier in barriers:
+        low = value(barrier, settings.min_coupon)[1]["price"]
+        high = value(barrier, settings.max_coupon)[1]["price"]
+        solver.update(min_coupon_price=low, max_coupon_price=high)
+        coupon = _solved_coupon(settings, low, high)
+        if adjustment:
+            at_target = value(barrier, adjustment.target_coupon_rate)[1]["price"]
+            if adjustment.objective == "exact":
+                status = ("selected" if abs(at_target - settings.target_price) <= settings.price_tolerance
+                          else "target_price_missed")
+            elif coupon is None:
+                status = "no_coupon_in_bounds"
+            else:
+                status = "selected" if coupon >= adjustment.target_coupon_rate else "below_minimum"
+            search["trials"].append({"barrier": barrier, "min_coupon_price": low, "max_coupon_price": high,
+                                     "target_coupon_price": at_target, "solved_coupon_rate": coupon, "status": status})
+            if status != "selected":
+                continue
+            search["selected_barrier"] = barrier
+            if adjustment.objective == "exact":
+                coupon = adjustment.target_coupon_rate
+        if coupon is not None:
+            vintage, valuation = value(barrier, coupon)
+            if abs(valuation["price"] - settings.target_price) > settings.price_tolerance:
+                raise ValueError("Coupon Athena non concluant à la tolérance demandée.")
+            return vintage, valuation, solver
+    return None, None, solver
+
+
 def price_athena_issue(request: AthenaIssueRequest) -> dict:
     """Price an issue at its strike with fixed or market-solved economics."""
     script, _ = _contract(request.terms)
     if request.quote is not None:
         return _price_quoted_issue(request, script)
 
-    def value(coupon: float) -> tuple[AthenaVintage, dict]:
+    settings = request.coupon
+    barrier_paths = [] if settings.mode == "solve_to_target" and settings.barrier_adjustment else None
+
+    @lru_cache(maxsize=4)
+    def value(barrier: float, coupon: float) -> tuple[AthenaVintage, dict]:
+        terms = request.terms
+        if barrier != terms.protection_barrier:
+            terms = terms.model_copy(update={"protection_barrier": barrier})
         vintage = AthenaVintage(
-            note_id=request.note_id,
-            terms=request.terms,
+            note_id=request.note_id, terms=terms,
             initial_fixing=request.initial_fixing,
             initial_fixing_reference=request.initial_fixing_reference,
             annual_coupon=coupon,
-            initial_fx_spot=request.market.fx.spot if request.terms.fx_mode == "compo" else None,
-            initial_fx_reference=request.market.fx.reference if request.terms.fx_mode == "compo" else None,
+            initial_fx_spot=request.market.fx.spot if terms.fx_mode == "compo" else None,
+            initial_fx_reference=request.market.fx.reference if terms.fx_mode == "compo" else None,
         )
+        if barrier_paths:
+            params = _params(terms, coupon)
+            stats = projected_price_statistics(*(project(params) for project in barrier_paths))
+            return vintage, _price_from_result(stats)
+        if barrier_paths is not None:
+            return vintage, _value_mc(script, vintage, request.market, request.pricing, barrier_paths=barrier_paths)
         return vintage, _value_mc(script, vintage, request.market, request.pricing)
 
-    settings = request.coupon
-    solver = None
     if settings.mode == "fixed":
-        vintage, valuation = value(settings.fixed_coupon)
+        vintage, valuation = value(request.terms.protection_barrier, settings.fixed_coupon)
+        solver = None
     else:
-        target, tolerance = settings.target_price, settings.price_tolerance
-        low, high = settings.min_coupon, settings.max_coupon
-        vintage_low, valuation_low = value(low)
-        vintage_high, valuation_high = value(high) if high != low else (vintage_low, valuation_low)
-        low_price, high_price = valuation_low["price"], valuation_high["price"]
-        solver = {
-            "method": "affine_common_random_numbers",
-            "target_price": target,
-            "price_tolerance": tolerance,
-            "min_coupon": low,
-            "max_coupon": high,
-            "min_coupon_price": low_price,
-            "max_coupon_price": high_price,
-        }
-        if abs(low_price - target) <= tolerance:
-            vintage, valuation = vintage_low, valuation_low
-        elif abs(high_price - target) <= tolerance:
-            vintage, valuation = vintage_high, valuation_high
-        elif low_price <= target <= high_price:
-            # The coupon multiplies fixed cash flows on unchanged paths, so
-            # the expected PV is affine at a fixed seed. Reprice the published
-            # coupon to verify it against the requested price tolerance.
-            candidate = low + (high - low) * (target - low_price) / (high_price - low_price)
-            vintage, valuation = value(min(high, max(low, round(candidate, 6))))
-            if abs(valuation["price"] - target) > tolerance:
-                raise ValueError("Coupon Athena non concluant à la tolérance demandée.")
-        else:
-            vintage, valuation = None, None
+        vintage, valuation, solver = _solve_athena_issue(request, value)
     if valuation and valuation["price"] <= 0:
         raise ValueError("Prix d’émission Athena nul.")
     return _with_receipt("issue", request, {
@@ -734,7 +788,7 @@ def _live_mark(request: AthenaMarkRequest, history: _History) -> tuple[dict, lis
         raise ValueError("L'état rejoué ne correspond pas aux constats contractuels.")
     state = residual.state
     value = _value_mc(residual.residual_script, vintage, market, request.pricing,
-                      include_next_call=terms.has_autocall,
+                      include_next_call=terms.has_autocall, original_hash=residual.compiled.source_hash,
                       memory_periods=history.unpaid_coupon_periods, state={
         "wof_min_init": state["wof_min"],
         "bof_max_init": state["bof_max"],

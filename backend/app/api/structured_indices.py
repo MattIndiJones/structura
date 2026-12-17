@@ -5,7 +5,7 @@ from datetime import date
 from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import Field, model_validator
+from pydantic import Field, StrictBool, computed_field, model_validator
 from sqlalchemy import func
 from sqlmodel import Session, select
 
@@ -14,11 +14,14 @@ from ..core.compute.pricers.athena import ATHENA_ISSUE_KIND, ATHENA_MTM_KIND
 from ..core.compute.queue_store import enqueue_batch
 from ..core.structured_indices.athena import check_athena_lifecycle
 from ..core.structured_indices.pricing_catalogue import AthenaPricingCatalogue, athena_pricing_catalogue
+from ..core.structured_indices.schedules import (
+    Adjustment, ScheduledObservation, calendar_reference, following_schedule, skipped_observations,
+)
 from ..core.structured_indices.schemas import (
     AthenaContract, AthenaFxMode, AthenaIssueRequest, AthenaLifecycleRequest, AthenaMarkRequest, AthenaPaymentCurrency,
-    Level, Reference,
+    FirstCallMonths, Level, MAX_MATURITY_MONTHS, Reference,
 )
-from ..core.valuation_context import json_transport_fingerprint
+from ..core.valuation_context import canonical_fingerprint, json_transport_fingerprint
 from ..db.database import get_session
 from ..db.models import ComputeBatch, User
 from .auth import get_current_pricer
@@ -73,6 +76,75 @@ class AthenaBatchTicket(AthenaContract):
 @router.get("/pricing-models", response_model_exclude_none=True)
 def pricing_models(current: Pricer) -> AthenaPricingCatalogue:
     return athena_pricing_catalogue()
+
+
+class AthenaScheduleCandidate(AthenaContract):
+    candidate_id: Reference
+    theoretical_strike_date: date
+
+
+class AthenaScheduleRequest(AthenaContract):
+    underlying: Literal["SX5E"]
+    convention: Literal["following"]
+    fixing_calendar: Literal["XEUR"]
+    settlement_calendar: Literal["TARGET"]
+    anchor: Literal["effective_strike"]
+    maturity_months: int = Field(strict=True, ge=3, le=MAX_MATURITY_MONTHS)
+    observation_months: Literal[1, 3, 6, 12]
+    first_call_months: FirstCallMonths | None = Field(None, exclude_if=lambda value: value is None)
+    single_maturity: StrictBool
+    settlement_lag: int = Field(strict=True, ge=0, le=10)
+    candidates: tuple[AthenaScheduleCandidate, ...] = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def check_request(self) -> Self:
+        if len({item.candidate_id for item in self.candidates}) != len(self.candidates):
+            raise ValueError("Chaque date candidate exige un identifiant unique dans le lot.")
+        if self.single_maturity and self.observation_months != 12:
+            raise ValueError("Pour un constat unique, la fréquence conventionnelle est de 12 mois.")
+        if self.first_call_months is not None:
+            if self.single_maturity:
+                raise ValueError("Un constat unique à maturité ne prévoit pas de premier rappel.")
+            skipped_observations(self.first_call_months, self.maturity_months, self.observation_months)
+        return self
+
+
+class AthenaGeneratedSchedule(AthenaScheduleCandidate):
+    strike_date: date
+    strike_adjustment: Adjustment
+    observations: tuple[ScheduledObservation, ...]
+
+    @computed_field
+    @property
+    def schedule_reference(self) -> str:
+        row = self.model_dump(mode="json", exclude={"schedule_reference"})
+        return canonical_fingerprint({"calendar_reference": calendar_reference(), **row})
+
+
+class AthenaScheduleBatch(AthenaContract):
+    calendar_reference: Reference
+    schedules: tuple[AthenaGeneratedSchedule, ...]
+
+
+@router.post("/schedules")
+def generate_schedules(body: AthenaScheduleRequest, current: Pricer) -> AthenaScheduleBatch:
+    """Resolve candidate dates without any dependency on historical price availability."""
+    interval = body.maturity_months if body.single_maturity else body.observation_months
+    rows = []
+    for item in body.candidates:
+        try:
+            strike, observations = following_schedule(
+                item.theoretical_strike_date, body.maturity_months, interval, body.settlement_lag,
+                body.first_call_months,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, f"Échéancier {item.candidate_id} : {exc}") from exc
+        rows.append(AthenaGeneratedSchedule(
+            candidate_id=item.candidate_id, theoretical_strike_date=item.theoretical_strike_date,
+            strike_date=strike, strike_adjustment="none" if strike == item.theoretical_strike_date else "market_closed",
+            observations=observations,
+        ))
+    return AthenaScheduleBatch(calendar_reference=calendar_reference(), schedules=tuple(rows))
 
 
 class AthenaVolatilityClose(AthenaContract):

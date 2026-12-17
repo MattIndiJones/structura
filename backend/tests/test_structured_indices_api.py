@@ -150,6 +150,12 @@ def test_pricing_catalogue_publishes_the_inputs_accepted_by_athena(athena_api):
     }
     assert {field["name"] for field in models["sabr"]["fields"]} - set(fields) == {"alpha", "beta", "rho", "nu"}
     assert models["localvol"]["supports_vol_surface"] is True
+    assert all("smile_profiles" not in item for name, item in models.items() if name != "localvol")
+    basis = {"shape_scale": .04, "max_expiry": 10., "tenors": [.25, .5, 1., 2., 3., 5., 7., 10.]}
+    assert models["localvol"]["smile_profiles"] == [
+        {**basis, "id": "index", "label": "Indice", "rho": -.80, "eta": 1.05},
+        {**basis, "id": "equity", "label": "Actions (Stocks)", "rho": -.75, "eta": .85},
+    ]
     assert all(not item["supports_vol_surface"] for name, item in models.items() if name != "localvol")
     assert all(item["reference_volatility"] == .20 for item in models.values())
 
@@ -421,6 +427,66 @@ def test_step_down_capability_and_vintage_survive_the_real_worker(athena_api):
     assert called["status"] == "called"
     assert called["barriers"][0]["threshold"] == .95
     assert called["claims"][0]["amount"] == pytest.approx(100 * (1 + 2 * quote["coupon_rate"]))
+
+
+def test_classic_barrier_search_survives_queue_and_freezes_the_issued_terms(athena_api):
+    client, headers = athena_api
+    owner = headers["research"]
+    job = _issue_request()
+    job["coupon"] = {
+        "mode": "solve_to_target", "target_price": 100., "min_coupon": 0., "max_coupon": .20,
+        "barrier_adjustment": {"objective": "minimum", "target_coupon_rate": .05,
+                               "maximum_barrier": .85, "barrier_step": .01},
+    }
+    batch = _submit(client, owner, ISSUE_BATCHES, "adjusted-athena", [job])
+    assert run_compute_worker.process_next_batch("athena-barrier-test", 2, use_processes=True)
+    results = _poll(client, owner, batch)
+    assert results["status"] == "completed", results["jobs"]
+    quote = results["jobs"][0]["result"]
+    trace = quote["solver"]["barrier_search"]
+    assert trace["initial_barrier"] == .60
+    assert trace["trials"][-1]["status"] == "selected"
+    assert quote["coupon_rate"] >= .05
+    assert quote["vintage"]["terms"]["protection_barrier"] == trace["selected_barrier"]
+    job["coupon"]["barrier_adjustment"]["maximum_barrier"] = .50
+    rejected = client.post(ISSUE_BATCHES, headers=owner, json={"request_key": "invalid-grid", "jobs": [job]})
+    assert rejected.status_code == 422
+
+
+def test_non_call_quarters_round_trip_through_schedules_queue_and_lifecycle(athena_api):
+    client, headers = athena_api
+    owner = headers["research"]
+    job = _issue_request()
+    terms = job["terms"]
+    terms.update(maturity_months=12, observation_months=3, first_call_months=9)
+    schedules = client.post(f"{ATHENA}/schedules", headers=owner, json={
+        "underlying": "SX5E", "convention": "following", "fixing_calendar": "XEUR",
+        "settlement_calendar": "TARGET", "anchor": "effective_strike", "single_maturity": False,
+        **{key: terms[key] for key in ("maturity_months", "observation_months", "first_call_months", "settlement_lag")},
+        "candidates": [{"candidate_id": "january", "theoretical_strike_date": terms["strike_date"]}],
+    })
+    assert schedules.status_code == 200, schedules.text
+    response = schedules.json()
+    terms["calendar_reference"] = response["calendar_reference"]
+    terms["observations"] = [
+        {"observation_date": obs["observation_date"], "payment_date": obs["payment_date"]}
+        for obs in response["schedules"][0]["observations"]
+    ]
+    assert [row["observation_date"] for row in terms["observations"]] == ["2023-10-17", "2024-01-17"]
+    batch = _submit(client, owner, ISSUE_BATCHES, "delayed-issue", [job])
+    assert run_compute_worker.process_next_batch("athena-first-call", 1, use_processes=True)
+    results = _poll(client, owner, batch)
+    assert results["status"] == "completed", results["jobs"]
+    quote = results["jobs"][0]["result"]
+    vintage = quote["vintage"]
+    assert vintage["terms"]["first_call_months"] == 9
+    fixing = {"day": "2023-10-17", "spot": 4_000., "reference": "first-eligible"}
+    resolved = client.post(LIFECYCLE, headers=owner, json={
+        "vintage": vintage, "as_of": fixing["day"], "fixings": [fixing],
+    })
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["terms_reference"] == quote["terms_reference"]
+    assert resolved.json()["redemption"]["amount"] == pytest.approx(104.50)
 
 
 def test_solved_coupon_and_explicit_non_issuance_are_successful_jobs(athena_api):

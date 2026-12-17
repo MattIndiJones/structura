@@ -22,6 +22,7 @@ Le gestionnaire crée le profil de connexion Windows et démarre l’API et le w
 | Appel | Entrée et sortie |
 |---|---|
 | `GET /api/v1/structured-indices/athena/pricing-models` | Catalogue versionné des modèles disponibles à l’émission et en cours de vie. Fournit le modèle par défaut, les réglages numériques et les hypothèses de marché du Pricer avec bornes, unités et valeurs initiales. |
+| `POST /api/v1/structured-indices/athena/schedules` | Résout de 1 à 256 dates candidates en ordre de soumission. Renvoie les strikes et constats avant et après ajustement, les paiements TARGET, la version des calendriers et une empreinte par candidat. |
 | `POST /api/v1/structured-indices/athena/issue-batches` | Un job par émission au roll. Retourne un ticket `202`. Chaque résultat donne un reçu, un prix par 100 et le millésime à conserver avec son coupon annuel et sa référence de termes. |
 | `POST /api/v1/structured-indices/athena/lifecycle` | Reçoit le millésime, `as_of` et les fixings contractuels échus. Retourne l'état `active`, `called` ou `matured`, les contrôles de barrières et l'éventuel remboursement déterminé. Un fixing requis et absent produit `422`. |
 | `POST /api/v1/structured-indices/athena/mtm-batches` | Un job par couple `(millésime, séance)` avec le marché de cette séance et les fixings acquis. Retourne un ticket `202`. Chaque résultat donne `residual_pv` hors créances, `claims`, les `barriers` de la séance et un reçu. |
@@ -31,15 +32,112 @@ L'identité Structura portant le droit `business.price` soumet les calculs et li
 
 Pour un backtest, résoudre le coupon à chaque nouveau roll, puis soumettre en parallèle les MTM des millésimes connus sur une fenêtre de séances. Un rappel transforme l'optionalité en créance. QISTRA peut écarter les valorisations futures d'une note après son règlement. Un job en échec bloque l'utilisation de sa séance jusqu'à résolution. Les dates de roll et les mouvements du portefeuille restent séquentiels.
 
+## Échéanciers SX5E Following
+
+Le service d’échéanciers traite des dates théoriques indépendamment des cotations. QISTRA garde la décision de roll et les poches. Le profil de recherche `SX5E-FOLLOWING-V1` utilise XEUR pour les fixings et TARGET pour les règlements. Il distingue la séance de valorisation du portefeuille du jour de fixing du produit.
+
+Exemple de demande pour une note à constats trimestriels
+
+```json
+{
+  "underlying": "SX5E",
+  "convention": "following",
+  "fixing_calendar": "XEUR",
+  "settlement_calendar": "TARGET",
+  "anchor": "effective_strike",
+  "maturity_months": 12,
+  "observation_months": 3,
+  "single_maturity": false,
+  "settlement_lag": 2,
+  "candidates": [{"candidate_id": "roll-2020-05", "theoretical_strike_date": "2020-05-01"}]
+}
+```
+
+Chaque `candidate_id` doit être unique dans son lot. Plusieurs dates théoriques peuvent conduire à la même date effective. La réponse conserve chaque candidat dans `schedules`. QISTRA décide de l’émission effective et évite les doublons par poche. Pour les produits à constat unique, transmettre `single_maturity: true` et la fréquence conventionnelle de 12 mois. Seule l’échéance est alors utilisée.
+
+Le 1er mai 2020, XEUR est fermé. Le strike effectif est le 4 mai, le premier constat est le 4 août et le règlement éventuel le 6 août. Tous les anniversaires partent du strike effectif. Un constat théorique du 31 janvier 2021 est reporté au 1er février, même en cas de changement de mois. Les motifs `strike_adjustment` et `adjustment` valent `none` ou `market_closed`. Une clôture manquante sur séance ouverte ne déplace aucune date.
+
+Archiver `calendar_reference` et les lignes complètes, y compris les dates théoriques. La référence de calendrier porte la version du profil et celles des bibliothèques XEUR et TARGET. Chaque `schedule_reference` est le SHA-256 hexadécimal du JSON de la ligne sans son empreinte, enrichie de `calendar_reference` au même niveau. Utiliser les dates ISO, les clés triées et l’UTF-8 sans échappement des caractères non ASCII ni espaces de présentation.
+
+Pour le pricing, conserver la référence de calendrier à l’identique et renseigner dans `terms` le strike effectif, la maturité en mois et les couples constat effectif et paiement. Structura vérifie les dates contre le profil annoncé. Une version différente doit être qualifiée avant un nouveau calcul. Les dossiers antérieurs conservent leurs dates et leur contrôle historique.
+
+### Première date de rappel de l’Athena classique
+
+Le champ facultatif `first_call_months` se transmet à la racine de la demande d’échéanciers, puis dans les `terms` de l’émission. Il indique le premier rappel possible en mois depuis le strike effectif. La valeur doit être un multiple entier de `observation_months`, compris entre une période et la maturité incluse. La maturité en mois est obligatoire dans ce cas. L’omission du champ conserve la première observation habituelle et les anciennes empreintes.
+
+Structura fixe tous les anniversaires sur la grille d’origine, applique Following, puis ne retient que les constats éligibles. Un mois exclu ne demande aucun fixing et ne peut déclencher de rappel. Pour une note trimestrielle à douze mois, une première date à six mois laisse les constats à six, neuf et douze mois. À neuf mois, seuls les deux derniers subsistent. Les paiements conservent le décalage TARGET prévu pour chaque date effective.
+
+Le coupon s’accumule depuis le strike, y compris pendant la période sans rappel. À 8 % l’an et pour 100 de nominal, un rappel au premier constat autorisé à six mois paie 104. Si ce rappel échoue, un rappel à neuf mois paie 106. Ces montants utilisent les périodes contractuelles, indépendamment du report des jours fermés. Le prix d’émission, la recherche de barrière, le MtM, la projection du prochain rappel et les créances utilisent tous les mêmes rangs. Le millésime renvoyé par Structura doit être retransmis sans modification.
+
 ## Termes, marché et conventions
 
 - Le catalogue `athena-pricing-v1` expose le GBM à volatilité constante, identifiant `constant`. Les nouvelles demandes peuvent fournir `model`, `n_paths`, `seed`, `steps_per_year` et `antithetic`. Les valeurs initiales de la simulation viennent du Pricer, soit 20 000 tirages, la graine 42, 52 pas/an et les variantes antithétiques actives. `n_paths` compte les tirages indépendants, soit le nombre de paires avec les antithétiques activées. Le budget Athena limite le produit du nombre de tirages et du nombre estimé de pas à huit millions par valorisation.
-- Dans `terms`, le champ facultatif `maturity_months` accepte un entier de 3 à 120. La fréquence `observation_months` des notes à constats périodiques peut être de 1, 3, 6 ou 12 mois. Quand la maturité est renseignée, la fréquence doit la diviser, et le nombre et le mois civil des constats doivent correspondre à la grille. Les dates ouvrées effectives sont fournies par QISTRA. Les payoffs à constat unique gardent leur constat à échéance. Les requêtes historiques sans `maturity_months` gardent leur échéancier daté et leur format.
-- Produit pilote en EUR sur SX5E Price, nominal normalisé à 100. Les observations et règlements sont datés dans les termes, avec la référence du calendrier source. Structura contrôle le règlement TARGET à J+`settlement_lag`. Au rappel, le coupon annualisé est multiplié par `observation_months / 12` et par le rang du constat. Les seuils `call_barrier` et `protection_barrier` sont en ratios du fixing initial et déclenchent au seuil inclus. Au dernier constat, le test de rappel précède celui de protection.
+- Dans `terms`, le champ facultatif `maturity_months` accepte un entier de 3 à 120. La fréquence `observation_months` des notes à constats périodiques peut être de 1, 3, 6 ou 12 mois. La fréquence doit diviser la maturité renseignée. Les contrats antérieurs à `SX5E-FOLLOWING-V1` contrôlent le nombre et le mois civil des constats transmis par QISTRA. La version Following contrôle les dates effectives complètes, y compris les ajustements au mois suivant. Les payoffs à constat unique gardent leur constat à échéance. Les requêtes historiques sans `maturity_months` gardent leur échéancier daté et leur format.
+- Produit pilote en EUR sur SX5E Price, nominal normalisé à 100. Les observations et règlements sont datés dans les termes, avec la référence du calendrier source. Structura contrôle le règlement TARGET à J+`settlement_lag`. Au rappel, le coupon annualisé est multiplié par `observation_months / 12` et par le nombre de périodes contractuelles écoulées depuis le strike. Les seuils `call_barrier` et `protection_barrier` sont en ratios du fixing initial et déclenchent au seuil inclus. Au dernier constat, le test de rappel précède celui de protection.
 - Chaque job de calcul reçoit la date et la référence de son instantané, le spot, le taux, le dividende, la volatilité et le spread de funding. Les taux, volatilités et coupons sont décimaux. Le modèle pilote est le GBM à paramètres plats. Le funding affecte l'actualisation et les dividendes entrent dans le drift. Les réglages Monte Carlo et la graine figurent dans le reçu. Les fixings historiques ont chacun leur référence, indépendamment du spot de simulation. Aucun chargement de marché ni remplacement automatique de fixing n'intervient dans ce parcours.
 - Le mode `fixed` demande `fixed_coupon`. Le mode `solve_to_target` demande `target_price`, `min_coupon`, `max_coupon` et accepte une tolérance jusqu'à 0,01 EUR par 100. Le moteur exploite la dépendance affine du prix au coupon sur les mêmes trajectoires et vérifie le coupon publié au repricing. Une cible hors bornes retourne `no_coupon_in_bounds` et son reçu. Un résultat qui échoue au contrôle de tolérance produit un job en échec.
 - Le prix, les montants et les valeurs actuelles sont exprimés en EUR par 100 de nominal. Une créance porte un identifiant stable, le constat, le règlement, le montant et sa valeur actuelle. Elle est actualisée sur le temps restant jusqu'au paiement et apparaît lors du constat, y compris pour un règlement le jour même. Le MTM d'une note terminée vaut zéro hors créances et ne déclenche plus de Monte Carlo.
 - Conserver la demande, le reçu et les références de termes et de marché dans le run QISTRA. Les reçus sont des empreintes du calcul de recherche et de ses entrées. Le connecteur QISTRA devra projeter les champs économiques du résultat Structura dans le contrat de lot QISTRA et reprendre les champs supplémentaires dans les éléments d'audit.
+
+### Profils de smile indicatifs
+
+Pour l’Athena classique en EUR natif, le modèle `localvol` du catalogue
+`athena-pricing-v1` expose deux `smile_profiles`. Les profils reproduisent
+les paramètres automatiques du Pricer Structura. La pente et la courbure
+manuelles du modèle doivent être nulles quand la surface est fournie.
+
+| Profil | Identifiant | ρ | η |
+|---|---|---:|---:|
+| Indice | `index` | −0,80 | 1,05 |
+| Actions (Stocks) | `equity` | −0,75 | 0,85 |
+
+À chaque émission et chaque MTM, transmettre la surface complète dans
+`market.vol_surface` avec `version=1`, `mode=automatic`, `profile` égal à
+l’identifiant du profil, `rho`, `eta`, `shape_scale=0.04` et `max_expiry=10`.
+Pour chaque maturité de `tenors` (0,25 à 10 ans), un couple de `atm_nodes`
+associe la maturité à la volatilité ATM datée en fraction après ajustement.
+Le profil modifie la forme du smile. Il laisse le sous-jacent et la source
+de volatilité ATM inchangés. Cette hypothèse de recherche ne constitue
+pas une surface de marché historique.
+
+Le pricer valide les bornes SSVI sur tout l’horizon annoncé, puis la grille
+de volatilité locale aux dates du calcul. Une ATM de 70 % sur dix ans
+échoue au contrôle SSVI du profil Indice. En cas de rejet, conserver
+l’erreur et la date concernée sans réduire le niveau ATM ou changer de profil.
+
+## Ajustement de la protection à l’émission
+
+Sur l’Athena classique en EUR natif, QISTRA peut demander un coupon plancher ou un coupon exact tout en encadrant la protection. Porter la barrière de 70 % à 85 % du fixing initial augmente le risque de perte en capital pour l’investisseur. La recherche retient la première barrière admissible, en commençant par `terms.protection_barrier` et en progressant par pas croissants. Elle inclut le plafond, même si le dernier pas est plus court.
+
+Exemple de bloc `coupon` pour un prix cible de 98 par 100 de nominal et un coupon annuel d’au moins 5 %
+
+```json
+{
+  "mode": "solve_to_target",
+  "target_price": 98,
+  "min_coupon": 0,
+  "max_coupon": 0.20,
+  "price_tolerance": 0.01,
+  "barrier_adjustment": {
+    "objective": "minimum",
+    "target_coupon_rate": 0.05,
+    "maximum_barrier": 0.85,
+    "barrier_step": 0.01
+  }
+}
+```
+
+- En mode `minimum`, le coupon résolu doit atteindre au moins la cible. La note porte le coupon effectivement résolu.
+- En mode `exact`, le prix du coupon demandé doit être à la tolérance près du prix cible. La note porte exactement le coupon demandé. Le prix est contrôlé sur les points de la grille uniquement.
+- Le pas est compris entre 0,001 et 0,50. La grille comporte au maximum 101 essais. La borne maximale doit dépasser la barrière initiale, sans excéder 100 % ni le seuil de rappel. La cible annuelle reste dans les bornes du coupon.
+- Le solveur conserve dans `solver.barrier_search` les réglages, les barrières initiale et choisie et la liste `trials`. Chaque essai indique la barrière, les prix aux bornes, le prix du coupon cible, le coupon résolu s’il existe et le motif de sélection ou de refus. Sans solution, le statut vaut `no_coupon_in_bounds`, le millésime et la barrière retenue sont nuls et le solveur expose les dernières bornes testées.
+- Transmettre le millésime reçu tel quel à chaque MTM et constat. La protection est figée dans `vintage.terms.protection_barrier`. L’absence de `barrier_adjustment` conserve le contrat précédent.
+
+## Évaluation par trajectoires pour Athena classique
+
+Pour les émissions sans ajustement et les MTM de l’Athena classique SX5E en EUR, le service regroupe les trajectoires selon le premier rappel en GBM à volatilité constante et avec au plus quatre constats contractuels. À l’émission avec ajustement, cette projection s’applique aux quatre modèles du catalogue Athena classique et aux fréquences admises. Elle conserve les niveaux simulés aux seuls constats pour réutiliser les mêmes tirages pendant toute la recherche. L’activation dépend de l’empreinte du script PayScript qualifié. Une structure de script incompatible entraîne le retour au calcul général à graine inchangée.
+
+La projection lit les mêmes trajectoires et les mêmes facteurs d’actualisation aux dates de paiement. Elle conserve le rang du coupon après les fixings passés, la priorité du rappel au constat final, l’appariement antithétique et l’ordre des additions. Les calculs de portefeuille consomment le prix, l’intervalle de confiance et les flux de rappel. L’histogramme et les quantiles restent disponibles dans les analyses du Pricer. Les tests de parité comparent les octets de chaque trajectoire actualisée, les flux et les reçus de calcul.
 
 ## Reverse Convertible à barrière européenne
 

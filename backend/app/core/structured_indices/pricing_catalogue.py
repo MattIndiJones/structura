@@ -2,6 +2,8 @@
 
 from typing import Literal
 
+from pydantic import Field
+
 from ..schemas import PricingRequest, UnderlyingParams
 from .schemas import (
     ATHENA_FX_CURRENCIES, ATHENA_FX_MODELS, ATHENA_MODEL_PARAMETERS, ATHENA_STEP_DOWN_MODELS, ATHENA_STEP_DOWN_VERSION,
@@ -23,6 +25,21 @@ class AthenaPricingField(AthenaContract):
     scale: int | None = None
 
 
+class AthenaSmileProfile(AthenaContract):
+    """Automatic SSVI presets matching frontend/src/utils/volSurface.js.
+
+    A dated ATM volatility is supplied by the caller, never by a preset.
+    """
+
+    id: Literal["index", "equity"]
+    label: str
+    rho: float
+    eta: float
+    shape_scale: float = .04
+    max_expiry: float = 10.
+    tenors: tuple[float, ...] = (.25, .5, 1., 2., 3., 5., 7., 10.)
+
+
 class AthenaPricingModel(AthenaContract):
     id: str
     label: str
@@ -30,6 +47,7 @@ class AthenaPricingModel(AthenaContract):
     market_fields: list[AthenaPricingField]
     market_curves: list[Literal["dividend_curve", "yield_curve", "funding_curve"]]
     supports_vol_surface: bool = False
+    smile_profiles: list[AthenaSmileProfile] | None = Field(default=None, exclude_if=lambda value: value is None)
     reference_volatility: float | None = None
 
 
@@ -109,6 +127,10 @@ def athena_pricing_catalogue() -> AthenaPricingCatalogue:
                            [field for field in market_fields if field.name != "volatility"]),
             market_curves=["dividend_curve", "yield_curve", "funding_curve"],
             supports_vol_surface=model == "localvol",
+            smile_profiles=[
+                AthenaSmileProfile(id="index", label="Indice", rho=-.80, eta=1.05),
+                AthenaSmileProfile(id="equity", label="Actions (Stocks)", rho=-.75, eta=.85),
+            ] if model == "localvol" else None,
             reference_volatility=defaults["volatility"],
         ) for model, parameters in ATHENA_MODEL_PARAMETERS.items()],
     )

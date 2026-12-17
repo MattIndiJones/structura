@@ -3,6 +3,7 @@
 from datetime import date, datetime, timedelta, timezone
 import json
 from math import exp, log, pi, sqrt
+import sys
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -991,6 +992,48 @@ def test_option_sell_without_executable_bid_rejects_whole_order(position, target
     execute(book, "TEST.PA", day, 98., SimpleNamespace(request=request), QuoteBook(quotes), orders)
     assert book.positions == previous and book.cash == 10_000. and book.fees == 0.
     assert len(orders) == 1 and orders[0]["kind"] == "rejected" and "prix acheteur" in orders[0]["reason"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop worker transport")
+def test_windows_worker_completes_an_archived_hedge_study_without_spawn(tmp_path, monkeypatch):
+    from sqlmodel import Session, SQLModel, create_engine
+
+    from backend.app.core.compute import hedge_worker
+    from backend.app.db.models import HedgeStudyRun
+    from backend.tests.integrity_fixtures import seeded_session
+
+    def reject_spawn(*args, **kwargs):
+        pytest.fail("The Windows desktop worker must avoid multiprocessing.Process")
+
+    monkeypatch.setattr(hedge_worker.get_context("spawn"), "Process", reject_spawn)
+    monkeypatch.setattr(hedge_worker, "HEDGE_TIMEOUT_SECONDS", 45.)
+    monkeypatch.setenv("STRUCTURA_DATA_DIR", str(tmp_path))
+    engine = create_engine(f"sqlite:///{tmp_path / 'structura.db'}")
+    try:
+        SQLModel.metadata.create_all(engine)
+        tape = {**TAPE["TEST.PA"], "spot_sessions": TAPE["TEST.PA"]["days"],
+                "start": "2023-12-01", "end": "2024-04-08"}
+        with seeded_session(engine) as session:
+            parent = HedgeStudyRun(owner_id=1, label="Source", status="completed", progress="",
+                                   request_json=study().model_dump_json(), tape_json=json.dumps({"TEST.PA": tape}))
+            session.add(parent)
+            session.flush()
+            job = HedgeStudyRun(owner_id=1, parent_id=parent.id, label="Rejeu", status="queued", progress="",
+                                request_json=study(parent_id=parent.id).model_dump_json())
+            session.add(job)
+            session.flush()
+            job_id = job.id
+            session.commit()
+
+        assert hedge_worker.run_hedge_process(job_id, lambda: False) is None
+        with Session(engine) as session:
+            job = session.get(HedgeStudyRun, job_id)
+            assert job.status == "completed", job.progress
+            strategies = json.loads(job.result_json)["cases"][0]["strategies"]
+            assert {strategy["name"] for strategy in strategies} == {"Produit seul", "Delta quotidien"}
+            assert all(strategy["pnl"] is not None for strategy in strategies)
+    finally:
+        engine.dispose()
 
 
 def test_api_keeps_market_and_reuses_marks_in_a_new_saved_run(tmp_path, monkeypatch):
