@@ -30,7 +30,7 @@ class RatesMarketError(ValueError):
 
 
 class RatesSource(FrozenModel):
-    kind: Literal["synthetic", "observed", "indicative"]
+    kind: Literal["synthetic", "observed", "indicative", "deal_lifecycle"]
     provider: Identifier
     reference: Identifier
 
@@ -131,6 +131,10 @@ class _ValidatedObservation(_VersionedSource):
 
     def eligible_at(self, cutoff: datetime) -> bool:
         return self.status == "validated" and super().eligible_at(cutoff)
+
+    def eligible_lifecycle_at(self, cutoff: datetime) -> bool:
+        return (self.status == "validated" and self.source.kind == "deal_lifecycle"
+                and self.validated_at is not None and max(self.available_at, self.validated_at) <= cutoff)
 
 
 class SelectedEuriborFixing(_ValidatedObservation):
@@ -285,7 +289,8 @@ def _open_state(payment_date: Date, valuation_date: Date, allow_overdue_payments
 
 
 def prepare_rates_market(product: Product, valuation_date: Date, cutoff: datetime,
-                         market: RatesMarket, *, allow_overdue_payments: bool = False) -> RatesMarketSelection:
+                         market: RatesMarket, *, allow_overdue_payments: bool = False,
+                         use_deal_lifecycle: bool = False) -> RatesMarketSelection:
     """Select eligible versions and cover contractual dates using a frozen schedule."""
     schedule = _validate_product(product)
     zone = ZoneInfo(_POLICY_ZONE)
@@ -297,14 +302,17 @@ def prepare_rates_market(product: Product, valuation_date: Date, cutoff: datetim
     discount = _select_curve(market.discount, "discount", valuation_date, cutoff)
     projection = _select_curve(market.projection, "projection", valuation_date, cutoff)
 
+    def eligible(item: _ValidatedObservation) -> bool:
+        return item.eligible_lifecycle_at(cutoff) if use_deal_lifecycle else item.eligible_at(cutoff)
+
     fixings_by_date: dict[Date, list[EuriborFixing]] = {}
     for fixing in market.fixings:
-        if (fixing.currency, fixing.index, fixing.tenor) == _FIXING_IDENTITY and fixing.eligible_at(cutoff):
+        if (fixing.currency, fixing.index, fixing.tenor) == _FIXING_IDENTITY and eligible(fixing):
             fixings_by_date.setdefault(fixing.observation_date, []).append(fixing)
     payments_by_flow: dict[str, list[PaymentConfirmation]] = {}
     for payment in market.payments:
         if (payment.schedule_fingerprint == schedule.fingerprint
-                and payment.effect_date <= valuation_date and payment.eligible_at(cutoff)):
+                and payment.effect_date <= valuation_date and eligible(payment)):
             payments_by_flow.setdefault(payment.flow_id, []).append(payment)
 
     selected_fixings: dict[Date, SelectedEuriborFixing] = {}

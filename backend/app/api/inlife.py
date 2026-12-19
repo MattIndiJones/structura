@@ -21,19 +21,23 @@ FONT partie de la valeur, et aucune simulation ne les reconstitue.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, timedelta
+import json
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from ..core.simulation_grid import GridFrequency
 from ..core.simulation_grid import smile_grid_notice, with_request_grid
 from ..core.payscript.engine import _simulation_axis
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from sqlmodel import Session, select
 
 from ..core.inlife_valuation import (
     InLifeProduct, ValuationError, VariantTerms, build_residual,
 )
 from ..core.lifecycle_controls import path_dependency_reasons
+from ..core.official_history import OfficialHistory, read_official_history
 from ..core.payscript.engine import compute_greeks
 from ..core.compute_budget import (
     MAX_SCRIPT_CHARS,
@@ -47,8 +51,12 @@ from ..core.schemas import UnderlyingParams, VariantOverrides, validate_term_cur
 from ..core.valuation_context import (
     ValuationContext, build_pricing_receipt, run_valuation,
 )
-from ..db.models import User
-from ..services.market_data import load_hist_prices
+from ..db.database import engine
+from ..db.models import Deal, DealEvent, User
+from ..runtime import business_today
+from ..services.business_access import can_read_deal
+from ..services.market_data import load_hist_prices, market_data_provider_for_deal
+from ..services.product_repository import ProductError, load_product
 from ..core.compute.pricing_progress import report_pricing_progress
 from .auth import get_current_pricer
 from .auth import receipt_signing_secret
@@ -107,6 +115,11 @@ class InLifePricingRequest(BaseModel):
     # Niveau initial constaté par sous-jacent, en absolu. Vide, on prend la
     # clôture NUE à la date de strike — ce que le term sheet appelle le strike.
     strike_levels: dict[str, float] = Field(default_factory=dict)
+    # The worker receives a server-resolved snapshot, never a client-supplied
+    # list of claimed official fixings.
+    deal_id: Optional[int] = Field(default=None, gt=0)
+    deal_contract_version: Optional[int] = Field(default=None, gt=0)
+    _booked_history: tuple[OfficialHistory, str] | None = PrivateAttr(default=None)
 
     # Avenant : les termes de la variante, qui ne valent que pour la vie
     # restante. Absent, on valorise le produit tel qu'il a été émis.
@@ -126,6 +139,78 @@ class InLifePricingRequest(BaseModel):
     @classmethod
     def fixed_monte_carlo_seed(cls, _value) -> int:
         return 42
+
+    @model_validator(mode="after")
+    def validate_deal_reference(self):
+        if self.deal_id is None and self.deal_contract_version is not None:
+            raise ValueError("La version contractuelle doit être associée à un deal.")
+        if self.deal_id is not None and self.strike_levels:
+            raise ValueError("Pour un deal booké, le fixing initial provient du registre officiel.")
+        return self
+
+
+def prepare_booked_history(req: InLifePricingRequest, current: User | None) -> InLifePricingRequest:
+    """Authorize and freeze the official history when accepting the calculation."""
+    if req.deal_id is None or req._booked_history is not None:
+        return req
+    if current is None:
+        raise HTTPException(404, "Deal introuvable.")
+    with Session(engine) as session:
+        deal = session.get(Deal, req.deal_id)
+        if not deal or not can_read_deal(deal, current, session):
+            raise HTTPException(404, "Deal introuvable.")
+        if req.deal_contract_version is not None and req.deal_contract_version != deal.contract_version:
+            raise HTTPException(409, {"code": "DEAL_CONTRACT_VERSION_MISMATCH",
+                "message": "Le contrat a été modifié. Rouvrez le deal avant de recalculer."})
+        if deal.product_id is None:
+            raise HTTPException(409, {"code": "DEAL_PRODUCT_MISSING",
+                "message": "Le deal ne possède pas de Product canonique."})
+        try:
+            product = load_product(session, deal.product_id)
+            product.terms.require_complete()
+        except ProductError as exc:
+            raise HTTPException(exc.status, {"code": exc.code, "message": str(exc)}) from exc
+        except ValueError as exc:
+            raise HTTPException(409, {"code": "PRODUCT_TERMS_INCOMPLETE", "message": str(exc)}) from exc
+        if deal.product_terms_version != product.terms_version:
+            raise HTTPException(409, {"code": "PRODUCT_TERMS_VERSION_MISMATCH",
+                "message": "Le deal ne référence pas la version courante de ses termes Product."})
+        terms = product.terms
+        contract = (terms.script, terms.strike_date, terms.value_date, terms.maturity_date,
+                    terms.payment_date, (terms.settlement_ccy or "").strip().upper(),
+                    [(u.name, u.ticker, u.ccy) for u in terms.underlyings])
+        requested = (req.script, req.strike_date, req.value_date, req.maturity_date,
+                     req.payment_date, req.settlement_ccy.strip().upper(),
+                     [(u.name, u.ticker, u.ccy) for u in req.underlyings])
+        if contract != requested:
+            raise HTTPException(409, {"code": "DEAL_PRICING_TERMS_MISMATCH",
+                "message": "Les termes transmis ne correspondent pas au contrat booké. Rouvrez le deal."})
+        valuation = req.valuation_date or req.strike_date
+        if valuation > business_today():
+            raise HTTPException(422, "La date de valorisation ne peut pas être future.")
+        if deal.trade_date and valuation.isoformat() < deal.trade_date:
+            raise HTTPException(422, "La date de valorisation ne peut pas précéder la date de trade.")
+        events = session.exec(select(DealEvent).where(DealEvent.deal_id == deal.id)
+                              .order_by(DealEvent.event_index)).all()
+        history = read_official_history(session, deal, events, valuation)
+        if valuation >= req.strike_date and not history.strike:
+            # Keep the same explicit legacy reference as Booking when a
+            # stored initial level predates the versioned fixing register.
+            legacy = next((e for e in events if e.t_years == 0 and not e.current_fixing_version_id), None)
+            legacy_strike = json.loads(legacy.spots_json or "{}") if legacy else {}
+            if not legacy_strike:
+                raise HTTPException(409, {"code": "DEAL_STRIKE_FIXING_UNAVAILABLE",
+                    "message": "Le deal ne possède pas de fixing initial enregistré à cette date."})
+            history = replace(history, strike=legacy_strike,
+                              evidence={**history.evidence, "strike_authority": "LEGACY_UNVERIFIED"})
+        canonical = terms.pricing_fields()
+        prepared = req.model_copy(update={
+            "deal_contract_version": deal.contract_version,
+            "user_params": canonical["user_params"], "constats": canonical["constats"],
+            "frozen_schedule": canonical["frozen_schedule"],
+        })
+        prepared._booked_history = (history, market_data_provider_for_deal(deal, session))
+        return prepared
 
 
 def _snapshot_underlying(u: UnderlyingParams) -> dict:
@@ -335,8 +420,11 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
     # supplied by the request; an unavailable historical feed cannot block it.
     if not pre_strike:
         report_pricing_progress("history")
+    booked = getattr(req, "_booked_history", None)
+    if getattr(req, "deal_id", None) is not None and booked is None:
+        raise HTTPException(409, "Le registre officiel du deal doit être chargé avant le calcul.")
     px = ({"dates": [], "prices": {}} if pre_strike else
-          load_hist_prices(tickers, debut, valuation.isoformat()))
+          load_hist_prices(tickers, debut, valuation.isoformat(), **({"provider": booked[1]} if booked else {})))
     if "error" in px:
         raise HTTPException(422, px["error"])
     dates_list, prices = px.get("dates", []), px.get("prices", {})
@@ -357,6 +445,10 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
         raise HTTPException(422, detail)
 
     niveaux = dict(getattr(req, "strike_levels", None) or {})
+    if booked and not pre_strike:
+        history = booked[0]
+        prices, dates_list = history.overlay(prices, dates_list)
+        niveaux = history.strike
     if not niveaux and not pre_strike:
         au_strike = _closes_at(prices, dates_list, req.strike_date.isoformat())
         for u in req.underlyings:
@@ -424,6 +516,7 @@ def price_in_life(
     req: InLifePricingRequest,
     current: Annotated[User, Depends(get_current_pricer)],
 ):
+    req = prepare_booked_history(req, current)
     ctx = build_request_residual(req, variant_terms_or_none(req))
     residuel = ctx.residuel
     produit = ctx.produit
@@ -599,6 +692,7 @@ def price_in_life(
                          if residuel.norm_spots else None),
             "performances": perfs,
             "strike_levels": niveaux,
+            **({"fixing_registry": req._booked_history[0].evidence} if req._booked_history else {}),
         },
     }
 
@@ -635,13 +729,16 @@ def implied_funding(
     ne capture pas, smile en tête. C'est un spread implicite au sens propre,
     pas une mesure de crédit pure — et il faut le lire comme tel.
     """
+    req = prepare_booked_history(req, current)
+    base = InLifePricingRequest(**req.model_dump(exclude={"target_price", "lo", "hi", "tol", "max_iter"}))
+    base._booked_history = req._booked_history
+
     def prix(spread: float) -> float:
-        sonde = req.model_copy(update={"funding_spread": spread,
+        sonde = base.model_copy(update={"funding_spread": spread,
                                         "funding_curve": [],
                                         "compute_greeks": False,
                                         "selected_greeks": []})
-        res = price_in_life(InLifePricingRequest(**sonde.model_dump(
-            exclude={"target_price", "lo", "hi", "tol", "max_iter"})), current)
+        res = price_in_life(sonde, current)
         if res.get("early_recall"):
             raise HTTPException(422, res["message"])
         return res["price"]

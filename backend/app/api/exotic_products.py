@@ -18,11 +18,14 @@ from ..db.database import get_session
 from ..db.models import User
 from ..services.exotic_deal_valuation import (
     ExoticDealExplainRequest, ExoticDealMtm, ExoticDealMtmRequest, ExoticDealReplay,
-    exotic_mtm_history, explain_exotic_mtm, replay_exotic_mtm, stage_exotic_mtm,
+    _FrozenMtm, _present, _read, _run, exotic_mtm_history, explain_exotic_mtm, replay_exotic_mtm, stage_exotic_mtm,
 )
 from ..services.exotic_product import ExoticProductCalculation, booking_diagnostics, read_exotic_calculation, retain_exotic_price
 from ..services.exotic_product_booking import ExoticBookingRequest, exotic_transaction_format, stage_exotic_booking
-from ..services.exotic_product_lifecycle import FactDecision, FactLedger, FactProposal, FactRow, decide_exotic_fact, propose_exotic_fact, read_exotic_ledger
+from ..services.exotic_product_lifecycle import (
+    FactDecision, FactLedger, FactProposal, FactRow, decide_exotic_fact, load_exotic_deal_scope,
+    propose_exotic_fact, read_exotic_ledger,
+)
 from ..services.native_write_policy import native_writes_enabled
 from ..services.product_repository import ProductError
 
@@ -49,6 +52,10 @@ class ExoticProductResponse(BaseModel):
     booking_eligible: bool
     booking_diagnostics: tuple[str, ...] = ()
     transaction_format: str
+
+
+class ExoticDealMtmArchive(ExoticDealMtm):
+    context: _FrozenMtm
 
 
 class ExoticBookedResponse(BaseModel):
@@ -163,6 +170,18 @@ def value_exotic_deal(deal_id: int, body: ExoticDealMtmRequest, current: PricerU
 def list_exotic_mtm(deal_id: int, current: CurrentUser, session: Database) -> tuple[ExoticDealMtm, ...]:
     try:
         return exotic_mtm_history(session, deal_id, current)
+    except ValueError as exc:
+        _fail(exc)
+
+
+@lifecycle_router.get("/{deal_id}/exotics/valuations/{run_id}")
+def reopen_exotic_mtm(deal_id: int, run_id: int, current: CurrentUser, session: Database) -> ExoticDealMtmArchive:
+    """Restore the stored result and inputs without depending on the current pricer."""
+    try:
+        load_exotic_deal_scope(session, deal_id, current)
+        row = _run(session, deal_id, run_id)
+        inputs, result = _read(row)
+        return ExoticDealMtmArchive(**_present(row, inputs, result).model_dump(), context=inputs)
     except ValueError as exc:
         _fail(exc)
 

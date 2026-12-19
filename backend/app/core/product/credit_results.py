@@ -113,12 +113,12 @@ def result_for(product: Product, case: CreditCase, cutoff: datetime, *, state: C
 
 
 def analytic_value(product: Product, case: CreditCase, cutoff: datetime, *, recovery: float,
-                   funding_bps: float) -> tuple[CreditResult, dict]:
+                   funding_bps: float, booked: bool = False) -> tuple[CreditResult, dict]:
     terms = product.terms
     nominal, side = product.intent.nominal, 1 if product.intent.side == "BUY" else -1
     is_cds = isinstance(terms, CDSTerms)
     initial = case == "INITIAL-DATED"
-    dated = initial or case == "JULY-BEFORE"
+    dated = initial or case == "JULY-BEFORE" or booked
     quotes = benchmark_quotes(case)
     protected_from = 0.0
     if initial:
@@ -129,14 +129,15 @@ def analytic_value(product: Product, case: CreditCase, cutoff: datetime, *, reco
     calibration = calibrate_survival(quotes, discount=SYNTHETIC_OIS, recovery=CALIBRATION_RECOVERY)
     maturity, coupons, periods, accrued, principal_payment, principal_date = 5.0, None, (), 0.0, None, None
     if dated:
-        valuation_date = cutoff.date()
+        valuation_date = cutoff.astimezone(_PARIS).date() if booked else cutoff.date()
 
         def year(day):
             return (day - valuation_date).days / 365
 
         coupon_leg = next(leg for leg in product.native_schedule.legs if leg.kind == ("premium" if is_cds else "fixed_coupon"))
-        periods = tuple(period for period in coupon_leg.periods if period.credit_observation_date >= valuation_date
-                        and period.payment_date >= valuation_date)
+        periods = tuple(period for period in coupon_leg.periods if period.payment_date >= valuation_date and (
+            period.credit_observation_date > valuation_date if booked else period.credit_observation_date >= valuation_date
+        ))
         if not periods:
             raise CreditPricingError("CREDIT_DATES_INVALID", "L’échéancier ne porte aucun coupon futur à l’arrêté.")
         maturity = year(periods[-1].credit_observation_date) + (1 / 365 if is_cds else 0)
@@ -146,10 +147,12 @@ def analytic_value(product: Product, case: CreditCase, cutoff: datetime, *, reco
                                      year_fraction=period.year_fraction) for period in periods)
         first = periods[0]
         accrued = max(0, (valuation_date - first.accrual_start).days) / 360
-        if initial and is_cds:
+        if initial and is_cds and not booked:
             settlement = next(leg.events[0] for leg in product.native_schedule.legs if leg.kind == "initial_settlement")
             accrued = settlement.accrued_days / 360
             protected_from = year(terms.effective_date)
+        if booked and is_cds:
+            protected_from = max(0.0, year(terms.effective_date))
         if not is_cds:
             principal_date = next(leg.events[0].date for leg in product.native_schedule.legs if leg.kind == "principal")
             principal_payment = year(principal_date)
@@ -192,7 +195,7 @@ def analytic_value(product: Product, case: CreditCase, cutoff: datetime, *, reco
                    metric("par_coupon", "Coupon au pair", base.par_coupon_fraction, "fraction"))
         additional_flows = (
             CreditFlow(flow_id=(next(leg.events[0].flow_id for leg in product.native_schedule.legs if leg.kind == "principal")
-                                if initial else "cln-survival-principal"), label="Principal sur survie", state="expected",
+                                if initial or booked else "cln-survival-principal"), label="Principal sur survie", state="expected",
                        payment_date=principal_date, time_years=None if dated else maturity,
                        amount_eur=side * nominal, pv_eur=side * base.survival_principal_pv_eur),
             CreditFlow(flow_id="cln-default-redemption-expected", label="Remboursement attendu au défaut", state="expected",

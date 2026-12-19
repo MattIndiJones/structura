@@ -68,6 +68,7 @@ from .api.rates_pricer import router as rates_pricer_router
 from .api.credit_pricer import router as credit_pricer_router
 from .api.native_reports import router as native_reports_router
 from .api.native_template_booking import router as native_template_booking_router
+from .api.native_template_valuation import router as native_template_valuation_router
 from .api.exotic_pricer import router as exotic_pricer_router
 from .api.exotic_summary import router as exotic_summary_router
 from .api.exotic_payscript import router as exotic_payscript_router
@@ -251,6 +252,7 @@ app.include_router(rates_pricer_router)
 app.include_router(credit_pricer_router)
 app.include_router(native_reports_router)
 app.include_router(native_template_booking_router)
+app.include_router(native_template_valuation_router)
 app.include_router(exotic_pricer_router)
 app.include_router(exotic_summary_router)
 app.include_router(exotic_payscript_router)

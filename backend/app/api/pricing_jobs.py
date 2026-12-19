@@ -23,7 +23,7 @@ from ..core.schemas import (BacktestCompareRequest, BacktestRequest, GridRequest
 from ..db.models import User
 from ..services.common_market import resolve_pricing_spots
 from .auth import get_current_pricer
-from .inlife import ImpliedFundingRequest, InLifePricingRequest
+from .inlife import ImpliedFundingRequest, InLifePricingRequest, prepare_booked_history
 from .contracts import ContractRoute, returns
 from .responses import PricingJob
 
@@ -50,12 +50,12 @@ def submit_price(req: PricingRequest, current: Pricer):
 
 @router.post("/in-life", status_code=202, responses=returns(PricingJob, status_code=202))
 def submit_in_life(req: InLifePricingRequest, current: Pricer):
-    return _submit("in_life", req, current)
+    return _submit("in_life", prepare_booked_history(req, current), current)
 
 
 @router.post("/implied-funding", status_code=202, responses=returns(PricingJob, status_code=202))
 def submit_implied_funding(req: ImpliedFundingRequest, current: Pricer):
-    return _submit("implied_funding", req, current)
+    return _submit("implied_funding", prepare_booked_history(req, current), current)
 
 
 @router.post("/profile", status_code=202, responses=returns(PricingJob, status_code=202))

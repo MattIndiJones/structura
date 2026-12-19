@@ -81,7 +81,8 @@ class NativeValuationContext(NativeValuationInputs):
 
 def prepare_native_context(product: Product, *, valuation_date: date, cutoff: datetime,
                            market: NativeMarket | IsdaMarketSelection, value_date: date | None = None,
-                           allow_draft: bool = False, allow_overdue_rates_payments: bool = False) -> NativeValuationContext:
+                           allow_draft: bool = False, allow_overdue_rates_payments: bool = False,
+                           use_deal_lifecycle: bool = False) -> NativeValuationContext:
     terms = product.terms
     schedule = product.native_schedule
     if not isinstance(terms, (FRNTerms, IRSTerms, CDSTerms)):
@@ -105,7 +106,8 @@ def prepare_native_context(product: Product, *, valuation_date: date, cutoff: da
         readiness = "ready_for_curve_construction_and_conversion"
     elif isinstance(terms, (FRNTerms, IRSTerms)) and isinstance(market, RatesMarket):
         selection = prepare_rates_market(product, valuation_date, cutoff, market,
-                                         allow_overdue_payments=allow_overdue_rates_payments)
+                                         allow_overdue_payments=allow_overdue_rates_payments,
+                                         use_deal_lifecycle=use_deal_lifecycle)
         readiness = "ready_for_pricing"
     else:
         raise NativeMarketError("MARKET_INSTRUMENT_MISMATCH", "Le jeu de marché est incompatible avec l’instrument.")

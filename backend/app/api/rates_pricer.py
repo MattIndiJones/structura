@@ -121,6 +121,8 @@ def _resolve_product(body: RatesPriceRequest, session: Session, user: User) -> P
         if (product.revision, product.terms_version) != (body.expected_revision, body.expected_terms_version):
             raise ProductError("PRODUCT_REVISION_STALE", "Le dossier a changé. Rechargez le produit.")
         _require_rates_product(product)
+        if product.execution is not None:
+            raise ProductError("NATIVE_DEAL_MTM_REQUIRED", "Valorisez ce Deal depuis son registre officiel.")
     else:
         product = Product(terms=body.terms, intent=body.intent)
     diagnostics = native_draft_diagnostics(product)

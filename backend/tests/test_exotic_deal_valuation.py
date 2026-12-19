@@ -121,8 +121,23 @@ def test_booked_cms_replays_fixing_receivable_cash_and_pnl(native_recipe_client,
     client.current["user"] = client.session.get(User, 1)
     replay = _response(client.post(path + f"/valuations/{paid['valuation_run_id']}/replay"))
     assert replay == {"matched": True, "valuation": paid}
+    url = path + f"/valuations/{fixed['valuation_run_id']}"
+    with monkeypatch.context() as archived:
+        archived.setattr(exotic_deal_valuation, "_calculation", lambda *_: pytest.fail("Archive read recalculated"))
+        reopened = _response(client.get(url))
+    context = reopened.pop("context")
+    assert reopened == fixed
+    assert context["cutoff"] == fixed["cutoff"]
+    assert context["product"]["terms_version"] == 1
+    assert context["product"]["native_schedule"]["fingerprint"] == schedule["fingerprint"]
+    settings = context["booking_scenario"]["settings"]
+    assert {key: settings[key] for key in body["settings"]} == body["settings"]
+    assert context["facts"][0]["id"] == fixing["id"]
+    assert context["facts"][0]["fact"] == fixing["fact"]
+    assert client.get(url.rsplit("/", 1)[0] + "/9999").status_code == 404
     client.current["user"] = client.users["bob"]
     assert client.get(path + "/valuations").status_code == 404
+    assert client.get(url).status_code == 404
 
 
 def test_booked_cln_rolls_default_recovery_claim_and_late_payment(native_recipe_client, monkeypatch):
@@ -185,3 +200,19 @@ def test_booked_cln_rolls_default_recovery_claim_and_late_payment(native_recipe_
     assert comparison["contractual_pnl_eur"] == 0
     assert len(comparison["cash"]) == 1
     assert client.post(path + "/facts", json={**settlement, "command_key": "cln-duplicate-cash"}).status_code == 409
+    url = path + f"/valuations/{claim['valuation_run_id']}"
+    with monkeypatch.context() as archived:
+        archived.setattr(exotic_deal_valuation, "_calculation", lambda *_: pytest.fail("Archive read recalculated"))
+        reopened = _response(client.get(url))
+    context = reopened.pop("context")
+    assert reopened == claim
+    assert context["cutoff"] == claim["cutoff"]
+    assert context["product"]["terms_version"] == 1
+    assert context["product"]["native_schedule"]["fingerprint"] == schedule["fingerprint"]
+    settings = context["booking_scenario"]["credit"]["settings"]
+    assert {key: settings[key] for key in body["credit"]["settings"]} == body["credit"]["settings"]
+    facts = {row["event_id"]: row["fact"] for row in context["facts"]}
+    assert facts["credit:default"]["kind"] == "credit_default"
+    assert facts["credit:recovery"]["recovery_fraction"] == .35
+    assert "credit:settlement" not in facts
+    assert _response(client.post(url + "/replay")) == {"matched": True, "valuation": claim}

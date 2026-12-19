@@ -1,5 +1,6 @@
 """Read governed fixing versions and overlay contractual dates for valuation."""
 from copy import deepcopy
+from dataclasses import dataclass
 from math import isfinite
 import json
 
@@ -8,7 +9,24 @@ from fastapi import HTTPException
 from ..db.models import OfficialFixingVersion
 
 
-def official_history(session, deal, events, prices, dates, asof):
+@dataclass(frozen=True)
+class OfficialHistory:
+    asof: str
+    tickers: tuple[str, ...]
+    rows: dict
+    strike: dict
+    evidence: dict
+
+    def overlay(self, prices, dates):
+        # Add an official date only with the complete contractual basket.
+        combined = sorted({d for d in dates if d <= self.asof} | set(self.rows))
+        original = {d: i for i, d in enumerate(dates)}
+        overlaid = {tk: [self.rows[d][tk] if d in self.rows else prices[tk][original[d]]
+                        for d in combined] for tk in self.tickers}
+        return overlaid, combined
+
+
+def read_official_history(session, deal, events, asof):
     underlyings = json.loads(deal.underlyings_json or "[]")
     names = {u["name"]: u["ticker"] for u in underlyings}
     rows, versions, strike = {}, [], {}
@@ -41,13 +59,13 @@ def official_history(session, deal, events, prices, dates, asof):
                          "version": version.version, "record_sha256": version.record_sha256})
         if event.t_years == 0 and event.parent_event_id is None:
             strike = values
-    # Add missing contractual dates without manufacturing observations for
-    # another ticker. Each official row contains the complete contractual basket.
-    combined = sorted({d for d in dates if d <= asof.isoformat()} | set(rows))
-    original = {d: i for i, d in enumerate(dates)}
-    overlaid = {tk: [rows[d][tk] if d in rows else prices[tk][original[d]]
-                    for d in combined] for tk in names.values()}
     evidence = {"authority": "OFFICIAL_FIXINGS_WITH_PROVIDER_HISTORY" if versions else "INDICATIVE_PROVIDER_HISTORY",
                 "official_fixings": versions, "official_dates": sorted(rows),
                 "provider_history_overridden": bool(versions)}
-    return overlaid, combined, deepcopy(strike), evidence
+    return OfficialHistory(asof.isoformat(), tuple(names.values()), rows, deepcopy(strike), evidence)
+
+
+def official_history(session, deal, events, prices, dates, asof):
+    history = read_official_history(session, deal, events, asof)
+    overlaid, combined = history.overlay(prices, dates)
+    return overlaid, combined, history.strike, history.evidence

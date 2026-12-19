@@ -121,6 +121,8 @@ def _resolve_product(body: CreditPriceRequest, session: Session, user: User) -> 
         _require_credit_terms(product)
         if (product.revision, product.terms_version) != (body.expected_revision, body.expected_terms_version):
             raise ProductError("PRODUCT_REVISION_STALE", "Le dossier a changé. Rechargez le produit.")
+        if product.execution is not None:
+            raise ProductError("NATIVE_DEAL_MTM_REQUIRED", "Valorisez ce Deal depuis son registre officiel.")
     missing = native_draft_diagnostics(product)
     if missing:
         raise ProductError("PRODUCT_DRAFT_INCOMPLETE", " ".join(missing), 422)
