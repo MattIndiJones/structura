@@ -46,10 +46,39 @@ def test_http_kid_full_price_preserves_payment_value_dates_and_curve(authenticat
     assert cell["net_flows"] == [{"t": round(payment_t - value_t, 6), "cf": 10000.}]
 
 
+def test_http_kid_uses_date_of_investment_for_the_intermediate_mark(authenticated_client, monkeypatch):
+    authenticated_client.app.include_router(kid.router)
+    real_replay = kid.run_mark_to_future
+    replay_dates = []
+
+    def bounded_replay(*args, **kwargs):
+        replay_dates.extend(kwargs["mtm_dates"])
+        kwargs.update(n_outer=4, n_inner=8)
+        return real_replay(*args, **kwargs)
+
+    monkeypatch.setattr(kid, "run_mark_to_future", bounded_replay)
+    data = payload(strike_date="2027-01-05", value_date="2027-01-07",
+                   payment_date="2029-01-08")
+    data["T"] = 2.
+    response = authenticated_client.post("/api/kid/compute", json=data)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    value_t = round(2 / 365.25, 6)
+    payment_t = round(734 / 365.25, 6)
+    assert replay_dates == [1. + value_t]
+    assert result["T_rhp"] == round(2. - value_t, 4)
+    one_year, full = result["horizons"]
+    expected_mark = 10000 * math.exp(-.03 * (payment_t - value_t - 1.))
+    assert one_year["T"] == 1.
+    assert one_year["modere"]["net_flows"] == [{"t": 1., "cf": round(expected_mark, 2)}]
+    assert full["modere"]["net_flows"] == [{"t": round(payment_t - value_t, 6), "cf": 10000.}]
+    assert result["var_975"] == round(math.exp(-.03 * (payment_t - value_t)), 6)
+
+
 @pytest.mark.parametrize("hypothesis", [
     {"funding_spread": .02}, {"funding_curve": [[1., .02]]},
     {"barrier_monitoring": "continuous"},
-    {"strike_date": "2026-01-01", "value_date": "2026-01-05"},
+    {"strike_date": "2026-01-01", "value_date": "2025-12-30"},
 ])
 def test_http_intermediate_kid_refuses_unsupported_context_before_mc(authenticated_client, monkeypatch, hypothesis):
     authenticated_client.app.include_router(kid.router)

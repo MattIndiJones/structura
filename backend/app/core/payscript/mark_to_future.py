@@ -14,7 +14,10 @@ from ..simulation_grid import grid_frequency, with_simulation_grid
 from .parser import CompiledEvent, CompiledScript
 from .time_grid import durations as _durations, step_at as _step_at, time_at as _time_at
 from .diffusion import _atm_step_vols, _simulate_gbm, _simulate_heston, _simulate_lsv, _simulate_lv, _simulate_sabr, cholesky, validate_model
-from .evaluation import _basket_references, _constater, _eval_paths, _fusionner_realise, _rangs_observation, cle_de_fenetre
+from .evaluation import (
+    _basket_references, _constater, _eval_paths, _fixer_le_strike_sur_les_trajectoires,
+    _fusionner_realise, _rangs_observation, cle_de_fenetre,
+)
 from .local_vol import _build_lv_grid
 from .mc_axis import SY, _event_schedule, _simulation_axis
 from .rates import _build_rate_term
@@ -295,9 +298,53 @@ MTF_PRICER_MODELS = frozenset(('constant', 'heston', 'sabr', 'localvol', 'lsv'))
 
 
 @with_simulation_grid
-def mtf_simulation_axis(script, maturity, marks, aligned_grid):
+def mtf_simulation_axis(script, maturity, marks, aligned_grid, *, strike_set_t=None):
     horizon = maturity if aligned_grid else max(maturity, marks[-1])
-    return _simulation_axis(horizon, script, [maturity, *marks])
+    return _simulation_axis(horizon, script, [maturity, strike_set_t, *marks])
+
+
+def _mtf_forward_step(script, strike_set_t, maturity, intervals, *, aligned_grid, model):
+    """Map a supported single deferred fixing to its exact diffusion step."""
+    if strike_set_t is None:
+        return 0
+    if not aligned_grid or model == "lsv":
+        raise ValueError("Le MTF avant fixing exige le mode Pricer et un modèle sans levier LSV.")
+    if not math.isfinite(strike_set_t) or not 0 < strike_set_t < maturity:
+        raise ValueError("Le fixing initial du MTF doit être entre la valorisation et la maturité.")
+    if script.strike_fix_dates or script.strike_fix_reduction:
+        raise ValueError("Le MTF avant fixing ne couvre pas les fenêtres de fixing initial STRIKE_FIX.")
+    for event in script.events:
+        if event.type != "AT":
+            continue
+        if any(t < strike_set_t - 1e-9 for t in (event.dates or [])) or any(
+                t < strike_set_t - 1e-9 for window in (event.window_dates or []) for t in window):
+            raise ValueError("Le MTF avant fixing ne couvre pas les observations antérieures au fixing initial.")
+    step = _step_at(intervals, strike_set_t)
+    if not step or abs(_time_at(intervals, step) - strike_set_t) > 1e-9:
+        raise ValueError("La grille du MTF doit contenir la date exacte du fixing initial.")
+    return step
+
+
+def _mtf_observed_paths(script, paths, intervals, step_map, underlyings, *,
+                        fix_state=None, realized=None, strike_step=0, known_strike=None):
+    """Evaluate payoffs relative to a newly simulated or already fixed S0.
+
+    The diffusion always works in the original market coordinates. In particular,
+    the Dupire smile and the Heston/SABR factors are carried through the mark.
+    """
+    references = _basket_references(underlyings)
+    initial_ratio = known_strike
+    if strike_step:
+        initial_ratio = paths[strike_step]
+        paths, _, _ = _fixer_le_strike_sur_les_trajectoires(paths, strike_step)
+    elif known_strike is not None:
+        paths = paths / known_strike[None, :, :]
+    if initial_ratio is not None and references is not None:
+        references = np.asarray(references)[:, None] * initial_ratio
+    steps = paths.shape[0] - 1
+    observed, _, _, levels = _constater(script, paths, steps, len(underlyings), paths.shape[2],
+                                        None, None, fix_state, step_map, realized, dt=intervals)
+    return observed, levels, references
 
 
 def _mtf_model_paths(model, underlyings, r, L, intervals, count, rng, spot,
@@ -321,8 +368,9 @@ def _mtf_model_paths(model, underlyings, r, L, intervals, count, rng, spot,
 
 
 def _mtf_outer_state(model, underlyings, corr, r, marks, count, seed, spot, intervals, step_vols=None,
-                     *, wing_diagnostics=None, lsv_leverage=None, local_vol_anchor=None):
-    if model == 'constant':
+                     *, wing_diagnostics=None, lsv_leverage=None, local_vol_anchor=None,
+                     outer_simulator=None):
+    if model == 'constant' and outer_simulator is None:
         return (_simulate_mtf_outer(underlyings, corr, r, marks, count, seed,
                                     spot_mult=spot, time_steps=intervals, step_vols=step_vols), None, None)
     steps, assets = len(intervals), len(underlyings)
@@ -339,6 +387,9 @@ def _mtf_outer_state(model, underlyings, corr, r, marks, count, seed, spot, inte
         local_grid += (lsv_leverage,)
     if local_grid is not None and local_vol_anchor is not None:
         local_grid += (local_vol_anchor,)
+    if outer_simulator is not None:
+        # Bootstrap levels are in the same market coordinates as the Dupire grid.
+        return outer_simulator(steps, intervals, assets, count, default_rng(seed)), None, local_grid
     spots = _mtf_model_paths(model, underlyings, r, cholesky(corr, assets), intervals,
                              count, default_rng(seed), spot, local_grid, factor_out=factors)
     return spots, factors, local_grid
@@ -519,7 +570,7 @@ def mtf_date_grid(script, maturity, n_dates, payment=None, dates=None):
 
 
 def _mtf_replay(script, paths, step, intervals, maturity, payment, r, user_params,
-                underlyings, state=None, initial_flows=None):
+                underlyings, state=None, initial_flows=None, *, strike_step=0):
     """Replay observations once; a STOP stops optionality, never its unpaid claims."""
     inherited = dict(state or {})
     inherited.pop('spot_mult', None)
@@ -527,16 +578,32 @@ def _mtf_replay(script, paths, step, intervals, maturity, payment, r, user_param
     fix = inherited.pop('fix_state_init', None)
     matured = _time_at(intervals, step) >= maturity-1e-9
     event_map = _mtf_past_step_map(script, step, intervals, at_maturity=matured)
-    observed, _, _, levels = _constater(script, paths[:step+1], step, len(underlyings), paths.shape[2],
-                                       None, None, fix, event_map, dt=intervals)
+    before_strike = step < strike_step
+    if before_strike:
+        # No contractual fixing or initialization is known yet. The raw market
+        # path is kept by the caller to seed the conditional inner diffusion.
+        script = replace(script, init_fn=None)
+        observed, levels, references = np.ones_like(paths[:step+1]), {}, None
+    else:
+        observed, levels, references = _mtf_observed_paths(
+            script, paths[:step+1], intervals, event_map, underlyings, fix_state=fix, strike_step=strike_step)
     states, flows, labels, observations = [], [], [], []
+    state_start_step = min(step, strike_step)
     _eval_paths(script, observed, step, len(underlyings), paths.shape[2], intervals, r, user_params,
         event_map, [ev for ev in script.events if ev.type == 'AT_MATURITY'] if matured else [], {},
         record=False, state_out=states, flows_out=flows, flow_labels_out=labels,
         flow_observations_out=observations, lvl_map=levels,
+        state_start_step=state_start_step,
         rank_map=_rangs_observation(event_map,intervals),
         **_mtf_payment_args(script,event_map,maturity,payment,intervals,r,collect=True),
-        **inherited, reference_spots=_basket_references(underlyings))
+        **inherited, reference_spots=references)
+    if state_start_step:
+        elapsed_to_fixing = _time_at(intervals, state_start_step)
+        for scenario in states:
+            scenario["realvol_t"] = max(0., scenario["realvol_t"] - elapsed_to_fixing)
+            if before_strike:
+                # The inner path runs its initializer with its own simulated S0.
+                scenario["memo"] = {}
     ledger = [[dict(observation_t=o, payment_t=p, amount=v, lbl=label)
                for (p,v),o,label in zip(row,obs,ls)] for row,obs,ls in zip(flows,observations,labels)]
     for row, dated in zip(ledger,flows):
@@ -604,7 +671,8 @@ def run_mark_to_future(script: CompiledScript,
                         credit_exposure: bool = False,
                         maturity_payment_t: float | None = None,
                         progress=None, initial_flows=None, initial_terminated=False,
-                        aligned_grid=False, gbm_atm_curve=False, lsv_leverage=None, local_vol_anchor=None) -> dict:
+                        aligned_grid=False, gbm_atm_curve=False, lsv_leverage=None, local_vol_anchor=None,
+                        strike_set_t=None, outer_simulator=None) -> dict:
     """Run the full nested Monte Carlo Mark-to-Future analysis (see module section
     docstring above). main_price is the t=0 fair price (% of notional); it is only
     used as the threshold for the P(MTM >= P0) diagnostic.
@@ -620,6 +688,11 @@ def run_mark_to_future(script: CompiledScript,
     the fan is compared against."""
     _mtf_reject_unsupported(model, barrier_monitoring, yield_curve, sigma_r,
                             underlyings, aligned_grid=aligned_grid)
+    if outer_simulator is not None:
+        if model not in ('constant', 'localvol'):
+            raise ValueError("Le bootstrap extérieur ne fournit pas les facteurs nécessaires à ce modèle.")
+        if outer_paths is not None or outer_times is not None:
+            raise ValueError("Le bootstrap extérieur requiert la grille calculée par le moteur.")
     if aligned_grid:
         validate_model(model, underlyings)
         if outer_paths is not None or outer_times is not None:
@@ -638,7 +711,7 @@ def run_mark_to_future(script: CompiledScript,
             terminated_at_origin=True,elapsed_ms=(time.perf_counter()-t_run0)*1000,
             results=[_mtf_known_only_row(initial_flows or [],t,r,n_outer,main_price) for t in mtm_dates])
     outer_horizon = max(T_max, mtm_dates[-1])
-    budget_steps, _ = mtf_simulation_axis(script, T_max, mtm_dates, aligned_grid)
+    budget_steps, _ = mtf_simulation_axis(script, T_max, mtm_dates, aligned_grid, strike_set_t=strike_set_t)
     if outer_times is not None:
         budget_steps = max(budget_steps, len(outer_times)-1)
     _peak_paths = max(n_outer, min(MTF_MAX_BATCH, n_outer * n_inner))
@@ -680,7 +753,7 @@ def run_mark_to_future(script: CompiledScript,
     if outer_times is None:
         # Maturity is contractual even when the requested marks omit it.
         # Replay must execute its payoff before carrying the settlement claim.
-        outer_ts, outer_dt = mtf_simulation_axis(script, T_max, mtm_dates, aligned_grid)
+        outer_ts, outer_dt = mtf_simulation_axis(script, T_max, mtm_dates, aligned_grid, strike_set_t=strike_set_t)
         outer_dt = _durations(outer_dt, outer_ts)
     else:
         outer_dt = np.diff(outer_times)
@@ -688,12 +761,14 @@ def run_mark_to_future(script: CompiledScript,
         for d in [T_max, *mtm_dates, *[d for ev in script.events for d in ev.dates if d <= outer_horizon]]:
             if abs(_time_at(outer_dt, _step_at(outer_dt, d))-d) > 1e-8:
                 raise ValueError("Scénarios extérieurs sans date contractuelle exacte.")
+    strike_step = _mtf_forward_step(script, strike_set_t, T_max, outer_dt, aligned_grid=aligned_grid, model=model)
     step_vols = _atm_step_vols(underlyings, outer_dt, outer_ts) if gbm_atm_curve else None
     local_vol_wings = []
     if outer_paths is None:
         S_outer, factors, local_grid = _mtf_outer_state(
             model, underlyings, corr_matrix, r, mtm_dates, n_outer, seed, _spot0, outer_dt, step_vols,
-            wing_diagnostics=local_vol_wings, lsv_leverage=lsv_leverage, local_vol_anchor=local_vol_anchor)
+            wing_diagnostics=local_vol_wings, lsv_leverage=lsv_leverage, local_vol_anchor=local_vol_anchor,
+            outer_simulator=outer_simulator)
     else:
         S_outer, factors, local_grid = outer_paths, None, None
     if S_outer.shape != (outer_ts+1, n, n_outer):
@@ -712,7 +787,7 @@ def run_mark_to_future(script: CompiledScript,
         spot_k = S_outer[step_k]
         _S_past, outer_states, outer_flows, ledger, alive = _mtf_replay(
             script,S_outer,step_k,past_dt,T_max,maturity_payment_t,r,user_params,
-            underlyings,state,initial_flows)
+            underlyings,state,initial_flows,strike_step=strike_step)
         claim_rows = [_mtf_claim_rows(row,t0,r) for row in ledger]
         pending_pvs = np.array([sum(f['pv'] for f in row) for row in claim_rows])
         pending = np.array([bool(row) for row in claim_rows])
@@ -761,8 +836,6 @@ def run_mark_to_future(script: CompiledScript,
             for start in range(0, n_outer, outer_per_chunk):
                 end = min(n_outer, start + outer_per_chunk)
                 n_chunk = end - start
-                N_chunk = n_chunk * n_inner
-
                 sl = slice(start, end)
                 S_in = _mtf_inner_paths(model, underlyings, r, L, dt, n_inner, seed, k,
                                        start, end, spot_k, factors, local_grid, step_k, step_vols)
@@ -771,14 +844,16 @@ def run_mark_to_future(script: CompiledScript,
                 # de depart deja fixee, et SES releves deja constates des fenetres a
                 # cheval : les reductions se combinent par scenario, d'ou ces parts
                 # decoupees et repetees comme tous les autres etats.
-                S_in, _, _, lvl_in = _constater(
-                    residual_script, S_in, ts_eff, n, N_chunk, None, None,
-                    _tranche_realise(fix_state_k, sl, n_inner),
-                    step_map,
-                    {cle: _tranche_realise(etat, sl, n_inner)
-                     for cle, etat in releves_k.items()}, dt=dt)
+                inner_strike_step = max(0, strike_step - step_k)
+                known_strike = (np.repeat(S_outer[strike_step, :, sl], n_inner, axis=1)
+                                if strike_step and strike_step <= step_k else None)
+                S_in, lvl_in, references = _mtf_observed_paths(
+                    residual_script, S_in, dt, step_map, underlyings,
+                    fix_state=_tranche_realise(fix_state_k, sl, n_inner),
+                    realized={cle: _tranche_realise(etat, sl, n_inner) for cle, etat in releves_k.items()},
+                    strike_step=inner_strike_step, known_strike=known_strike)
                 payoffs, _ = _eval_paths(
-                    residual_script, S_in, ts_eff, n, N_chunk, dt, r, user_params,
+                    residual_script, S_in, ts_eff, n, n_chunk * n_inner, dt, r, user_params,
                     step_map, mat_events, {}, record=False,
                     wof_min_init=np.repeat(wof_min_k[sl], n_inner),
                     bof_max_init=np.repeat(bof_max_k[sl], n_inner),
@@ -794,8 +869,9 @@ def run_mark_to_future(script: CompiledScript,
                                         "t": np.repeat(rv_t_k[sl], n_inner)},
                     lvl_map=lvl_in,
                     rank_map=_rangs_observation(step_map, dt),
+                    state_start_step=inner_strike_step,
                     **credit_inner_args,
-                 reference_spots=_basket_references(underlyings))
+                    reference_spots=references)
 
                 # Each outer scenario's MTF value = mean of its N_inner inner PVs (% notional).
                 scenario_pvs[start:end] = np.array(payoffs).reshape(n_chunk, n_inner).mean(axis=1) * 100

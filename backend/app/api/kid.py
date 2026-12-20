@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from typing import Literal, Optional
 try:
     from typing import Annotated
@@ -62,7 +63,25 @@ def _risk_free_df(t: float, r: float, yield_curve) -> float:
     return math.exp(-float(np.interp(t, times, rates)) * t)
 
 
+def _intermediate_grid(compiled, context):
+    """Use the Pricer grid when the fixing or the continuation smile needs it."""
+    if context.model not in ('constant', 'localvol'):
+        raise ValueError("Les horizons intermédiaires du KID sont disponibles en GBM et en Dupire.")
+    aligned_grid = context.model == 'localvol' or context.strike_set_t is not None
+    validate_mtf_context(compiled, context, payment_aware=True, value_date_aware=True,
+                         aligned_grid=aligned_grid, forward_start_aware=aligned_grid)
+    return aligned_grid
+
+
 # ── Single MC run ─────────────────────────────────────────────────────
+
+def _from_investment_date(flows, settlement_lag):
+    """Keep the payoff on its fixing clock and express investor flows from settlement."""
+    relative = [(float(t) - settlement_lag, float(value)) for t, value in flows]
+    if any(t < -1e-6 for t, _ in relative):
+        raise ValueError("Le KID ne couvre pas les flux antérieurs à la date de valeur.")
+    return [(max(t, 0.0), value) for t, value in relative]
+
 
 def _mc_percentiles(compiled, uls, corr, r, T_run, T_cap, N, model, seed,
                     antithetic, user_params, yield_curve, sigma_r, a_r,
@@ -99,21 +118,21 @@ def _mc_percentiles(compiled, uls, corr, r, T_run, T_cap, N, model, seed,
         context.N = max(int(context.N), priips.MIN_SIMULATIONS)
     res = run_valuation(compiled, context, per_path_flows=True, flows_at_payment=True,
                         path_simulator=path_simulator)
-    flows = [[(float(t) - context.value_date_t, float(v)) for t, v in stream]
-             for stream in res["path_flows"]]
-    if any(t < -1e-6 for stream in flows for t, _v in stream):
-        raise ValueError("Le KID ne couvre pas les flux antérieurs à la value date.")
+    flows = [_from_investment_date(stream, context.value_date_t) for stream in res["path_flows"]]
+    holding_period = T_eff - context.value_date_t
     px = np.array([sum(v for _t, v in fl) for fl in flows], dtype=np.float64)
 
     # Floor near-zero payoffs (surviving paths at intermediate horizon)
     if floor_price > 0.01:
         px = np.where(px < 0.01, floor_price, px)
 
-    out = _percentile_rows(px, flows, res["price"], T_eff)
+    out = _percentile_rows(px, flows, res["price"], holding_period)
     curve = context.yield_curve or []
-    out["present_values"] = [sum(v * _risk_free_df(t, context.r, curve) for t, v in fl)
+    settlement_df = _risk_free_df(context.value_date_t, context.r, curve)
+    out["present_values"] = [sum(v * _risk_free_df(t + context.value_date_t, context.r, curve) / settlement_df
+                                 for t, v in fl)
                              for fl in flows]
-    out["lives"] = [max((t for t, _v in fl), default=T_eff) for fl in flows]
+    out["lives"] = [max((t for t, _v in fl), default=holding_period) for fl in flows]
     return out
 
 
@@ -190,32 +209,25 @@ def _horizon_percentiles(compiled, uls, corr, r, T_run, T_cap, N, model, seed,
         N=N, model=model, seed=seed, antithetic=antithetic,
         user_params=user_params, yield_curve=yield_curve or [],
         sigma_r=sigma_r, a_r=a_r)
-    validate_mtf_context(compiled, context, payment_aware=True)
-    outer = {}
-    if outer_simulator is not None:
-        # Annex IV point 37: intermediate values estimated consistently with
-        # the RHP — the same historical bootstrap drives the market up to the
-        # exit date; the continuation value after it stays the model's.
-        from ..core.payscript.engine import mtf_simulation_axis
-        from ..core.simulation_grid import simulation_grid
-        with simulation_grid(context.steps_per_year):
-            outer_ts, outer_dt = mtf_simulation_axis(compiled, context.T, [T_cap], False)
-        outer = {"outer_paths": outer_simulator(outer_ts, outer_dt, len(context.underlyings),
-                                                n_outer, np.random.default_rng(context.seed)),
-                 "outer_times": priips_bootstrap.outer_axis_times(outer_dt, outer_ts)}
+    aligned_grid = _intermediate_grid(compiled, context)
+    mark_t = context.value_date_t + T_cap
+    # Historical/stress paths drive the market up to the exit date. The
+    # continuation keeps the Pricer model and its original diffusion clock.
     mtf = run_mark_to_future(
         script=compiled, underlyings=context.underlyings,
         corr_matrix=context.corr_matrix, r=context.r, T_max=context.T,
         main_price=0.0, model=context.model,
         n_outer=n_outer, n_inner=n_inner, seed=context.seed,
-        user_params=context.user_params, mtm_dates=[T_cap],
+        user_params=context.user_params, mtm_dates=[mark_t],
         barrier_monitoring=context.barrier_monitoring,
         yield_curve=context.yield_curve, sigma_r=context.sigma_r,
         credit_exposure=True, maturity_payment_t=context.maturity_payment_t,
-        state=context.state, **outer,
-    steps_per_year=context.steps_per_year)
+        state=context.state, strike_set_t=context.strike_set_t,
+        aligned_grid=aligned_grid, outer_simulator=outer_simulator,
+        local_vol_anchor=context.local_vol_anchor, steps_per_year=context.steps_per_year,
+    )
     row = mtf["results"][0]
-    marks = np.array(row["pvs"], dtype=np.float64) / 100.0        # residual value at T_cap
+    marks = np.array(row["pvs"], dtype=np.float64) / 100.0        # residual value at mark_t
 
     # One dated flow stream per scenario: what was already paid, at its dates,
     # plus continuation value and unpaid receivables sold at the horizon.
@@ -225,10 +237,10 @@ def _horizon_percentiles(compiled, uls, corr, r, T_run, T_cap, N, model, seed,
     for i, past in enumerate(row["realized_flows"]):
         # The payment-aware replay carries acquired future receivables too.
         # They belong in the residual mark, never in cash already received.
-        stream = [(float(t), float(v)) for t, v in past if t <= T_cap + 1e-10]
+        stream = [(t, v) for t, v in past if t <= mark_t + 1e-10]
         if marks[i] != 0.0:
-            stream.append((float(T_cap), float(marks[i])))
-        flows.append(stream)
+            stream.append((mark_t, marks[i]))
+        flows.append(_from_investment_date(stream, context.value_date_t))
 
     amounts = np.array([sum(v for _t, v in fl) for fl in flows], dtype=np.float64)
     pv = float(np.mean([sum(v * math.exp(-context.r * t) for t, v in fl) for fl in flows]))
@@ -259,7 +271,7 @@ def _bootstrap_history(req, uls) -> "priips_bootstrap.HistoricalReturns":
         raise ValueError("Sous-jacent en devise différente de celle du produit ("
                          + ", ".join(foreign) + ") : la correction quanto de l'annexe II, "
                          "point 22(c), n'est pas implémentée.")
-    today = business_today()
+    today = min(req.valuation_date, business_today()) if req.valuation_date else business_today()
     start = today - timedelta(days=round(365.25 * priips_bootstrap.LOOKBACK_YEARS))
     # raw_history, as the Pricer backtest: the freshness policy is built for
     # fixings and refuses any five-year series with a gap longer than three
@@ -367,6 +379,7 @@ def _scenario_row(sc: dict, T_h: float, cost_entry: float,
 # ── Request schema ────────────────────────────────────────────────────
 
 class KidRequest(PricingRequest):
+    valuation_date: Optional[date] = None
     product_id: Optional[int] = None
     product_terms_version: Optional[int] = None
     crm: int = Field(default=3, ge=1, le=6)
@@ -427,12 +440,37 @@ def kid_compute(
     if len(corr) != n or any(len(row) != n for row in corr):
         raise HTTPException(422, "Matrice de corrélation invalide.")
 
-    context = valuation_context_from_request(req, compiled)
+    pre_strike = bool(req.valuation_date and req.strike_date and req.valuation_date < req.strike_date)
+    value_date = req.value_date or req.strike_date
+    if value_date and req.strike_date and value_date < req.strike_date:
+        raise HTTPException(422, "La date de valeur du KID doit être au fixing initial ou après.")
+    if pre_strike:
+        if req.maturity_date is None:
+            raise HTTPException(422, "La date de maturité est requise pour le KID avant fixing initial.")
+        from .pricing import residual_context_or_none
+        residual = residual_context_or_none(req)
+        compiled = residual.script
+        context = valuation_context_from_request(req, compiled, residual=residual)
+        # No realized state exists. Bootstrap paths already start in normalized
+        # coordinates; only the cash-flow clock is rebased to initial settlement.
+        context.state = {}
+        context.value_date_t = (value_date - req.valuation_date).days / 365.25
+    else:
+        context = valuation_context_from_request(req, compiled)
     T_full = context.T
+    settlement_lag = context.value_date_t
+    if not 0 <= settlement_lag < T_full:
+        raise HTTPException(422, "Le KID suppose une date de valeur entre le fixing initial et la maturité.")
+    rhp = T_full - settlement_lag
     # Annex IV points 32-34: one year for an RHP of one to ten years; one year
     # and half the RHP (rounded up to a year end) from ten years. The former
     # code always added half the RHP.
-    periods = priips.intermediate_periods(T_full)
+    periods = priips.intermediate_periods(rhp)
+    if periods:
+        try:
+            _intermediate_grid(compiled, context)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
 
     bootstrap = None
     if req.simulation == "historical_bootstrap":
@@ -461,8 +499,6 @@ def kid_compute(
     )
 
     try:
-        if periods:
-            validate_mtf_context(compiled, context, payment_aware=True)
         # Step 1 — recommended holding period: the contract runs to term.
         # With the bootstrap, two distributions: risk-neutral for the VaR
         # (Annex II), historical for the scenarios (Annex IV point 25).
@@ -485,9 +521,9 @@ def kid_compute(
         stress_by_period = {}
         if bootstrap:
             stressed = {t: priips_bootstrap.BootstrapSimulator(
-                bootstrap["history"], "stress", stress_years=t) for t in [*periods, T_full]}
-            stress_by_period[T_full] = _mc_percentiles(
-                **common, T_cap=T_full, path_simulator=stressed[T_full])
+                        bootstrap["history"], "stress", stress_years=t) for t in [*periods, rhp]}
+            stress_by_period[rhp] = _mc_percentiles(
+                **common, T_cap=T_full, path_simulator=stressed[rhp])
             for t in periods:
                 stress_by_period[t] = _horizon_percentiles(
                     **common, T_cap=t, outer_simulator=stressed[t])
@@ -503,11 +539,11 @@ def kid_compute(
     # it is the top of the scale, never the bottom.
     price_factor = req.initial_price_pct / 100.0
     var_value, var_years = priips.var_975(
-        [v / price_factor for v in sc_risk["present_values"]], sc_risk["lives"], T_full)
+        [v / price_factor for v in sc_risk["present_values"]], sc_risk["lives"], rhp)
     vev = priips.vev_from_var(var_value, var_years)
     mrm = priips.mrm_from_vev(vev)
     if req.issuer_rating is not None or req.issuer_unrated_regulated is not None:
-        credit = priips.crm_from_credit(req.issuer_rating, T_full,
+        credit = priips.crm_from_credit(req.issuer_rating, rhp,
                                         unrated_regulated=bool(req.issuer_unrated_regulated))
     else:
         credit = {"crm": req.crm, "basis": "classe CRM saisie"}
@@ -517,10 +553,10 @@ def kid_compute(
     # Build horizons list (ascending T)
     cost = (req.cost_entry, req.cost_exit, req.cost_ongoing, req.initial_price_pct)
     horizons = [_scenario_row(sc, t, *cost, stress=stress_by_period.get(t)) for t, sc in intermediate]
-    horizons.append(_scenario_row(sc_full, T_full, *cost, stress=stress_by_period.get(T_full)))
+    horizons.append(_scenario_row(sc_full, rhp, *cost, stress=stress_by_period.get(rhp)))
     # Annex VI points 70-71 and Annex VII table 1: costs over time, on the
     # moderate scenario — the same scenario without costs against with costs.
-    for row, (t, sc) in zip(horizons, [*intermediate, (T_full, sc_full)]):
+    for row, (t, sc) in zip(horizons, [*intermediate, (rhp, sc_full)]):
         gross = _scenario_row(sc, t, 0.0, 0.0, 0.0, req.initial_price_pct)["modere"]
         row["costs_over_time"] = priips.costs_over_time(
             gross["value"], row["modere"]["value"], 10_000.0, row["modere"]["life"])
@@ -537,7 +573,7 @@ def kid_compute(
                         "simulations": max(int(req.N), priips.MIN_SIMULATIONS)}
                        if bootstrap else {"method": "risk_neutral_model", "model": req.model,
                                           "simulations": int(req.N), "antithetic": bool(req.antithetic)}),
-        "T_rhp": round(T_full, 4),
+        "T_rhp": round(rhp, 4),
         "horizons": horizons,
         # The product's PRICE — a present value. `sc_full["price"]` is now the
         # mean amount held at the RHP, which is a different quantity.
@@ -559,6 +595,14 @@ def kid_compute(
                 req.cost_entry, req.cost_exit, req.cost_ongoing, 10_000.0),
         },
     }
+    if periods:
+        result['simulation']['continuation_model'] = context.model
+    if pre_strike:
+        result['forward_start'] = {
+            'valuation_date': req.valuation_date.isoformat(),
+            'strike_date': req.strike_date.isoformat(),
+            'value_date': value_date.isoformat(),
+        }
     # The status sits outside the signed result: it describes the method,
     # not the figures the receipt certifies.
     return {**result, **kid_status(), 'calculation_receipt': issue_kid_receipt(req, result, current, product)}

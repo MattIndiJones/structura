@@ -5,6 +5,7 @@ requires the published figure to move the way the regulation says — a figure
 that does not move when its input changes is a disconnected wire.
 """
 from datetime import date, timedelta
+import math
 
 import numpy as np
 import pytest
@@ -25,10 +26,10 @@ def history(daily_mean, daily_vol, n_days=1260, seed=11):
     return priips_bootstrap.historical_returns(dates, {"TK1": list(levels)}, ["TK1"])
 
 
-def compute(client, monkeypatch, hist, script="AT MATURITY:\n  PAY S[1]\n", T=2.):
+def compute(client, monkeypatch, hist, script="AT MATURITY:\n  PAY S[1]\n", T=2., **dates):
     monkeypatch.setattr(kid, "_bootstrap_history", lambda req, uls: hist)
     response = client.post("/api/kid/compute", json=dict(
-        script=script, underlyings=UL, corr_matrix=[[1.]], r=.03, T=T, N=1000))
+        script=script, underlyings=UL, corr_matrix=[[1.]], r=.03, T=T, N=1000, **dates))
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -46,6 +47,57 @@ def test_the_kid_says_it_bootstrapped_and_ran_ten_thousand_simulations(client, m
     assert result["simulation"]["observations"] == 1260
     # Annex IV point 32: a two-year RHP shows the one-year period and the RHP.
     assert [h["T"] for h in result["horizons"]] == [1.0, 2.0]
+
+
+def test_bootstrap_kid_shows_the_horizon_from_delayed_settlement(client, monkeypatch):
+    real_replay = kid.run_mark_to_future
+
+    def bounded_replay(*args, **kwargs):
+        kwargs["n_inner"] = 8
+        # The bootstrap already built the outer paths at its full required shape.
+        return real_replay(*args, **kwargs)
+
+    monkeypatch.setattr(kid, "run_mark_to_future", bounded_replay)
+    result = compute(client, monkeypatch, history(0., .01), strike_date="2027-01-05", value_date="2027-01-07")
+
+    one_year, full = result["horizons"]
+    assert result["simulation"]["method"] == "historical_bootstrap"
+    assert one_year["T"] == one_year["modere"]["life"] == 1.
+    assert one_year["modere"]["net_flows"][0]["t"] == 1.
+    assert full["T"] == full["modere"]["life"] == round(2. - 2 / 365.25, 4)
+
+
+@pytest.mark.parametrize("simulation", ["historical_bootstrap", "risk_neutral_model"])
+def test_dupire_kid_before_fixing_keeps_the_contractual_settlement(client, monkeypatch, simulation):
+    real_replay = kid.run_mark_to_future
+    projected_marks = []
+
+    def bounded_replay(**kwargs):
+        projected_marks.extend(kwargs["mtm_dates"])
+        assert kwargs["aligned_grid"] and kwargs["model"] == "localvol"
+        assert kwargs["strike_set_t"] == pytest.approx(31 / 365.25)
+        assert (kwargs["outer_simulator"] is not None) == (simulation == "historical_bootstrap")
+        return real_replay(**(kwargs | {"n_outer": 16, "n_inner": 8}))
+
+    monkeypatch.setattr(kid, "run_mark_to_future", bounded_replay)
+    result = compute(client, monkeypatch, history(0., .01), script="AT MATURITY:\n  PAY 1\n",
+                     model="localvol", simulation=simulation, steps_per_year=104,
+                     valuation_date="2027-01-05", strike_date="2027-02-05", value_date="2027-02-08",
+                     maturity_date="2029-02-05", payment_date="2029-02-08")
+
+    holding_years = (date(2029, 2, 5) - date(2027, 2, 8)).days / 365.25
+    payment_years = (date(2029, 2, 8) - date(2027, 2, 8)).days / 365.25
+    assert projected_marks == pytest.approx([1. + 34 / 365.25] * (2 if simulation == "historical_bootstrap" else 1))
+    assert result["simulation"]["continuation_model"] == "localvol"
+    assert result["forward_start"] == dict(valuation_date="2027-01-05", strike_date="2027-02-05",
+                                          value_date="2027-02-08")
+    intermediate, full = result["horizons"]
+    assert result["T_rhp"] == full["T"] == round(holding_years, 4)
+    assert result["var_975"] == round(math.exp(-.03 * payment_years), 6)
+    assert intermediate["modere"]["net_flows"][0]["t"] == 1.
+    assert intermediate["modere"]["net_flows"][0]["cf"] == pytest.approx(
+        10000 * math.exp(-.03 * (payment_years - 1.)), abs=.011)
+    assert full["modere"]["net_flows"] == [{"t": round(payment_years, 6), "cf": 10000.}]
 
 
 def test_the_observed_drift_moves_the_scenarios_and_never_the_var(client, monkeypatch):

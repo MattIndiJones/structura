@@ -531,7 +531,8 @@ def _assembler_residuel(p: InLifeProduct, market: dict, underlyings_json: list,
     # clôture : ni rejouée ni simulée, elle disparaissait du produit. Avant le
     # strike, rien n'a été rejoué et tout reste à simuler.
     passe = None if pre_strike else replay.get("passe_jusqu_a")
-    residual_events = _shift_events_for_mtf(pricing.events, T_elapsed, passe_jusqu_a=passe)
+    # Before fixing, retain coincident fixing and observation times on one node.
+    residual_events = _shift_events_for_mtf(pricing.events, T_elapsed, passe_jusqu_a=passe, exact=pre_strike)
     if not residual_events:
         raise ValuationError("Aucun événement résiduel — vérifier le calendrier du deal")
     # STRIKE_FIX window split at the same cut: past dates were replayed on real

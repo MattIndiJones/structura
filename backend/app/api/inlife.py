@@ -470,7 +470,10 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
         # retomber sur les défauts la courbe de dividende ET toute la
         # calibration Heston / SABR / Dupire : changer l'une ou l'autre à
         # l'écran ne changeait rien au prix, sans aucun signe.
-        "underlyings": [_snapshot_underlying(u) for u in req.underlyings],
+        "underlyings": [
+            _snapshot_underlying(u) | ({"spot0": u.spot0} if pre_strike and u.spot0 is not None else {})
+            for u in req.underlyings
+        ],
     }
     produit = InLifeProduct(
         script_snapshot=req.script,

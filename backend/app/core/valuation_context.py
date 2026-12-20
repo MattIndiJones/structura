@@ -176,7 +176,8 @@ def run_analysis(script, context: ValuationContext, kind: str, **options):
     return result
 
 
-def validate_mtf_context(script, context: ValuationContext, *, payment_aware=False, aligned_grid=False):
+def validate_mtf_context(script, context: ValuationContext, *, payment_aware=False, aligned_grid=False,
+                         value_date_aware=False, forward_start_aware=False):
     """Refuse inputs the nested replay cannot preserve, before any MC work."""
     from .payscript.engine import _mtf_reject_unsupported
 
@@ -189,10 +190,13 @@ def validate_mtf_context(script, context: ValuationContext, *, payment_aware=Fal
             "Mark-to-Future et dans les horizons intermédiaires KID. "
             "Cette analyse est indisponible avec ces hypothèses ; "
             "le prix conserve son funding.")
-    if context.value_date_t or context.strike_set_t is not None:
+    if context.strike_set_t is not None and not forward_start_aware:
         raise ValueError(
-            "La value date décalée et le strike différé ne sont pas encore "
-            "supportés en Mark-to-Future et dans les horizons intermédiaires KID.")
+            "La valorisation avant le fixing initial exige le Mark-to-Future avec "
+            "recalcul du prix de référence. Elle est indisponible pour les horizons intermédiaires KID.")
+    if context.value_date_t and not value_date_aware:
+        raise ValueError(
+            "La date de valeur décalée exige le Mark-to-Future avec recalcul du prix de référence.")
     if not payment_aware:
         delayed = (context.maturity_payment_t is not None
                    and abs(context.maturity_payment_t - context.T) > 1e-6)
