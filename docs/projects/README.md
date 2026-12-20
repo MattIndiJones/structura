@@ -16,6 +16,7 @@ Les notes de conception, de mise en œuvre et de recette sont regroupées par ch
 
 ### Mark to Future
 
+- [Mark to Future — feuille de route et procédure de reprise](ROADMAP_MTF.md)
 - [Mark to Future avec scénario isolé à taux plat](pricing/MTF_SCENARIO_TAUX_PLAT_A_ETUDIER.md) — proposition à reprendre plus tard.
 - [MTF : paiements différés, créances et deux populations](pricing/MTF_DEFERRED_SETTLEMENT_2026-11-03.md)
 
