@@ -32,7 +32,7 @@ from importlib import import_module
 from multiprocessing.connection import wait as wait_for_connections
 from typing import Any, Callable
 
-from .pricing_progress import progress_sink
+from .pricing_progress import progress_sink, scenario_progress_sink
 from .windows_worker import WindowsWorker
 
 logger = logging.getLogger(__name__)
@@ -78,10 +78,10 @@ ANALYSES = {
     "grid": ("api.simulation", "grid_endpoint"),
 }
 # The stress scenarios and the MtF comparison start their own process pool
-# (run_batch). A worker is a daemon process, forbidden to have children, and
+# in the server. A worker is a daemon process, forbidden to have children, and
 # killing it would leave its pool running. They run instead in a thread of
 # the server, one at a time: cancellation, deadline and abandonment reach
-# run_batch through executor.ambient_cancel, which terminates the pool's
+# their pools through executor.ambient_cancel, which terminates the pool's
 # processes — the same stop a long batch already had.
 POOL_ANALYSES = {
     "scenarios": ("api.scenarios", "scenarios_endpoint"),
@@ -90,7 +90,7 @@ POOL_ANALYSES = {
 POOL_CONCURRENCY = 1
 # A backtest over years of history, a candidate comparison, a solver or a
 # grid can legitimately run longer than a price: their deadline is longer.
-LONG_RUNNING = frozenset({"backtest", "backtest_compare", "solve", "grid", "mtf", "mtf_compare"})
+LONG_RUNNING = frozenset({"backtest", "backtest_compare", "solve", "grid", "mtf", "mtf_compare", "scenarios"})
 LONG_TIMEOUT_SECONDS = 1800.0
 
 
@@ -172,6 +172,8 @@ class Job:
     cancel_requested: bool = False
     outcome: dict | None = None
     cancel_event: threading.Event | None = None      # pool analyses, run in a thread
+    continue_in_background: bool = False
+    scenario_progress: dict | None = None
 
     def snapshot(self, position: int | None = None) -> dict:
         now = time.monotonic()
@@ -179,8 +181,14 @@ class Job:
                     queue_position=position,
                     elapsed_ms=round(1000 * ((self.finished or now) - self.started))
                     if self.started else 0)
+        if self.continue_in_background:
+            body["continue_in_background"] = True
         if self.status == "queued":
             body["queued_ms"] = round(1000 * (now - self.created))
+        elif self.kind == "scenarios" and self.started is not None:
+            body["queued_ms"] = round(1000 * (self.started - self.created))
+        if self.scenario_progress is not None:
+            body["scenario_progress"] = self.scenario_progress
         if self.phase is not None:
             body["phase"] = self.phase
         if self.status == "done":
@@ -301,7 +309,8 @@ class InteractiveRunner:
 
     # -- requests --
 
-    def submit(self, kind: str, request: Any, user_id: int | None) -> dict:
+    def submit(self, kind: str, request: Any, user_id: int | None, *,
+               continue_in_background: bool = False) -> dict:
         self.start()
         with self._lock:
             active = sum(1 for job in self._jobs.values()
@@ -309,7 +318,8 @@ class InteractiveRunner:
             if active >= self.max_active_per_user:
                 raise QueueFull(f"{active} calculs déjà en cours pour cet utilisateur : "
                                 "attendez leur fin ou annulez-en un.")
-            job = Job(uuid.uuid4().hex, user_id, kind, request)
+            job = Job(uuid.uuid4().hex, user_id, kind, request,
+                      continue_in_background=continue_in_background)
             self._jobs[job.id] = job
             self._queue.append(job.id)
             return self._snapshot(job, len(self._queue))
@@ -459,9 +469,12 @@ class InteractiveRunner:
             return "timeout", dict(status_code=504, detail=(
                 f"Calcul interrompu après {self.timeout_for(job.kind):g} s. Réduisez le nombre de "
                 "trajectoires ou de Greeks, ou vérifiez que le script se termine."))
-        if now - job.last_seen > self.abandon_after:
+        if self._is_abandoned(job, now):
             return "abandoned", dict(status_code=499, detail="Calcul arrêté : plus aucun écran ne le suivait.")
         return None
+
+    def _is_abandoned(self, job: Job, now: float) -> bool:
+        return not job.continue_in_background and now - job.last_seen > self.abandon_after
 
     def _dispatch(self) -> None:
         ready = [slot for slot in self._slots
@@ -474,7 +487,7 @@ class InteractiveRunner:
             job = self._jobs[job_id]
             if job.status != "queued":
                 continue
-            if now - job.last_seen > self.abandon_after:
+            if self._is_abandoned(job, now):
                 self._finish(job, "abandoned", dict(
                     status_code=499, detail="Calcul arrêté : plus aucun écran ne le suivait."))
                 continue
@@ -510,6 +523,13 @@ class InteractiveRunner:
     def _run_in_thread(self, job: Job) -> None:
         from .executor import ambient_cancel
         token = ambient_cancel.set(job.cancel_event.is_set)
+
+        def report(progress: dict) -> None:
+            with self._lock:
+                if job.status == "running":
+                    job.scenario_progress = progress
+
+        scenario_token = scenario_progress_sink.set(report if job.kind == "scenarios" else None)
         try:
             outcome = self._pool_target(job.kind, job.request)
         except BaseException as error:                             # noqa: BLE001 — must answer
@@ -517,6 +537,7 @@ class InteractiveRunner:
                            detail=f"Erreur interne du calcul ({type(error).__name__}).",
                            traceback=traceback.format_exc())
         finally:
+            scenario_progress_sink.reset(scenario_token)
             ambient_cancel.reset(token)
         with self._lock:
             # The slot frees only once the pool is really stopped.

@@ -86,7 +86,7 @@ correction avait figée à celle des spots.
   pas de 5. Il n'apparaît qu'en Heston, SABR ou LSV, et sur un panier de deux sous-jacents ou plus.
   - Il est présent dans l'onglet Marché du Pricer et dans la RFQ (création et détail).
   - Il est repris dans la revue de pricing au booking et dans le récapitulatif.
-  - Le front React a reçu la même passe (`docs/migration/CORRELATION_VOLS_PANIER_2026-12-07.md`
+  - Le front React a reçu la même passe (`docs/projects/pricing/CORRELATION_VOLS_PANIER_2026-12-07.md`
     du dépôt structura-react).
 - **Payloads inchangés.** `UnderlyingParams` omet le champ quand il vaut 1. Un deal, une RFQ ou
   une configuration enregistrés avant le 07/12 repartent à 100 %.

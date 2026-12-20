@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from ..core.schemas import ScenarioRequest
 from ..core.payscript.parser import analysis_origin, parse_script, resolve_analysis_constats, effective_T_max
 from ..core.payscript.scenarios import compute_scenario_grid
+from ..core.compute.scenario_pool import ScenarioPoolError
 from ..core.compute_budget import (
     count_compiled_dates,
     ensure_budget,
@@ -75,7 +76,8 @@ def scenarios_endpoint(req: ScenarioRequest):
             maturity_years=T_eff,
             underlyings=n,
             paths_per_run=req.N,
-            total_runs=1 + len(req.spot_shocks) * len(req.vol_shocks),
+            total_runs=len(req.spot_shocks) * len(req.vol_shocks)
+            + int(0.0 not in req.spot_shocks or 0.0 not in req.vol_shocks),
             model=req.model,
             antithetic=True,
             continuous_monitoring=req.barrier_monitoring == "continuous",
@@ -111,6 +113,8 @@ def scenarios_endpoint(req: ScenarioRequest):
             maturity_payment_t=maturity_payment_t,
             value_date_t=value_date_t,
         )
+    except ScenarioPoolError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     if isinstance(res, dict):

@@ -376,9 +376,11 @@ class PricingJob(Contract):
     job_id: str
     kind: str
     status: Literal["queued", "running", "done", "failed", "cancelled", "timeout", "abandoned"]
+    continue_in_background: Optional[bool] = None
     queue_position: Optional[int] = None
     queued_ms: Optional[int] = None
     phase: Optional[str] = None
+    scenario_progress: Optional[Json] = None
     elapsed_ms: int
     result: Any = None
     status_code: Optional[int] = None

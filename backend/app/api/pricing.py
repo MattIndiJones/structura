@@ -447,6 +447,11 @@ def _mtf_context_fingerprint(script,valuation,dates,flows,req,*,reference_price=
         payload.update(version='mtf-aligned-model-v1', reference_paths=req.reference_paths,
                        reference_price=req.main_price if reference_price is None else reference_price,
                        antithetic=valuation.antithetic, barrier_monitoring=valuation.barrier_monitoring)
+        if valuation.value_date_t:
+            payload['value_date_t'] = valuation.value_date_t
+        if valuation.strike_set_t is not None:
+            payload.update(strike_set_t=valuation.strike_set_t, valuation_date=req.valuation_date,
+                           strike_date=req.strike_date, value_date=req.value_date)
     if req.gbm_atm_curve or req.indicative_heston:
         payload.update(gbm_atm_curve=req.gbm_atm_curve, indicative_heston=req.indicative_heston)
     if req.model == 'lsv':
@@ -484,7 +489,24 @@ def _mtf_request_dates(req,script,horizon,payment,ctx,flows):
         return mtf_date_grid(script,max(last,1/365.25),req.n_dates,
             dates=req.mtm_dates if req.mtm_dates is not None else
                 [last*(i+1)/req.n_dates for i in range(req.n_dates)], steps_per_year=req.steps_per_year)
-    return mtf_date_grid(script,horizon,req.n_dates,payment,req.mtm_dates, steps_per_year=req.steps_per_year)
+    dates = mtf_date_grid(script,horizon,req.n_dates,payment,req.mtm_dates, steps_per_year=req.steps_per_year)
+    if ctx is not None and ctx.residuel.pre_strike and req.reference_paths is not None:
+        milestones = [ctx.residuel.strike_set_t]
+        if ctx.produit.value_date is not None:
+            value_t = (ctx.produit.value_date - ctx.valuation).days / 365.25
+            if value_t > 0.:
+                milestones.append(value_t)
+        # Keep contractual dates exact even if a generated mark is at the same time.
+        dates = sorted(set([*milestones, *(t for t in dates if all(abs(t-m) > 1e-9 for m in milestones))]))
+        return mtf_date_grid(script,horizon,req.n_dates,payment,dates, steps_per_year=req.steps_per_year)
+    return dates
+
+
+def _mtf_forward_dates(ctx):
+    if ctx is None or not ctx.residuel.pre_strike:
+        return {}
+    return dict(pre_strike=True, strike_date=ctx.produit.strike_date.isoformat(),
+                value_date=ctx.produit.value_date.isoformat() if ctx.produit.value_date else None)
 
 
 _MTF_MODEL_FIELDS = frozenset(('v0', 'kappa', 'theta', 'xi', 'rho_h', 'alpha', 'beta',
@@ -543,14 +565,16 @@ def _pricer_mtf_job(req, resolved):
     valuation = replace(shared, model=req.model, underlyings=underlyings, gbm_atm_curve=req.gbm_atm_curve)
     _validate_atm_mtf_options(req, valuation, ctx)
     _validate_lsv_mtf_scope(req, valuation, ctx)
-    validate_mtf_context(script, valuation, payment_aware=True, aligned_grid=True)
+    validate_mtf_context(script, valuation, payment_aware=True, aligned_grid=True,
+                         value_date_aware=True, forward_start_aware=True)
     terminated = bool(ctx and ctx.residuel.early_recall)
     if not terminated and req.model != 'lsv':
         validate_pricing_calibrations(req, valuation.T, secret=receipt_signing_secret(),
                                       allow_indicative_heston=req.indicative_heston)
     budget = dict(work_units=0, estimated_peak_bytes=0)
     if not terminated:
-        steps, _ = mtf_simulation_axis(script, valuation.T, dates, True, steps_per_year=req.steps_per_year)
+        steps, _ = mtf_simulation_axis(script, valuation.T, dates, True,
+                                       strike_set_t=valuation.strike_set_t, steps_per_year=req.steps_per_year)
         common = dict(maturity_years=valuation.T, simulation_steps=steps, model=req.model,
                       underlyings=len(underlyings), expanded_dates=count_compiled_dates(script))
         peak = min(MTF_MAX_BATCH, req.n_outer * req.n_inner)
@@ -611,7 +635,11 @@ def _finish_pricer_mtf(fan, req, resolved, valuation, budget):
     origin = ctx.valuation if ctx is not None else analysis_origin(req)
     fan.update(context_fingerprint=_mtf_context_fingerprint(
         script, valuation, dates, flows, req, reference_price=fan['main_price']),
-        origin_date=origin.isoformat(), in_life=ctx is not None, calculation_budget=budget)
+        origin_date=origin.isoformat(), in_life=ctx is not None and not ctx.residuel.pre_strike,
+        calculation_budget=budget)
+    fan.update(_mtf_forward_dates(ctx))
+    if valuation.value_date_t and req.value_date is not None:
+        fan['value_date'] = req.value_date.isoformat()
     if req.model == 'lsv':
         fan['lsv_qualification'] = _lsv_mtf_receipt(
             fan['context_fingerprint'], fan.pop('lsv_leverage_digest'))
@@ -992,7 +1020,8 @@ def mtf_drilldown_endpoint(req: MtfDrilldownRequest):
             valuation = replace(valuation, underlyings=[dict(u, **v.model_dump(include=_MTF_MODEL_FIELDS))
                                 for u, v in zip(valuation.underlyings, req.underlyings)])
         _validate_lsv_mtf_scope(req, valuation, ctx)
-        validate_mtf_context(compiled,valuation,payment_aware=True,aligned_grid=aligned)
+        validate_mtf_context(compiled,valuation,payment_aware=True,aligned_grid=aligned,
+                             value_date_aware=aligned, forward_start_aware=aligned)
         if req.indicative_heston:
             validate_pricing_calibrations(req, valuation.T, secret=receipt_signing_secret(),
                                           allow_indicative_heston=True)
@@ -1014,9 +1043,14 @@ def mtf_drilldown_endpoint(req: MtfDrilldownRequest):
         ]
         peak_paths = max([req.n_outer, *chunk_paths])
         total_paths = req.n_outer + sum(chunk_paths)
+        steps = None
+        if aligned and T_eff > 0.:
+            steps, _ = mtf_simulation_axis(compiled, T_eff, mtm_dates, True,
+                                           strike_set_t=valuation.strike_set_t, steps_per_year=req.steps_per_year)
         calculation_budget = estimate_mc_batch(
             operation="mark_to_future_drilldown",
             maturity_years=T_eff if aligned and T_eff > 0 else max(T_eff,mtm_dates[-1]),
+            simulation_steps=steps,
             underlyings=n,
             paths_per_run=peak_paths,
             total_runs=total_paths / peak_paths,
@@ -1057,13 +1091,15 @@ def mtf_drilldown_endpoint(req: MtfDrilldownRequest):
             yield_curve=req.yield_curve,
             sigma_r=req.sigma_r,
             aligned_grid=aligned,
+            strike_set_t=valuation.strike_set_t,
             gbm_atm_curve=req.gbm_atm_curve,
             lsv_leverage=leverage,
         steps_per_year=req.steps_per_year, local_vol_anchor=valuation.local_vol_anchor)
         result["context_fingerprint"] = fingerprint
         result["model"] = req.model
         result["origin_date"] = (ctx.valuation if ctx is not None else analysis_origin(req)).isoformat()
-        result["in_life"] = ctx is not None
+        result["in_life"] = ctx is not None and not ctx.residuel.pre_strike
+        result.update(_mtf_forward_dates(ctx))
         result["calculation_budget"] = calculation_budget.to_dict()
         return result
     except ValueError as e:

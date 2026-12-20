@@ -44,7 +44,9 @@ def price_mtf_job(payload):
     if terminated:
         price, ci = unpaid, [unpaid, unpaid]
     else:
-        reference = run_valuation(script, replace(ctx, seed=reference_seed),
+        # Marks and acquired claims are on the origin axis. The issue
+        # price is quoted at the value date, so recompute P0 at the origin.
+        reference = run_valuation(script, replace(ctx, seed=reference_seed, value_date_t=0.),
                                   additional_grid_dates=settings['mtm_dates'], lsv_leverage=leverage)
         price = reference['price'] + unpaid
         ci = [value + unpaid for value in reference['ic95']]
@@ -52,6 +54,7 @@ def price_mtf_job(payload):
         script, ctx.underlyings, ctx.corr_matrix, ctx.r, ctx.T, round(100 * price, 4),
         model=ctx.model, seed=ctx.seed, state=ctx.state, user_params=ctx.user_params,
         barrier_monitoring=ctx.barrier_monitoring, maturity_payment_t=ctx.maturity_payment_t,
+        strike_set_t=ctx.strike_set_t,
         aligned_grid=True, local_vol_anchor=ctx.local_vol_anchor, gbm_atm_curve=ctx.gbm_atm_curve, lsv_leverage=leverage, **settings,
     steps_per_year=ctx.steps_per_year)
     fan.update(model=ctx.model, reference_ci95=[100 * value for value in ci],

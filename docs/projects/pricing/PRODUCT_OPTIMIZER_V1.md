@@ -1,28 +1,27 @@
 # Product Optimizer V1
 
 État au **05/10/2026** : implémenté localement, tests ciblés et recette navigateur
-effectués. Aucun commit ni déploiement. Cette note est placée à ce chemin à la
-demande explicite de Philippe.
+effectués. Aucun commit ni déploiement à la date de cette note.
 
 **Suite du 08/10/2026 : calcul direct et parallélisation.** Le sujet
-[smile actions est URGENT mais différé](projects/pricing/SMILE_ACTIONS_URGENT_2026-10-08.md).
+[smile actions est URGENT mais différé](SMILE_ACTIONS_URGENT_2026-10-08.md).
 Le lot conserve Athena européen sous GBM et la dichotomie existante,
 sans conversion de prix entre modèles. Les candidats peuvent être valorisés
 dans des processus séparés ; modalités et validation ci-dessous.
 
-**Validation quantitative du 08/10 :** [lot indépendant, estimateurs, recette et limites](projects/pricing/PRODUCT_OPTIMIZER_QUANT_VALIDATION_2026-10-08.md). Les recommandations passent désormais une validation à coupon conservé sur deux nouveaux échantillons ; la sélection multiple et l’incertitude du classement sont explicites.
+**Validation quantitative du 08/10 :** [lot indépendant, estimateurs, recette et limites](PRODUCT_OPTIMIZER_QUANT_VALIDATION_2026-10-08.md). Les recommandations passent désormais une validation à coupon conservé sur deux nouveaux échantillons ; la sélection multiple et l’incertitude du classement sont explicites.
 
-**Marché et économie d’émission du 08/10 :** [copie explicite du Pricer, courbes, funding et coûts](projects/pricing/PRODUCT_OPTIMIZER_MARKET_ECONOMICS_2026-10-08.md). Les hypothèses sont figées et tracées par champ ; le coupon finance le prix d’émission diminué des frais initiaux et de la marge. Ces capacités sont disponibles localement ; les recettes du 05/10 ci-dessous restent historiques.
+**Marché et économie d’émission du 08/10 :** [copie explicite du Pricer, courbes, funding et coûts](PRODUCT_OPTIMIZER_MARKET_ECONOMICS_2026-10-08.md). Les hypothèses sont figées et tracées par champ ; le coupon finance le prix d’émission diminué des frais initiaux et de la marge. Ces capacités sont disponibles localement ; les recettes du 05/10 ci-dessous restent historiques.
 
-**Payoffs et champs dynamiques du 08/10 :** [qualification et vérifications](projects/pricing/PRODUCT_OPTIMIZER_PAYOFFS_2026-10-08.md). Phoenix, Phoenix mémoire, Athena dégressif et reverse convertible européenne sont désormais disponibles. Les champs suivent les paramètres du script catalogue sélectionné ; 142 tests backend ciblés et 305 tests frontend réussis.
+**Payoffs et champs dynamiques du 08/10 :** [qualification et vérifications](PRODUCT_OPTIMIZER_PAYOFFS_2026-10-08.md). Phoenix, Phoenix mémoire, Athena dégressif et reverse convertible européenne sont désormais disponibles. Les champs suivent les paramètres du script catalogue sélectionné ; 142 tests backend ciblés et 305 tests frontend réussis.
 
-**Participation, cap et gear put du 08/10 :** [conventions, champs, risque et vérifications](projects/pricing/PRODUCT_OPTIMIZER_PARTICIPATION_GEAR_2026-10-08.md). Capital protégé, booster et gear put complètent les huit familles. La quantité résolue et les axes deviennent propres à l’objectif ; le gear put conserve un coupon unique au rappel.
+**Participation, cap et gear put du 08/10 :** [conventions, champs, risque et vérifications](PRODUCT_OPTIMIZER_PARTICIPATION_GEAR_2026-10-08.md). Capital protégé, booster et gear put complètent les huit familles. La quantité résolue et les axes deviennent propres à l’objectif ; le gear put conserve un coupon unique au rappel.
 
-**Dossiers et page de résultats du 08/10 :** [parcours, sauvegarde et recette](projects/pricing/PRODUCT_OPTIMIZER_RESEARCH_WORKSPACE_2026-10-08.md). Philippe a désormais demandé cette conservation : intention/résumé, hypothèses et résultats sont sauvegardés dans une bibliothèque propriétaire ; les reprises créent de nouveaux calculs liés. Résultats séparés du formulaire, radar, panneaux repliables avec défilement interne et aides `?`. Calcul côté serveur indépendant de la page ; les décisions de report ci-dessous restent historiques.
+**Dossiers et page de résultats du 08/10 :** [parcours, sauvegarde et recette](PRODUCT_OPTIMIZER_RESEARCH_WORKSPACE_2026-10-08.md). Philippe a désormais demandé cette conservation : intention/résumé, hypothèses et résultats sont sauvegardés dans une bibliothèque propriétaire ; les reprises créent de nouveaux calculs liés. Résultats séparés du formulaire, radar, panneaux repliables avec défilement interne et aides `?`. Calcul côté serveur indépendant de la page ; les décisions de report ci-dessous restent historiques.
 
 ## Évaluation de l'existant et choix de périmètre
 
-**Marché automatique et recherche complète du 08/10 :** [conventions et vérifications](projects/pricing/PRODUCT_OPTIMIZER_AUTOMATIC_MARKET_SEARCH_2026-10-08.md). Le panier de l’Optimizer charge ses références datées indépendamment du Pricer. Classification du référentiel, surcharges tracées, champs fixes / explorés, plafond 256, budget temps configurable et résultat partiel après arrêt sont désormais disponibles.
+**Marché automatique et recherche complète du 08/10 :** [conventions et vérifications](PRODUCT_OPTIMIZER_AUTOMATIC_MARKET_SEARCH_2026-10-08.md). Le panier de l’Optimizer charge ses références datées indépendamment du Pricer. Classification du référentiel, surcharges tracées, champs fixes / explorés, plafond 256, budget temps configurable et résultat partiel après arrêt sont désormais disponibles.
 
 Le frontend utilise Vue 3, Vue Router, Tailwind et Chart.js. Le backend expose des
 routeurs FastAPI authentifiés avec `get_current_user`, des contrats Pydantic et un
@@ -68,7 +67,7 @@ combinaisons de paniers à partir d’une liste de tickers autorisés.
 
 Les champs sont propres à la famille : barrière coupon pour Phoenix ; seuils de
 rappel et fréquences pour les autocalls ; maturité et protection seules pour RC.
-La [note payoffs](projects/pricing/PRODUCT_OPTIMIZER_PAYOFFS_2026-10-08.md) détaille
+La [note payoffs](PRODUCT_OPTIMIZER_PAYOFFS_2026-10-08.md) détaille
 les règles de série dégressive et les unités. Les bornes communes suivantes
 s’appliquent lorsque le paramètre appartient au script sélectionné.
 
@@ -312,7 +311,7 @@ Les contraintes finales utilisent le second échantillon et une correction de
 Bonferroni : approximation normale pour le prix, bornes de Bernstein pour les
 probabilités et la durée. Les diagnostics N/2N et de coupon sont approximatifs.
 Les intervalles ne couvrent pas l'erreur de modèle, de marché ou de grille.
-La [note quantitative](projects/pricing/PRODUCT_OPTIMIZER_QUANT_VALIDATION_2026-10-08.md)
+La [note quantitative](PRODUCT_OPTIMIZER_QUANT_VALIDATION_2026-10-08.md)
 précise l'allocation de confiance, le diagnostic du classement et la recette
 indépendante. Aucun test de convergence global n'est revendiqué.
 
@@ -425,7 +424,7 @@ reportées à un second temps ; elles ne sont pas urgentes. Ce cadrage ne consti
 pas une nouvelle livraison ni une nouvelle validation quantitative.
 
 **Arbitrage de calcul du même jour :** continuer en pricing direct classique et
-paralléliser les candidats. La note [URGENT smile actions](projects/pricing/SMILE_ACTIONS_URGENT_2026-10-08.md)
+paralléliser les candidats. La note [URGENT smile actions](SMILE_ACTIONS_URGENT_2026-10-08.md)
 conserve la matrice cible à définir, les limites des ailes actuelles et le plan
 de contrôle du put/digital/rappel. Ce sujet est différé ; aucun nouveau modèle
 à smile n'est activé implicitement dans l'Optimizer.
@@ -440,7 +439,7 @@ et de la sélection des candidats avant d'élargir les capacités de recherche.
 ### 2. Enrichir le marché
 
 **Premier lot livré le 08/10 :** copie de session Pricer, références par champ,
-courbes, funding et frais/marge ; [rapport de validation](projects/pricing/PRODUCT_OPTIMIZER_MARKET_ECONOMICS_2026-10-08.md).
+courbes, funding et frais/marge ; [rapport de validation](PRODUCT_OPTIMIZER_MARKET_ECONOMICS_2026-10-08.md).
 La qualification externe des données et la classification des actifs restent ouvertes.
 
 Snapshots de marché qualifiés et provenance par champ ; funding, coûts et
@@ -453,7 +452,7 @@ automatique n'est décidé par ce cadrage.
 
 **Premier lot livré le 08/10 :** Phoenix, Phoenix mémoire, Athena dégressif et
 reverse convertible européenne, avec champs dynamiques et métriques propres.
-La [note payoffs](projects/pricing/PRODUCT_OPTIMIZER_PAYOFFS_2026-10-08.md) précise
+La [note payoffs](PRODUCT_OPTIMIZER_PAYOFFS_2026-10-08.md) précise
 la qualification effective et les extensions restantes.
 
 Qualification Phoenix/mémoire et nouveaux adaptateurs de familles, puis modèles
@@ -525,13 +524,13 @@ Reproduction depuis la racine :
 .venv/Scripts/python.exe -X utf8 backend/scripts/benchmark_product_optimizer.py --output output/optimizer-parallel-20261008/benchmark.json
 ```
 
-[Résultats complets de la mesure](../output/optimizer-parallel-20261008/benchmark.json).
+Résultats complets de la mesure dans l’artefact local `output/optimizer-parallel-20261008/benchmark.json` de la recette.
 Les mises à jour de source sont compilées dans de nouveaux workers ; le backend
 préexistant n'a pas été arrêté ni redémarré. Son redémarrage manuel est nécessaire
 pour charger ce nouveau contrat API. La recette visuelle n'a pas pu être
 effectuée : le navigateur disponible bloque l'accès à `127.0.0.1:8000`.
 
-La [note URGENT smile actions](projects/pricing/SMILE_ACTIONS_URGENT_2026-10-08.md)
+La [note URGENT smile actions](SMILE_ACTIONS_URGENT_2026-10-08.md)
 conserve le diagnostic, les exemples d'ailes demandés et la méthode de reprise.
 
 ## Tour des payoffs candidats à l'extension — 05/10/2026

@@ -20,6 +20,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "frontend" / "src" / "api" / "generated.js"
+EXPORT_NAMES = {
+    ("post", "/api/products/exotics/price"): "priceExotic",
+    ("post", "/api/products/exotics/replay"): "replayExotic",
+    ("post", "/api/v1/structured-indices/rates-credit/replay"): "replayRatesCreditResearch",
+}
 
 HEADER = """\
 // Généré par scripts/generate_api_client.py depuis le schéma OpenAPI du serveur
@@ -154,7 +159,7 @@ def render(spec: dict) -> str:
             if response is None:
                 continue
             _refs(response, used, components)
-            name = _function_name(operation)
+            name = EXPORT_NAMES.get((method, path)) or _function_name(operation)
             path_params = re.findall(r"{(\w+)}", path)
             query = [p for p in operation.get("parameters", []) if p.get("in") == "query"]
             body = operation.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema")

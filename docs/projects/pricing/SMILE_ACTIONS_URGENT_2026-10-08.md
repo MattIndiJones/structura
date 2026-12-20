@@ -85,7 +85,7 @@ Le Copilot et la conservation des recherches restent différés.
 - [Profils et éditeur de surface](VOL_SURFACE_EDITOR_2026-10-07.md).
 - [Recette intégrée et décomposition des prix](../../audits/RECETTE_SMILE_INTEGRE_2026-10-07.md).
 - [Benchmark de cible commune](../../audits/AUTOCALL_SURFACE_COMMUNE_2026-10-07.md).
-- [Product Optimizer V1](../../PRODUCT_OPTIMIZER_V1.md).
+- [Product Optimizer V1](PRODUCT_OPTIMIZER_V1.md).
 - Code : `frontend/src/utils/volSurface.js`,
   `frontend/src/components/VolSurfaceEditor.vue`,
   `backend/app/core/volatility_surface.py`, `smile_calibration.py` et

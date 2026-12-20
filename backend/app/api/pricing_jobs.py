@@ -32,9 +32,9 @@ router = APIRouter(prefix="/api/price/jobs", tags=["pricing"], route_class=Contr
 Pricer = Annotated[User, Depends(get_current_pricer)]
 
 
-def _submit(kind, request, current):
+def _submit(kind, request, current, **job_options):
     try:
-        return get_runner().submit(kind, request, current.id)
+        return get_runner().submit(kind, request, current.id, **job_options)
     except QueueFull as error:
         raise HTTPException(429, str(error)) from error
 
@@ -104,8 +104,8 @@ def submit_grid(req: GridRequest, current: Pricer):
 
 
 @router.post("/scenarios", status_code=202, responses=returns(PricingJob, status_code=202))
-def submit_scenarios(req: ScenarioRequest, current: Pricer):
-    return _submit("scenarios", req, current)
+def submit_scenarios(req: ScenarioRequest, current: Pricer, continue_in_background: bool = False):
+    return _submit("scenarios", req, current, continue_in_background=continue_in_background)
 
 
 @router.post("/mtf-compare", status_code=202, responses=returns(PricingJob, status_code=202))

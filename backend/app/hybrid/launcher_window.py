@@ -335,6 +335,8 @@ class LauncherWindow:
         }
         name = "React" if version == "react" else "Vue"
         self.message.set(messages.get(action, f"Ouverture de Structura {name}…"))
+        if action == "update" and not self.details_visible:
+            self.toggle_details()
         organization = self.organization_keys[self.organization.current()]
         if action == "close":
             version = "vue" if close_vue else None
@@ -383,7 +385,7 @@ class LauncherWindow:
                         return
                     duration = f"{elapsed:.1f}".replace(".", ",")
                     if action == "update":
-                        message = "Paquet React prêt."
+                        message = f"Paquet React prêt en {duration} s."
                         if "react" in self.sessions.started:
                             message += " Arrêtez la session React active pour charger cette mise à jour."
                         self.message.set(message)

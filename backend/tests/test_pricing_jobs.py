@@ -234,6 +234,46 @@ def test_routes_submit_poll_and_cancel(monkeypatch, runner):
     assert _client(monkeypatch, runner, 21).get(f"/api/price/jobs/{job_id}").status_code == 404
 
 
+def test_only_opted_in_scenarios_survive_the_polling_deadline(monkeypatch):
+    runner = InteractiveRunner(workers=1, timeout=600, abandon_after=120)
+    runner.start = lambda: runner  # Exercise the actual queue without spawning workers.
+    client = _client(monkeypatch, runner, 24)
+    path = "/api/price/jobs"
+    scenario = f"{path}/scenarios"
+    background = "?continue_in_background=true"
+    kept = client.post(scenario + background, json=BODY)
+    ordinary = client.post(scenario, json=BODY)
+    unrelated = client.post(f"{path}/price{background}", json=BODY)
+    assert [reply.status_code for reply in (kept, ordinary, unrelated)] == [202] * 3
+    kept_id, ordinary_id, unrelated_id = (reply.json()["job_id"] for reply in (kept, ordinary, unrelated))
+    assert kept.json()["continue_in_background"] is True
+    assert "continue_in_background" not in ordinary.json()
+    assert "continue_in_background" not in unrelated.json()
+
+    runner._threads["busy"] = interactive.Job("busy", 99, "scenarios", None, status="running")
+    for job in runner._jobs.values():
+        job.last_seen -= 121
+    runner._dispatch()
+    assert runner._jobs[kept_id].status == "queued"
+    assert runner._jobs[ordinary_id].status == runner._jobs[unrelated_id].status == "abandoned"
+
+    job = runner._jobs[kept_id]
+    now = time.monotonic()
+    runner._queue.remove(kept_id)
+    job.status, job.started = "running", now - 121
+    assert runner._deadline(job, now) is None
+    deadline = runner.timeout_for(job.kind)
+    assert deadline > runner.timeout
+    assert runner._deadline(job, job.started + deadline - 1) is None
+    assert runner._deadline(job, job.started + deadline + 1)[0] == "timeout"
+    assert client.get(f"{path}/{kept_id}").json()["status"] == "running"
+    other = _client(monkeypatch, runner, 25)
+    assert other.get(f"{path}/{kept_id}").status_code == 404
+    assert other.delete(f"{path}/{kept_id}").status_code == 404
+    client.delete(f"{path}/{kept_id}")
+    assert runner._deadline(job, now)[0] == "cancelled"
+
+
 def test_routes_validate_the_request_before_queueing(monkeypatch, runner):
     client = _client(monkeypatch, runner, 22)
     assert client.post("/api/price/jobs/price", json={**BODY, "N": "beaucoup"}).status_code == 422

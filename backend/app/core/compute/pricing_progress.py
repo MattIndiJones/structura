@@ -4,6 +4,7 @@ from typing import Callable
 
 
 progress_sink: ContextVar[Callable[[str], None] | None] = ContextVar("pricing_progress", default=None)
+scenario_progress_sink: ContextVar[Callable[[dict], None] | None] = ContextVar("scenario_progress", default=None)
 
 
 def report_pricing_progress(phase: str) -> None:

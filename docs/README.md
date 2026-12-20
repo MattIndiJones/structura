@@ -1,5 +1,7 @@
 # Notes du projet Structura
 
+[Consulter les dossiers de projet par domaine](projects/README.md).
+
 [Publier Structura par un tunnel Cloudflare — 07/12](projects/platform/PUBLICATION_CLOUDFLARE_2026-12-07.md)
 — Pour présenter depuis un autre PC, ce PC restant le serveur. Le front appelle l'origine de la
 page quand elle est publiée (Vue et React). Les accès réservés au poste local (Admin sans mot de
@@ -130,6 +132,9 @@ Statut indicatif maintenu : quanto, courbes, coûts fins et validation indépend
 
 [Grille de diffusion 52/104/208 : pricing, booking et MtM — 05/11](projects/pricing/SIMULATION_GRID_2026-11-05.md)
 — Réglage conservé au booking, surcharge libre avec avertissement, archives/rejeu, MTF et attribution numérique ; recette STM / SG–STM et limite LSV résiduelle documentée.
+
+[Mark to Future avec scénario isolé à taux plat](projects/pricing/MTF_SCENARIO_TAUX_PLAT_A_ETUDIER.md)
+— Proposition à reprendre plus tard. Le prix de référence et l’éventail sont calculés sous la même hypothèse de taux dans un scénario dédié.
 
 [MTF : paiements différés, créances et deux populations — 03/11](projects/pricing/MTF_DEFERRED_SETTLEMENT_2026-11-03.md)
 — Créances conservées après rappel/maturité, distinction tous scénarios/engagements
@@ -810,7 +815,7 @@ Le [cadrage](projects/pricing/PAYSCRIPT_STARTDATE_UNDERLYING_DESIGN_2026-10-06.m
 et la [revue transversale](audits/AUDIT_TRANSVERSAL_PAYSCRIPT_2026-10-06.md)
 restent des photographies de l'état antérieur à cette implémentation.
 
-Product Optimizer : [V1 — architecture, capacités et recette](PRODUCT_OPTIMIZER_V1.md)
+Product Optimizer : [V1 — architecture, capacités et recette](projects/pricing/PRODUCT_OPTIMIZER_V1.md)
 — **Implémenté localement le 05/10** : Athena mono-actif / worst-of sous GBM,
 résolution du coupon, contraintes avec IC95, classement, comparaison et Pareto.
 Hypothèses explicites ; convergence temporelle précise, marché qualifié et extensions restent à faire.

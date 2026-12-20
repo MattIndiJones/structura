@@ -2,7 +2,7 @@
 
 Point de reprise de la session du 07/12/2026. Le détail technique est dans
 [PUBLICATION_CLOUDFLARE_2026-12-07.md](../projects/platform/PUBLICATION_CLOUDFLARE_2026-12-07.md),
-et côté React dans `structura-react/docs/migration/PUBLICATION_TUNNEL_2026-12-07.md`.
+et côté React dans `structura-react/docs/projects/platform/PUBLICATION_TUNNEL_2026-12-07.md`.
 **Rien n'est commité.**
 
 ## Le besoin
@@ -201,7 +201,7 @@ fictives, sans rien copier. C'est l'instance de démonstration isolée de
 
 **structura-react** :
 - modifiés : `src/legacy-core/utils/session.js` et son test (LF) ;
-- nouveau : `docs/migration/PUBLICATION_TUNNEL_2026-12-07.md`.
+- nouveau : `docs/projects/platform/PUBLICATION_TUNNEL_2026-12-07.md`.
 
 ## Points d'attention
 

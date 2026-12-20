@@ -33,3 +33,9 @@ def stall_first_worker(connection, target, warm_modules):
 
 def stall_worker(connection, target, warm_modules):
     time.sleep(30)
+
+
+def price_with_slow_shock(payload):
+    if payload["spot_shock"] == .1:
+        time.sleep(2.)
+    return {"price": 1.}

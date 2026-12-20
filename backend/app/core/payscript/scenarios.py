@@ -13,17 +13,11 @@ Same seed as the main pricing run (common random numbers) keeps the grid
 smooth and comparable cell-to-cell: differences between cells reflect the
 shock, not Monte Carlo noise.
 
-Every cell is an independent reprice, so the grid is dispatched across
-processes via the generic compute module (core/compute/executor.py,
-pricers/scenario_grid.py) instead of a sequential Python loop — the same
-GIL-bound-per-path reasoning documented there applies here (run_mc's
-_eval_paths walks N paths one at a time in pure Python; threads wouldn't
-help). Still fully synchronous from the caller's point of view (api/
-scenarios.py's endpoint blocks until run_batch returns) — a stress grid is
-small enough (a few dozen cells) that it doesn't need the async queue+worker
-pattern the VaR study needed for its thousands of jobs."""
+Every distinct cell is an independent reprice dispatched across processes.
+The interactive endpoint can report when each cell starts and finishes."""
 from __future__ import annotations
-from ..compute.executor import run_batch
+from ..compute.pricing_progress import scenario_progress_sink
+from ..compute.scenario_pool import ScenarioPoolError, ScenarioTiming, run_scenario_pool
 
 # Stress cells use a reduced path count by default — the grid only needs to be
 # smooth/comparable, not maximally precise, and cost scales as
@@ -58,12 +52,8 @@ def compute_scenario_grid(script_text: str, underlyings, corr_matrix, r: float, 
     the unshocked base price for reference (computed independently of whether
     0.0 is actually present in the shock lists).
 
-    Takes the script as TEXT (not a compiled CompiledScript) because every
-    cell is repriced in its own worker process (see module docstring) — a
-    CompiledScript's events carry exec()-produced closures with no importable
-    name, which pickle cannot serialize, so each worker re-parses the text
-    itself (a few ms, paid once per worker, not per cell — see
-    compute/executor.py's Windows-spawn note)."""
+    The workers receive script text because CompiledScript cannot be pickled.
+    Reuse the reference calculation for an unshocked cell in the grid."""
 
     def _payload(spot_shock: float, vol_shock: float) -> dict:
         return dict(
@@ -82,33 +72,68 @@ def compute_scenario_grid(script_text: str, underlyings, corr_matrix, r: float, 
             value_date_t=value_date_t,
         )
 
-    # job 0 = unshocked base price; jobs 1.. = grid cells in row-major order
-    # (vol_shocks outer, spot_shocks inner) — matches `prices`' row/col shape.
+    # Job 0 prices the unshocked state and also provides the (0, 0) cell.
     jobs: list[tuple[int, dict]] = [(0, _payload(0.0, 0.0))]
     cell_job_id = {}
-    next_id = 1
     for vi, dV in enumerate(vol_shocks):
         for si, dS in enumerate(spot_shocks):
-            jobs.append((next_id, _payload(dS, dV)))
-            cell_job_id[(vi, si)] = next_id
-            next_id += 1
+            if dS == dV == 0:
+                cell_job_id[(vi, si)] = 0
+                continue
+            job_id = len(jobs)
+            jobs.append((job_id, _payload(dS, dV)))
+            cell_job_id[(vi, si)] = job_id
 
-    results = run_batch("scenario_grid", jobs, max_workers=max_workers, use_processes=True)
-    by_id = {r.job_id: r for r in results}
+    def timing_payload(timing: ScenarioTiming) -> dict:
+        _, payload = jobs[timing.job_id]
+        return {
+            "kind": "reference" if timing.job_id == 0 else "shock",
+            "spot_shock": payload["spot_shock"], "vol_shock": payload["vol_shock"],
+            "wait_ms": timing.wait_ms, "compute_ms": timing.compute_ms,
+        }
 
-    failed = next((r for r in by_id.values() if not r.ok), None)
-    if failed is not None:
-        raise ValueError(failed.error)
+    sink = scenario_progress_sink.get()
+    progress: dict = {}
 
-    base_price = by_id[0].result["price"]
+    def report(completed: list[ScenarioTiming], active: list[ScenarioTiming]) -> None:
+        if sink is None:
+            return
+        progress.clear()
+        progress.update(completed=len(completed), total=len(jobs), active=[timing_payload(t) for t in active])
+        if completed:
+            progress["latest"] = timing_payload(completed[-1])
+        sink(dict(progress))
+
+    report([], [])
+    try:
+        by_id, timings = run_scenario_pool(jobs, max_workers, report)
+    except ScenarioPoolError as exc:
+        if sink is not None:
+            failed = {"failed": timing_payload(exc.timing)} if exc.timing is not None else {}
+            sink({**progress, "active": [], "failure_phase": exc.phase, **failed})
+        if exc.timing is None:
+            raise
+        timing = timing_payload(exc.timing)
+        if timing["kind"] == "reference":
+            label = "Prix de référence"
+        else:
+            spot = f"{100 * timing['spot_shock']:+g}".replace(".", ",")
+            vol = f"{100 * timing['vol_shock']:+g}".replace(".", ",")
+            label = f"Choc Spot {spot} %, Vol {vol} pts"
+        wait = f"{timing['wait_ms'] / 1000:.1f}".replace(".", ",")
+        compute = f"{timing['compute_ms'] / 1000:.1f}".replace(".", ",")
+        raise ScenarioPoolError(f"{label} · attente {wait} s · calcul {compute} s. {exc}", exc.timing,
+                                status_code=exc.status_code, phase=exc.phase) from exc
+
     prices: list[list[float]] = [
-        [round(by_id[cell_job_id[(vi, si)]].result["price"], 6) for si in range(len(spot_shocks))]
+        [round(by_id[cell_job_id[(vi, si)]]["price"], 6) for si in range(len(spot_shocks))]
         for vi in range(len(vol_shocks))
     ]
 
     return {
         "spot_shocks": spot_shocks,
         "vol_shocks": vol_shocks,
-        "base_price": round(base_price, 6),
+        "base_price": round(by_id[0]["price"], 6),
         "prices": prices,
+        "scenario_timings": [timing_payload(timing) for timing in sorted(timings, key=lambda timing: timing.job_id)],
     }

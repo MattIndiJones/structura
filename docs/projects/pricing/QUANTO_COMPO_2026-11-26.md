@@ -138,5 +138,5 @@ taux de la devise), conversions de `requestState.js` et `loaders.js`, récapitul
 
 **Front React (07/12/2026).** Le front React avait gardé ses copies Vue d'avant ce chantier : son
 Pricer repricait un produit quanto ou compo sans traitement de change, sans le signaler. Les
-copies et l'écran sont alignés depuis le 07/12 (`docs/migration/QUANTO_COMPO_2026-12-07.md` du
+copies et l'écran sont alignés depuis le 07/12 (`docs/projects/pricing/QUANTO_COMPO_2026-12-07.md` du
 dépôt structura-react).

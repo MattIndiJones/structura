@@ -9,7 +9,7 @@ from backend.app.core.payscript.parser import parse_script
 from backend.app.core.payscript.engine import run_mark_to_future, run_mtf_drilldown, run_mc
 from backend.app.core.calendars import add_business_days
 from backend.app.api import pricing
-from backend.app.core.schemas import MtfRequest, MtfDrilldownRequest
+from backend.app.core.schemas import MtfRequest, MtfDrilldownRequest, PricingRequest
 from backend.tests.test_review_fixes_2026_10_24 import payload
 
 UL = [dict(name='Test',sigma=.2,q=0.)]
@@ -126,6 +126,64 @@ def test_http_final_payment_override_reaches_both_calculations(authenticated_cli
     detail=authenticated_client.post('/api/mtf/drilldown',json={**data,'t':1.,'scenario_ids':[0]})
     assert detail.status_code==200,detail.text
     assert detail.json()['scenarios'][0]['mtf']==pytest.approx(fan['results'][1]['pvs'][0],abs=5.1e-5)
+
+
+def test_value_date_offset_reprices_on_the_fixing_axis_and_preserves_payments():
+    from fastapi import HTTPException
+
+    strike = date(2026, 11, 3)
+    settlement = date(2026, 11, 9)
+    payment = date(2027, 11, 8)
+    value_lag = round((settlement - strike).days / 365.25, 6)
+    payment_t = round((payment - strike).days / 365.25, 6)
+    data = payload(strike_date=strike, value_date=settlement, payment_date=payment)
+    data.update(T=1., main_price=100., reference_paths=1000, n_outer=20, n_inner=50,
+                mtm_dates=[2/365.25, .25, payment_t])
+    issue_price = pricing.price_endpoint(PricingRequest(**data)).price
+    assert issue_price == pytest.approx(math.exp(-.03 * (payment_t - value_lag)), abs=1e-6)
+
+    fan = pricing.mtf_endpoint(MtfRequest(**data))
+    expected_price = 100 * math.exp(-.03 * payment_t)
+    assert fan['origin_date'] == strike.isoformat()
+    assert fan['value_date'] == settlement.isoformat()
+    assert fan['main_price'] == pytest.approx(expected_price, abs=5.1e-5)
+    assert fan['reference_ci95'] == pytest.approx([expected_price, expected_price])
+    for row in fan['results'][:-1]:
+        assert row['pvs'] == pytest.approx(
+            [100 * math.exp(-.03 * (payment_t - row['t']))] * 20, abs=5.1e-5)
+        assert row['settled_flows'][0] == []
+        detail = pricing.mtf_drilldown_endpoint(MtfDrilldownRequest(**(data | dict(
+            t=row['t'], scenario_ids=[0], main_price=fan['main_price'],
+            context_fingerprint=fan['context_fingerprint']))))
+        assert detail['scenarios'][0]['mtf'] == pytest.approx(row['pvs'][0], abs=5.1e-5)
+        assert detail['scenarios'][0]['future_flows'][0]['payment_t'] == pytest.approx(payment_t)
+    assert fan['results'][-1]['pvs'] == [0.] * 20
+    with pytest.raises(HTTPException) as changed:
+        pricing.mtf_drilldown_endpoint(MtfDrilldownRequest(**(data | dict(
+            value_date=date(2026, 11, 10), t=.25, scenario_ids=[0], main_price=fan['main_price'],
+            context_fingerprint=fan['context_fingerprint']))))
+    assert changed.value.status_code == 409
+    with pytest.raises(HTTPException, match='recalcul du prix de référence'):
+        pricing.mtf_endpoint(MtfRequest(**(data | dict(reference_paths=None))))
+
+
+@pytest.mark.parametrize('valuation', [date(2026, 11, 4), date(2026, 11, 10)])
+def test_residual_with_value_date_offset_is_priced_at_valuation(monkeypatch, valuation):
+    from backend.app.api import inlife
+
+    strike = date(2026, 11, 3)
+    payment = date(2027, 11, 8)
+    monkeypatch.setattr(inlife, 'load_hist_prices', lambda *args, **kwargs: dict(
+        dates=[strike.isoformat(), valuation.isoformat()], prices={'A': [100., 100.]}))
+    data = dict(script='AT MATURITY:\n  PAY 1', underlyings=[dict(name='S1', ticker='A', sigma=.2)],
+                corr_matrix=[[1.]], r=.03, T=1., strike_date=strike, value_date=date(2026, 11, 9),
+                maturity_date=date(2027, 11, 3), valuation_date=valuation, payment_date=payment,
+                settlement_ccy='EUR', strike_levels={'S1': 100.}, main_price=100.,
+                reference_paths=1000, n_outer=20, n_inner=50, mtm_dates=[.25])
+    fan = pricing.mtf_endpoint(MtfRequest(**data))
+    assert fan['in_life'] and fan['origin_date'] == valuation.isoformat()
+    assert fan['main_price'] == pytest.approx(
+        100 * math.exp(-.03 * (payment - valuation).days / 365.25), abs=5.1e-5)
 
 
 def test_inlife_recalled_claim_is_preserved_by_both_api_paths(monkeypatch):
