@@ -227,6 +227,7 @@ def history(root, tickers, start, end, adjusted, raw_history, allow_partial):
             sources[ticker] = {"provider": meta["source"], "storage": "QISTRA_COMMON_MARKET",
                                "price_type": meta["price_type"], "currency": meta["currency"],
                                "quote_unit": meta.get("quote_unit", meta["currency"]),
+                               "kind": meta["kind"], "publication_calendar": meta.get("publication_calendar"),
                                "snapshot": manifest["version"], "available_observations": len(values),
                                "first_observation": values.index[0].date().isoformat(),
                                "last_observation": values.index[-1].date().isoformat()}

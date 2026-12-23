@@ -48,7 +48,10 @@ def load_hist_vol(tickers: list[str], period: str = "1y",
             raise ValueError("Matrice de corrélation réalisée invalide.")
         from .scenario_market import configured_path
         profiles = {tk: ({"ok": False, "error": "Dividendes synthétiques non fournis : hypothèse explicite conservée."}
-                         if configured_path() else dividend_profile(tk, requested.isoformat())) for tk in tickers}
+                         if configured_path() else
+                         {"ok": False, "error": "Indice QISTRA calculé : conserver une hypothèse explicite de distribution."}
+                         if history.get("sources", {}).get(tk, {}).get("kind") == "published_index"
+                         else dividend_profile(tk, requested.isoformat())) for tk in tickers}
         yields = {tk: p["yield_declared"] for tk, p in profiles.items()
                   if p.get("ok") and p.get("yield_declared") is not None
                   and math.isfinite(p["yield_declared"]) and p["yield_declared"] >= 0}
@@ -151,6 +154,9 @@ def market_data_provider_for_deal(deal, session) -> str:
     from .scenario_market import configured_path, PROVIDER
     if configured_path():
         return PROVIDER
+    from .common_market import configured_root
+    if configured_root():
+        return "QISTRA_COMMON_MARKET"
     client_id = getattr(deal, "client_id", None)
     if not client_id:
         return DEFAULT_MARKET_DATA_PROVIDER

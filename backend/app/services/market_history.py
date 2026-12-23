@@ -158,9 +158,27 @@ def align_history(tickers, series, start, end, adjusted, sources, failures, allo
     closures = {tk: weekday_closures(calendars[tk], min(s.index.min(), pd.Timestamp(start)),
                                      max(s.index.max(), pd.Timestamp(end)))
                 for tk, s in series.items() if not s.empty}
+    publication_errors, publication_calendars = {}, {}
+    for ticker, values in series.items():
+        source = sources.get(ticker, {})
+        if source.get('kind') != 'published_index' or source.get('storage') != 'QISTRA_COMMON_MARKET' or values.empty:
+            continue
+        from .calibration_sessions import publication_sessions
+        try:
+            name, expected = publication_sessions(ticker, source, values.index.min().date(), pd.Timestamp(end).date())
+            missing = expected - {day.date().isoformat() for day in values.index}
+            if missing:
+                raise ValueError('Publications attendues absentes : ' + ', '.join(sorted(missing)[:10]))
+            publication_calendars[ticker] = name
+            closures[ticker] = np.array([day.to_datetime64() for day in pd.date_range(values.index.min(), end)
+                                        if day.weekday() < 5 and day.date().isoformat() not in expected], dtype='datetime64[ns]')
+        except ValueError as error:
+            publication_errors[ticker] = str(error)
     ages = pd.DataFrame({tk: _carry_age(frame.index, origins[tk], closures.get(tk)) for tk in frame})
     maximum = market_policy.HISTORY_MAX_AGE_DAYS
     bounded = frame.ffill().where(ages <= (maximum if maximum is not None else 0))
+    for ticker in publication_calendars:
+        bounded[ticker] = frame[ticker]  # Published index levels are never carried to another asset's sessions.
     excluded, included, effective, last_quality = [], [], {}, {}
     for ticker in tickers:
         if ticker not in series or series[ticker].empty:
@@ -172,8 +190,8 @@ def align_history(tickers, series, start, end, adjusted, sources, failures, allo
         bad = ages[ticker].notna() & (ages[ticker] > (maximum if maximum is not None else 0))
         gaps = quote_gaps(series[ticker].index, closures[ticker])
         long_gaps = int((gaps > (maximum if maximum is not None else 0)).sum())
-        if not quality["qualified"] or bad.any() or long_gaps:
-            excluded.append(dict(ticker=ticker, reason=quality["status"] if not quality["qualified"] else "UNBOUNDED_HISTORY_GAP",
+        if ticker in publication_errors or not quality["qualified"] or bad.any() or long_gaps:
+            excluded.append(dict(ticker=ticker, reason=publication_errors.get(ticker) or (quality["status"] if not quality["qualified"] else "UNBOUNDED_HISTORY_GAP"),
                                  freshness=quality, invalid_rows=int(bad.sum()), long_gaps=long_gaps))
         else:
             included.append(ticker)
@@ -190,7 +208,7 @@ def align_history(tickers, series, start, end, adjusted, sources, failures, allo
                                  complete=not excluded and bool(dates), allow_partial=bool(allow_partial)),
                    source_observation_dates={tk:[x.date().isoformat() for x in origins.loc[prices.index,tk]] for tk in included},
                    carry_age_days={tk:[int(x) for x in ages.loc[prices.index,tk]] for tk in included},
-                   closure_calendars={tk: calendars.get(tk) for tk in included})
+                   closure_calendars={tk: publication_calendars.get(tk, calendars.get(tk)) for tk in included})
     carried = {tk:sum(x > 0 for x in payload["carry_age_days"][tk]) for tk in included}
     payload["warnings"] = ([dict(code="BOUNDED_CARRY", carried_rows=carried,
                                  message="Clôtures reportées : dates sources et anciennetés disponibles ; finalité non certifiée.")]
