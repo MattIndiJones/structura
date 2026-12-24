@@ -207,6 +207,16 @@ def _proposal_fixing_failures(
             received=proposal.event_id,
         ))
         return required_events, failures
+    trigger = next(event for event in required_events if event.id == proposal.event_id)
+    if proposal.proposed_outcome in {"final", "ki"} and (
+            trigger.parent_event_id is not None or trigger.event_date != deal.maturity_date):
+        failures.append(_workflow_failure(
+            "OFFICIAL_REPLAY_MATURITY_FIXING_MISSING", "proposal.event_id",
+            "La résolution à maturité doit porter sur sa constatation contractuelle principale.",
+            expected=deal.maturity_date,
+            action="Rapprochez la constatation de maturité des termes du deal et produisez un nouveau rejeu.",
+            received=trigger.event_date,
+        ))
     for event in required_events:
         event_failures = [
             _workflow_failure(

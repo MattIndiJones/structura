@@ -230,3 +230,52 @@ def test_valuation_origin_after_maturity_keeps_final_claim_until_settlement(monk
         context_fingerprint=fan['context_fingerprint']))
     assert detail['scenarios'][0]['mtf']==pytest.approx(100*math.exp(-.03/365.25),abs=1e-4)
     assert fan['results'][-1]['n_settled']==20
+    assert fan['results'][0]['settled_flows'][0] == []
+    assert fan['results'][1]['pvs'][0] == 0.
+    assert fan['results'][1]['settled_flows'][0][0]['amount'] == 1.
+
+
+@pytest.mark.parametrize(
+    ('event', 'constats', 'last_close', 'covered'),
+    [
+        ('AT MATURITY', {}, '2029-11-05', False),
+        ('CONSTAT OBS\nAT OBS', {'OBS': '2029-11-06'}, '2029-11-05', False),
+        ('AT MATURITY', {}, '2029-11-06', True),
+        ('CONSTAT OBS\nAT OBS', {'OBS': '2029-11-05'}, '2029-11-05', True),
+    ],
+)
+def test_terminal_mtf_distinguishes_unavailable_final_fixing_from_a_known_zero_payoff(
+    monkeypatch, event, constats, last_close, covered,
+):
+    from fastapi import HTTPException
+    from backend.app.api import inlife
+
+    monkeypatch.setattr(inlife, 'load_hist_prices', lambda *args, **kwargs: dict(
+        dates=['2026-11-03', last_close], prices={'A': [100., 90.]},
+    ))
+    request = MtfRequest(
+        script=f'{event}:\n  IF WOF > 1:\n    PAY 1',
+        underlyings=[dict(name='S1', ticker='A', sigma=.2, q=0.)],
+        corr_matrix=[[1.]], constats=constats, r=.03, T=3.,
+        strike_date='2026-11-03', value_date='2026-11-03', maturity_date='2029-11-06',
+        valuation_date='2029-11-07', payment_date='2029-11-09', settlement_ccy='EUR',
+        main_price=100., n_outer=20, n_inner=50, n_dates=2,
+        mtm_dates=[1/365.25, 2/365.25, 3/365.25], reference_paths=1000,
+    )
+    if covered:
+        fan = pricing.mtf_endpoint(request)
+        assert fan['terminated_at_origin']
+        assert all(row['pvs'] == [0.] * 20 and row['n_settled'] == 20 for row in fan['results'])
+        return
+
+    with pytest.raises(HTTPException) as fan_error:
+        pricing.mtf_endpoint(request)
+    assert fan_error.value.status_code == 422
+    assert 'dernière constatation' in fan_error.value.detail
+
+    with pytest.raises(HTTPException) as drill_error:
+        pricing.mtf_drilldown_endpoint(MtfDrilldownRequest(
+            **request.model_dump(), t=request.mtm_dates[0], scenario_ids=[0],
+        ))
+    assert drill_error.value.status_code == 422
+    assert 'dernière constatation' in drill_error.value.detail

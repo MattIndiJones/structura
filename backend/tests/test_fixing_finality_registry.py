@@ -96,6 +96,22 @@ def test_late_fixing_uses_its_contractual_close_instead_of_the_latest_close(monk
     assert dates == {"UL1": "2026-01-08"}
 
 
+def test_auto_fixing_cannot_write_a_market_close_after_contractual_maturity():
+    session = _session()
+    deal = _enable_auto_yahoo(session, _deal(session))
+    event = _events(session, deal)[-1]
+    event.event_date = (date.fromisoformat(deal.maturity_date) + timedelta(days=1)).isoformat()
+    count_before = len(session.exec(select(OfficialFixingVersion)).all())
+    status_before = event.fixing_status
+    changed, diagnostic = api._auto_validate_yahoo_event(
+        deal, event, json.loads(deal.underlyings_json), {}, session, deal.user_id,
+    )
+    assert not changed
+    assert diagnostic["failures"][0]["code"] == "FIXING_EVENT_AFTER_MATURITY"
+    assert event.fixing_status == status_before
+    assert len(session.exec(select(OfficialFixingVersion)).all()) == count_before
+
+
 # Decided by Philippe on 05/12/2026: Yahoo publishes no ^STOXX50E close on the
 # Eurex sessions SIX does not open. The fixing there is the previous published
 # close, even beyond three days (Tuesday 02/01/2024 after Friday 29/12/2023).

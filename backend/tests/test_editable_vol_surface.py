@@ -79,6 +79,36 @@ def test_dupire_bounds_only_exterior_ssvi_wings():
         np.testing.assert_array_equal(row, rejected)
 
 
+def test_dupire_edge_policy_uses_nearest_trusted_node_on_both_wings():
+    log_forward = np.log([.01, .05, .1, .19, .21, 1., 1.79, 1.81, 3., 10.])
+    raw = np.array([4.2, 3.2, 2.8, 2., 1.8, .55, .5, .6, 3.2, 4.])
+    adjusted = raw.copy()
+    details = {}
+    assert engine._extend_ssvi_local_vol_wings(adjusted, log_forward, wing_policy='edge', details=details) == pytest.approx(
+        {'left': .05, 'right': 3.})
+    np.testing.assert_array_equal(adjusted, [2.8, 2.8, 2.8, 2., 1.8, .55, .5, .6, .6, .6])
+    assert details['left'] == pytest.approx(dict(substituted_nodes=2, raw_peak=4.2, applied_vol=2.8,
+                                                 trusted_boundary_forward=.1))
+    assert details['right'] == pytest.approx(dict(substituted_nodes=2, raw_peak=4., applied_vol=.6,
+                                                  trusted_boundary_forward=1.81))
+    protected = np.linspace(math.log(.20), math.log(1.80), 71)
+    np.testing.assert_array_equal(np.interp(protected, log_forward, adjusted), np.interp(protected, log_forward, raw))
+
+
+@pytest.mark.parametrize(('invalid', 'error'), [
+    (lambda k: np.where(k < np.log(.30), 3.2, .40), 'Plafond numérique'),
+    (lambda k: np.where((k > np.log(.03)) & (k < np.log(.09)), 3.2, .40), 'Plafond numérique'),
+    (lambda k: np.where(k < np.log(.03), np.inf, .40), 'non finie'),
+    (lambda k: np.where(k < np.log(.03), np.nan, .40), 'non finie'),
+    (lambda k: np.where(k < np.log(.03), 0., .40), 'non positive'),
+])
+def test_dupire_edge_policy_rejects_bad_rows(monkeypatch, invalid, error):
+    monkeypatch.setattr(TermSSVISurface, 'local_vol', lambda self, k, t: invalid(k))
+    rates = engine._build_rate_term([], 1, 1/52, .03, 0.)
+    with pytest.raises(ValueError, match=error):
+        engine._build_lv_grid([dict(vol_surface=payload())], rates, 1, 1/52, wing_policy='edge')
+
+
 def test_stm_actions_default_is_accepted_in_dupire_but_not_lsv_grid():
     stm = dict(name='STM', sigma=.5464613633861714, q=.007388, vol_surface=payload(.5464613633861714))
     rates = engine._build_rate_term([], 156, 1/52, .03, 0.)
@@ -92,6 +122,17 @@ def test_stm_actions_default_is_accepted_in_dupire_but_not_lsv_grid():
     with pytest.raises(ValueError, match='Plafond numérique : 300 %'):
         engine._build_lv_grid([stm], rates, 156, 1/52)
 
+    edge_wings = []
+    edge, *_ = engine._build_lv_grid([stm], rates, 156, 1/52, wing_policy='edge', wing_diagnostics=edge_wings)
+    assert np.all(edge[0] <= grids[0])
+    assert len(edge_wings) == 1 and edge_wings[0]['policy'] == 'edge'
+    assert edge_wings[0]['protected_forward_range'] == [.20, 1.80]
+    steps = edge_wings[0]['steps']
+    assert any(step['applied_vol'] < 3. < step['raw_peak'] and step['substituted_nodes'] > 0 for step in steps)
+    assert [step['t'] for step in steps] == pytest.approx([(step['step_index'] + .5)/52 for step in steps])
+    assert [step['trusted_boundary_spot'] / step['trusted_boundary_forward'] for step in steps] == pytest.approx(
+        [math.exp((.03 - stm['q']) * step['t']) for step in steps])
+
 
 def test_dupire_grid_still_rejects_a_breach_in_the_protected_range(monkeypatch):
     monkeypatch.setattr(TermSSVISurface, 'local_vol',
@@ -100,6 +141,20 @@ def test_dupire_grid_still_rejects_a_breach_in_the_protected_range(monkeypatch):
     with pytest.raises(ValueError, match='Plafond numérique : 300 %'):
         engine._build_lv_grid([dict(vol_surface=payload())], rates, 1, 1/52,
                               allow_ssvi_wings=True)
+
+
+def test_dupire_wing_policy_only_moves_the_price_when_paths_reach_the_wing():
+    sigma = .5464613633861714
+    u = dict(name='STM', sigma=sigma, q=.007388, vol_surface=payload(sigma))
+    args = dict(script=parse_script('AT MATURITY:\n  PAY MAX(0.08 - WOF, 0)'), underlyings=[u],
+                corr_matrix=[[1.]], r=.03, T_max=2., N=4000, seed=42, model='localvol', antithetic=False)
+    cap_atm = engine.run_mc(**args, mtf_wing_policy='cap')['price']
+    cap_stress = engine.run_mc(**args, spot_mult=[.02], mtf_wing_policy='cap')['price']
+    edge_atm = engine.run_mc(**args)
+    edge_stress = engine.run_mc(**args, spot_mult=[.02])
+    assert edge_atm['price'] == cap_atm
+    assert edge_stress['local_vol_wings'][0]['policy'] == 'edge'
+    assert 1e-8 < abs(edge_stress['price'] - cap_stress) < 1e-4
 
 
 def test_surface_grid_uses_term_carry_and_responds_to_sigma_scenario():

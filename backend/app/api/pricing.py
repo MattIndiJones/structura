@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+from typing import Annotated
 import numpy as np
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from ..core.simulation_grid import smile_grid_notice, with_request_grid
@@ -38,10 +39,11 @@ from ..core.compute_budget import (
 )
 from ..core.valuation_context import (
     ValuationContext, build_pricing_receipt, run_valuation, run_analysis,
-    valuation_context_from_request, validate_mtf_context,
+    residual_surface_anchor, valuation_context_from_request, validate_mtf_context,
 )
 from ..services.product_receipts import signed_receipt
 from ..services.calibration_evidence import validate_pricing_calibrations
+from ..db.models import User
 from .auth import get_current_pricer, receipt_signing_secret
 
 router = APIRouter(
@@ -159,7 +161,7 @@ def price_endpoint(req: PricingRequest):
         from ..core.payscript.lsv_leverage import supports_frozen_lsv
         frozen_lsv = req.model == "lsv" and supports_frozen_lsv(
             uls, yield_curve=req.yield_curve, sigma_r=req.sigma_r,
-            barrier_monitoring=req.barrier_monitoring)
+            barrier_monitoring=req.barrier_monitoring, allow_deterministic_curves=True)
         if not frozen_lsv:
             validate_pricing_calibrations(req, T_eff, secret=receipt_signing_secret())
         validate_compiled_dates(compiled)
@@ -176,13 +178,19 @@ def price_endpoint(req: PricingRequest):
                              if req.compute_greeks else None),
             expanded_dates=count_compiled_dates(compiled),
             steps_per_year=req.steps_per_year,
-            simulation_steps=_simulation_axis(T_eff,compiled, steps_per_year=req.steps_per_year)[0])
+            simulation_steps=_simulation_axis(
+                T_eff, compiled, [t for u in uls for t, _ in u.get("dividend_curve", [])],
+                steps_per_year=req.steps_per_year)[0])
         if frozen_lsv:
-            from ..core.payscript.lsv_leverage import TRAINING_PATHS
+            from ..core.payscript.lsv_leverage import CONTROL_PATHS, TRAINING_PATHS
+            curved = bool(req.yield_curve or any(u.get("dividend_curve") for u in uls))
+            fit_work = (_lsv_qualification_work(calculation_budget.steps, n) if curved
+                        else calculation_budget.steps * n * TRAINING_PATHS)
+            fit_peak = 1536 * CONTROL_PATHS if curved else 96 * TRAINING_PATHS
             calculation_budget = replace(
                 calculation_budget,
-                work_units=calculation_budget.work_units + calculation_budget.steps * n * TRAINING_PATHS,
-                estimated_peak_bytes=max(calculation_budget.estimated_peak_bytes, 96 * TRAINING_PATHS))
+                work_units=calculation_budget.work_units + fit_work,
+                estimated_peak_bytes=max(calculation_budget.estimated_peak_bytes, fit_peak))
         ensure_budget(calculation_budget)
         valuation_context = valuation_context_from_request(req, compiled)
         report_pricing_progress("lsv_pricing" if req.model == "lsv" else "pricing")
@@ -206,8 +214,11 @@ def price_endpoint(req: PricingRequest):
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
+    from ..core.p0_reconciliation import pricing_provenance
+
     return PricingResponse(
         steps_per_year=req.steps_per_year, time_axis=result.get("time_axis"),
+        curve_conventions=valuation_context.curve_conventions,
         surface_context=result.get('surface_context'), lsv_calibration=result.get('lsv_calibration'),
         price=result["price"],
         ic95=result["ic95"],
@@ -235,6 +246,7 @@ def price_endpoint(req: PricingRequest):
                 "median": result["median"],
                 "var5": result["var5"],
                 "prob_gt100": result["prob_gt100"],
+                "reconciliation_provenance": pricing_provenance(valuation_context, compiled, result),
             },
         ),
         corr_repair=result.get("corr_repair"),
@@ -315,7 +327,14 @@ def residual_context_or_none(req, *, retain_terminated=False):
     valuation = getattr(req, "valuation_date", None)
     strike = getattr(req, "strike_date", None)
     maturity = getattr(req, "maturity_date", None)
-    if not (valuation and strike and maturity) or valuation == strike:
+    if getattr(req, "deal_id", None) is None and (not (valuation and strike and maturity) or valuation == strike):
+        curve_origin = getattr(req, "curve_origin", None)
+        if curve_origin is not None:
+            from ..core.curve_origins import describe_request_curves
+            try:
+                describe_request_curves(req, analysis_origin(req))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         return None
     from .inlife import build_request_residual, variant_terms_or_none
     # La variante suit le prix jusque dans les analytiques : sans ça l'onglet
@@ -430,6 +449,15 @@ def proba_endpoint(req: ProbaRequest):
     return res
 
 
+def _mtf_fixing_context(req):
+    if req._booked_history is None:
+        return {}
+    history, provider = req._booked_history
+    return dict(deal_id=req.deal_id, deal_contract_version=req.deal_contract_version,
+                product_id=req.product_id, product_terms_version=req.product_terms_version,
+                fixing_registry={**history.evidence, "as_of": history.asof, "market_history_provider": provider})
+
+
 @with_request_grid
 def _mtf_context_fingerprint(script,valuation,dates,flows,req,*,reference_price=None):
     from ..core.product.calendar import EVENT_FIELDS
@@ -441,12 +469,28 @@ def _mtf_context_fingerprint(script,valuation,dates,flows,req,*,reference_price=
         model=valuation.model,state=valuation.state,user_params=valuation.user_params,
         payment=valuation.maturity_payment_t,dates=dates,flows=flows,
         n_outer=req.n_outer,n_inner=req.n_inner,seed=req.seed,steps_per_year=req.steps_per_year)
+    payload.update(_mtf_fixing_context(req))
     if valuation.local_vol_anchor is not None:
         payload['local_vol_anchor'] = valuation.local_vol_anchor
+    if valuation.yield_curve:
+        payload['yield_curve'] = valuation.yield_curve
+    curve_origin = getattr(req, "curve_origin", None)
+    if curve_origin is not None:
+        payload['curve_origin'] = curve_origin.model_dump(mode="json")
+    if req.physical_projection is not None:
+        payload.update(projection_measure=req.projection_measure,
+                       physical_projection=req.physical_projection.model_dump())
+    if req.grid_mode is not None:
+        payload.update(grid_mode=req.grid_mode, grid_version='equity-grid-v1')
+    if req.engine_mode is not None:
+        from ..core.payscript.mtf_modes import EVENT_ENGINE_VERSION
+        payload.update(engine_mode=req.engine_mode, engine_version=EVENT_ENGINE_VERSION)
     if req.reference_paths is not None:
         payload.update(version='mtf-aligned-model-v1', reference_paths=req.reference_paths,
                        reference_price=req.main_price if reference_price is None else reference_price,
                        antithetic=valuation.antithetic, barrier_monitoring=valuation.barrier_monitoring)
+        if valuation.model == 'localvol':
+            payload['ssvi_wing_policy'] = 'edge'
         if valuation.value_date_t:
             payload['value_date_t'] = valuation.value_date_t
         if valuation.strike_set_t is not None:
@@ -454,6 +498,8 @@ def _mtf_context_fingerprint(script,valuation,dates,flows,req,*,reference_price=
                            strike_date=req.strike_date, value_date=req.value_date)
     if req.gbm_atm_curve or req.indicative_heston:
         payload.update(gbm_atm_curve=req.gbm_atm_curve, indicative_heston=req.indicative_heston)
+    if req.inner_rng != 'legacy_chunk_v1':
+        payload['inner_rng'] = req.inner_rng
     if req.model == 'lsv':
         from ..core.payscript.lsv_leverage import LEVERAGE_VERSION
         payload['leverage_version'] = LEVERAGE_VERSION
@@ -467,19 +513,8 @@ def _mtf_context_fingerprint(script,valuation,dates,flows,req,*,reference_price=
 
 @with_request_grid
 def _mtf_initial_flows(ctx, req):
-    if ctx is None:
-        return []
-    flows = []
-    for flow in ctx.residuel.realized_flows:
-        observed = float(flow['t'])-ctx.T_elapsed
-        payment = float(flow.get('payment_t',flow['t']))-ctx.T_elapsed
-        if flow.get('payment_date'):
-            payment = (date.fromisoformat(flow['payment_date'])-ctx.valuation).days/365.25
-        if req.payment_date is not None and abs(float(flow['t'])-ctx.produit.tenor) < 1e-6:
-            payment = ctx.payment_t
-        flows.append(dict(observation_t=observed,payment_t=payment,amount=float(flow['cf']),
-                          lbl=flow.get('lbl',flow.get('label','Flux constaté'))))
-    return flows
+    from ..core.valuation_context import residual_contract_flows
+    return residual_contract_flows(ctx, contractual_payment=req.payment_date is not None)
 
 
 @with_request_grid
@@ -516,7 +551,8 @@ _MTF_MODEL_FIELDS = frozenset(('v0', 'kappa', 'theta', 'xi', 'rho_h', 'alpha', '
 
 @with_request_grid
 def _mtf_comparison_key(req):
-    shared = req.model_dump(mode='json', exclude={'model', 'main_price', 'gbm_atm_curve', 'indicative_heston'})
+    shared = req.model_dump(mode='json', exclude={'model', 'main_price', 'pricer_receipt',
+                                                'gbm_atm_curve', 'indicative_heston'})
     for underlying in shared['underlyings']:
         for field in _MTF_MODEL_FIELDS:
             underlying.pop(field, None)
@@ -552,53 +588,127 @@ def _validate_atm_mtf_options(req, valuation, residual):
         raise ValueError('L’option de calibration indicative est réservée à Heston.')
 
 
-@with_request_grid
-def _pricer_mtf_job(req, resolved):
-    from ..core.compute.pricers.mtf import freeze_mtf_script
-
-    ctx, script, shared, flows, dates = resolved
-    # Replay and market fixing happen once. Only model inputs can differ.
+def _mtf_leg_valuation(req, shared, ctx):
+    # Reuse the official replay and market inputs. Each model gets its own past-to-future anchor.
     underlyings = [dict(u, **v.model_dump(include=_MTF_MODEL_FIELDS))
                    for u, v in zip(shared.underlyings, req.underlyings)]
     if len(underlyings) != len(shared.underlyings) or len(underlyings) != len(req.underlyings):
         raise ValueError('Panier incompatible avec le contexte du Mark to Future.')
-    valuation = replace(shared, model=req.model, underlyings=underlyings, gbm_atm_curve=req.gbm_atm_curve)
+    anchor = None
+    if ctx is not None:
+        anchor = residual_surface_anchor(req.model, underlyings, ctx.residuel.norm_spots,
+                                         pre_strike=ctx.residuel.pre_strike)
+    return replace(shared, model=req.model, underlyings=underlyings, gbm_atm_curve=req.gbm_atm_curve,
+                   local_vol_anchor=anchor, seed=req.seed)
+
+
+@with_request_grid
+def _mtf_mode_for_valuation(req, script, valuation):
+    from ..core.payscript.mtf_modes import select_mtf_mode
+
+    return select_mtf_mode(
+        req.engine_mode, script, valuation.model, valuation.underlyings, valuation.r, valuation.T,
+        valuation.user_params, state=valuation.state, barrier_monitoring=valuation.barrier_monitoring,
+        sigma_r=valuation.sigma_r, gbm_atm_curve=valuation.gbm_atm_curve, yield_curve=valuation.yield_curve,
+        strike_set_t=valuation.strike_set_t, maturity_payment_t=valuation.maturity_payment_t,
+        inner_rng=req.inner_rng)[0]
+
+
+def _pricer_mtf_job(req, resolved):
+    from ..core.compute.pricers.mtf import freeze_mtf_script
+    from ..core.payscript.mc_axis import aligned_pricing_knots
+    from ..core.payscript.mtf_execution import (
+        SCENARIO_INNER_RNG, WORKER_RESIDENT_ALLOWANCE_BYTES, estimate_scenario_fan, mtf_result_bytes,
+    )
+    from ..core.payscript.mtf_modes import LEGACY, estimate_event_fan
+    from ..core.payscript.time_grid import durations
+
+    ctx, script, shared, flows, dates = resolved
+    valuation = _mtf_leg_valuation(req, shared, ctx)
     _validate_atm_mtf_options(req, valuation, ctx)
     _validate_lsv_mtf_scope(req, valuation, ctx)
     validate_mtf_context(script, valuation, payment_aware=True, aligned_grid=True,
-                         value_date_aware=True, forward_start_aware=True)
+                         value_date_aware=True, forward_start_aware=True, allow_deterministic_curves=True)
+    if req.physical_projection is not None:
+        req.physical_projection.validate_market(valuation.model, valuation.underlyings)
     terminated = bool(ctx and ctx.residuel.early_recall)
     if not terminated and req.model != 'lsv':
         validate_pricing_calibrations(req, valuation.T, secret=receipt_signing_secret(),
                                       allow_indicative_heston=req.indicative_heston)
     budget = dict(work_units=0, estimated_peak_bytes=0)
-    if not terminated:
-        steps, _ = mtf_simulation_axis(script, valuation.T, dates, True,
-                                       strike_set_t=valuation.strike_set_t, steps_per_year=req.steps_per_year)
+    if terminated and req.inner_rng == SCENARIO_INNER_RNG:
+        result_bytes = WORKER_RESIDENT_ALLOWANCE_BYTES + mtf_result_bytes(req.n_outer, len(dates), len(flows))
+        budget.update(estimated_peak_bytes=result_bytes, estimated_peak_mb=round(result_bytes / 1024**2, 1))
+    actual_mode = LEGACY if terminated else _mtf_mode_for_valuation(req, script, valuation)
+    if not terminated and actual_mode != LEGACY:
+        budget = estimate_event_fan(
+            script, valuation.T, valuation.underlyings, dates, req.n_outer, req.n_inner, actual_mode,
+            strike_set_t=valuation.strike_set_t, initial_flow_count=len(flows),
+            reference_paths=req.reference_paths, antithetic=req.antithetic,
+            reference_marks=() if req.grid_mode == 'independent_projection_grid' else dates).to_dict()
+    elif not terminated:
+        knots = (aligned_pricing_knots(valuation.underlyings, valuation.yield_curve)
+                 if req.grid_mode == 'aligned_pricing_grid' else ())
+        steps, grid_dt = mtf_simulation_axis(script, valuation.T, dates, True,
+                                       strike_set_t=valuation.strike_set_t, steps_per_year=req.steps_per_year,
+                                       underlyings=valuation.underlyings, diffusion_knots=knots)
         common = dict(maturity_years=valuation.T, simulation_steps=steps, model=req.model,
-                      underlyings=len(underlyings), expanded_dates=count_compiled_dates(script))
+                      underlyings=len(valuation.underlyings), expanded_dates=count_compiled_dates(script))
         peak = min(MTF_MAX_BATCH, req.n_outer * req.n_inner)
         inner_runs = sum(t < valuation.T - 1e-9 for t in dates)
         fan = estimate_mc_batch(operation='mark_to_future', paths_per_run=max(peak, req.n_outer),
                                 total_runs=(req.n_outer + req.n_outer * req.n_inner * inner_runs)
                                 / max(peak, req.n_outer), antithetic=False, **common)
         outer = estimate_mc(operation='mark_to_future_outer', paths=req.n_outer, antithetic=False, **common)
+        if req.inner_rng == SCENARIO_INNER_RNG:
+            fan = estimate_scenario_fan(script, valuation.T, valuation.underlyings, valuation.model,
+                                        durations(grid_dt, steps), dates, req.n_outer, req.n_inner,
+                                        initial_flow_count=len(flows))
         reference = estimate_mc(operation='mark_to_future_reference', paths=req.reference_paths,
                                 antithetic=req.antithetic, **common)
         budget = fan.to_dict()
         budget['work_units'] = fan.work_units + reference.work_units
         if req.model == 'lsv':
-            budget['work_units'] += _lsv_qualification_work(steps, len(underlyings), residual=valuation.local_vol_anchor is not None)
-        budget['estimated_peak_bytes'] = max(reference.estimated_peak_bytes,
-                                             fan.estimated_peak_bytes + outer.estimated_peak_bytes)
+            qualification_work = _lsv_qualification_work(
+                steps, len(valuation.underlyings), residual=valuation.local_vol_anchor is not None)
+            if req.grid_mode == 'independent_projection_grid':
+                # The ordinary reference can require a second, separately qualified leverage.
+                qualification_work *= 2
+            budget['work_units'] += qualification_work
+        if req.grid_mode == 'aligned_pricing_grid' and req.pricer_receipt is not None:
+            budget['work_units'] += reference.work_units
+        peak_bytes = fan.estimated_peak_bytes if req.inner_rng == SCENARIO_INNER_RNG else (
+            fan.estimated_peak_bytes + outer.estimated_peak_bytes)
+        budget['estimated_peak_bytes'] = max(reference.estimated_peak_bytes, peak_bytes)
         if req.model == 'lsv':
             from ..core.payscript.lsv_leverage import CONTROL_PATHS
             budget['estimated_peak_bytes'] = max(budget['estimated_peak_bytes'], 1536 * CONTROL_PATHS)
         budget['estimated_peak_mb'] = round(budget['estimated_peak_bytes'] / 1024**2, 1)
     settings = dict(mtm_dates=dates, n_outer=req.n_outer, n_inner=req.n_inner, n_dates=req.n_dates,
                     initial_flows=flows, initial_terminated=terminated)
+    if req.inner_rng == SCENARIO_INNER_RNG:
+        settings['inner_rng'] = req.inner_rng
+    if req.physical_projection is not None:
+        settings['physical_projection'] = req.physical_projection.model_dump()
     job = dict(context=valuation.to_dict(), script=freeze_mtf_script(script, valuation.script_text),
                settings=settings)
+    if req.grid_mode is not None:
+        job['grid_mode'] = req.grid_mode
+    if req.engine_mode is not None:
+        job['engine_mode'] = req.engine_mode
+    if req.pricer_receipt is not None:
+        from ..services.product_receipts import verify_server_receipt
+        try:
+            receipt = verify_server_receipt(req.pricer_receipt, secret=receipt_signing_secret())
+        except (ValueError, TypeError, KeyError):
+            job['observed_pricer'] = dict(status='invalid_receipt')
+        else:
+            result = receipt.get('result') or {}
+            provenance = result.get('reconciliation_provenance')
+            ci = result.get('ic95')
+            job['observed_pricer'] = (
+                dict(price_pct=receipt['price_pct'], ci95_pct=[100 * x for x in ci], provenance=provenance)
+                if provenance and ci else dict(status='legacy_receipt'))
     return job, valuation, budget
 
 
@@ -610,9 +720,10 @@ def _validate_lsv_mtf_scope(req, valuation, residual):
     if (req.reference_paths is None or not supports_frozen_lsv(
             valuation.underlyings, yield_curve=valuation.yield_curve, sigma_r=valuation.sigma_r,
             barrier_monitoring=valuation.barrier_monitoring, strike_set_t=valuation.strike_set_t,
-            residual=residual is not None and valuation.local_vol_anchor is None)):
+            residual=residual is not None and valuation.local_vol_anchor is None,
+            allow_deterministic_curves=True)):
         raise ValueError("La qualification LSV en MTF exige une surface SSVI par titre, après fixing initial, "
-                         "sans quanto, avec taux et dividendes plats et monitoring hebdomadaire.")
+                         "sans quanto, avec taux déterministes et monitoring sur grille MC.")
 
 
 def _lsv_qualification_work(steps, underlyings, *, residual=False):
@@ -636,13 +747,14 @@ def _finish_pricer_mtf(fan, req, resolved, valuation, budget):
     fan.update(context_fingerprint=_mtf_context_fingerprint(
         script, valuation, dates, flows, req, reference_price=fan['main_price']),
         origin_date=origin.isoformat(), in_life=ctx is not None and not ctx.residuel.pre_strike,
-        calculation_budget=budget)
+        calculation_budget=budget, seed=valuation.seed)
     fan.update(_mtf_forward_dates(ctx))
+    fan.update(_mtf_fixing_context(req))
     if valuation.value_date_t and req.value_date is not None:
         fan['value_date'] = req.value_date.isoformat()
-    if req.model == 'lsv':
-        fan['lsv_qualification'] = _lsv_mtf_receipt(
-            fan['context_fingerprint'], fan.pop('lsv_leverage_digest'))
+    leverage_digest = fan.pop('lsv_leverage_digest', None)
+    if leverage_digest is not None:
+        fan['lsv_qualification'] = _lsv_mtf_receipt(fan['context_fingerprint'], leverage_digest)
     if ctx is not None:
         fan.update(valuation_date=origin.isoformat(), years_remaining=round(ctx.T_remaining, 12))
     if req.gbm_atm_curve:
@@ -663,14 +775,36 @@ def _lsv_mtf_receipt(fingerprint, leverage_digest):
                       domain='mtf-lsv-qualification-v1:')
 
 
-@router.post('/mtf/compare')
-def mtf_comparison_endpoint(request: MtfComparisonRequest):
-    from ..core.compute.executor import run_batch
+def _mtf_leg_identity(req):
+    return dict(model=req.model, gbm_atm_curve=req.gbm_atm_curve, indicative_heston=req.indicative_heston)
 
+
+def prepare_mtf_comparison_history(request: MtfComparisonRequest, current: User | None) -> MtfComparisonRequest:
     a, b = request.a, request.b
-    if ((a.model, a.gbm_atm_curve) == (b.model, b.gbm_atm_curve)
+    if (_mtf_leg_identity(a) == _mtf_leg_identity(b)
             or a.reference_paths is None or _mtf_comparison_key(a) != _mtf_comparison_key(b)):
         raise HTTPException(422, 'Comparez deux modèles différents sur un même produit, marché et paramétrage Monte Carlo.')
+    if a.deal_id is None or a._booked_history is not None:
+        return request
+    from .inlife import prepare_booked_history
+    a = prepare_booked_history(a, current)
+    # Use one server-authorized fixing snapshot for both legs.
+    b = a.model_copy(update=dict(model=b.model, gbm_atm_curve=b.gbm_atm_curve,
+                                indicative_heston=b.indicative_heston, main_price=b.main_price,
+                                pricer_receipt=b.pricer_receipt,
+                                underlyings=b.underlyings))
+    return request.model_copy(update={"a": a, "b": b})
+
+
+@router.post('/mtf/compare')
+def mtf_comparison_endpoint(request: MtfComparisonRequest,
+                            current: Annotated[User | None, Depends(get_current_pricer)] = None):
+    from ..core.compute.executor import run_batch
+    from ..core.compute.interactive import LONG_TIMEOUT_SECONDS
+    from ..core.compute.pricing_progress import report_pricing_progress
+
+    prepared_request = prepare_mtf_comparison_history(request, current)
+    a, b = prepared_request.a, prepared_request.b
     try:
         resolved = _resolve_pricer_mtf(a)
         jobs, prepared, results = [], {}, {}
@@ -680,27 +814,37 @@ def mtf_comparison_endpoint(request: MtfComparisonRequest):
                 prepared[index] = req, valuation, budget
                 jobs.append((index, payload))
             except ValueError as error:
-                results[index] = dict(model=req.model, error=str(error))
+                results[index] = dict(**_mtf_leg_identity(req), error=str(error))
         _check_mtf_budget([budget for _, _, budget in prepared.values()])
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
-    for job in run_batch('mark_to_future', jobs, max_workers=2):
+    if jobs:
+        report_pricing_progress(f"MtF A/B · {len(jobs)} calcul(s) en cours")
+
+    def report_leg(index, job):
+        outcome = "terminé" if job.ok else "en erreur"
+        report_pricing_progress(f"MtF A/B · modèle {'AB'[index]} {outcome}")
+
+    for job in run_batch('mark_to_future', jobs, max_workers=2, on_result=report_leg,
+                         job_timeout_seconds=LONG_TIMEOUT_SECONDS):
         req, valuation, budget = prepared[job.job_id]
-        results[job.job_id] = (dict(model=req.model, result=_finish_pricer_mtf(
+        results[job.job_id] = (dict(**_mtf_leg_identity(req), result=_finish_pricer_mtf(
             job.result, req, resolved, valuation, budget)) if job.ok
-            else dict(model=req.model, error=job.error))
+            else dict(**_mtf_leg_identity(req), error=job.error))
     return dict(a=results[0], b=results[1])
 
 
 @router.post("/mtf")
 @with_request_grid
-def mtf_endpoint(req: MtfRequest):
+def mtf_endpoint(req: MtfRequest, current: Annotated[User | None, Depends(get_current_pricer)] = None):
     """Mark-to-Future — nested Monte Carlo: distribution of future mark-to-model
     values of the product, under the risk-neutral measure with frozen market params.
 
     En cours de vie, l'éventail part du niveau du jour et de l'état déjà réalisé :
     les scénarios extérieurs composent leur propre histoire par-dessus celle que
     le passé a écrite, au lieu de repartir d'un produit neuf."""
+    from .inlife import prepare_booked_history
+    req = prepare_booked_history(req, current)
     if req.reference_paths is None and (req.gbm_atm_curve or req.indicative_heston):
         raise HTTPException(422, 'L’étude ATM exige un prix initial recalculé par modèle.')
     if req.reference_paths is not None:
@@ -776,6 +920,8 @@ def mtf_endpoint(req: MtfRequest):
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     res["context_fingerprint"] = _mtf_context_fingerprint(compiled,valuation,mtm_dates,dated_flows,req)
+    res.update(_mtf_fixing_context(req))
+    res["seed"] = req.seed
     res["origin_date"] = (ctx.valuation if ctx is not None else analysis_origin(req)).isoformat()
     res["in_life"] = ctx is not None
     if ctx is not None:
@@ -990,12 +1136,17 @@ def script_transcribe_endpoint(audio: UploadFile = File(...)):
 
 @router.post("/mtf/drilldown")
 @with_request_grid
-def mtf_drilldown_endpoint(req: MtfDrilldownRequest):
+def mtf_drilldown_endpoint(req: MtfDrilldownRequest,
+                           current: Annotated[User | None, Depends(get_current_pricer)] = None):
     """Mark-to-Future — explication détaillée de scénarios choisis à une date.
 
     Rejoue les mêmes tirages que /api/mtf (mêmes graine, grille de dates et
     découpage en lots) : le mark renvoyé ici est celui de l'éventail, pas une
     ré-estimation voisine."""
+    from ..core.payscript.mtf_drilldown import mtf_drilldown_budget
+    from ..core.payscript.mtf_modes import LEGACY, estimate_event_fan
+    from .inlife import prepare_booked_history
+    req = prepare_booked_history(req, current)
     ctx = residual_context_or_none(req,retain_terminated=True)
     try:
         compiled = ctx.script if ctx is not None else resolve_analysis_constats(parse_script(req.script),req)
@@ -1015,63 +1166,64 @@ def mtf_drilldown_endpoint(req: MtfDrilldownRequest):
     aligned = req.reference_paths is not None
     try:
         valuation = valuation_context_from_request(req,compiled,residual=ctx,paths=req.n_inner)
-        _validate_atm_mtf_options(req, valuation, ctx)
         if aligned:
-            valuation = replace(valuation, underlyings=[dict(u, **v.model_dump(include=_MTF_MODEL_FIELDS))
-                                for u, v in zip(valuation.underlyings, req.underlyings)])
+            valuation = _mtf_leg_valuation(req, valuation, ctx)
+        else:
+            valuation = replace(valuation, seed=req.seed)
+        _validate_atm_mtf_options(req, valuation, ctx)
         _validate_lsv_mtf_scope(req, valuation, ctx)
         validate_mtf_context(compiled,valuation,payment_aware=True,aligned_grid=aligned,
-                             value_date_aware=aligned, forward_start_aware=aligned)
+                             value_date_aware=aligned, forward_start_aware=aligned,
+                             allow_deterministic_curves=aligned)
+        if req.physical_projection is not None:
+            req.physical_projection.validate_market(valuation.model, valuation.underlyings)
         if req.indicative_heston:
             validate_pricing_calibrations(req, valuation.T, secret=receipt_signing_secret(),
                                           allow_indicative_heston=True)
         dated_flows = _mtf_initial_flows(ctx,req)
         mtm_dates = _mtf_request_dates(req,compiled,T_eff,valuation.maturity_payment_t,ctx,dated_flows)
         fingerprint = _mtf_context_fingerprint(compiled,valuation,mtm_dates,dated_flows,req)
+        from ..core.payscript.mc_axis import aligned_pricing_knots
+        knots = (aligned_pricing_knots(valuation.underlyings, valuation.yield_curve)
+                 if req.grid_mode == 'aligned_pricing_grid' else ())
         if (aligned or req.context_fingerprint is not None) and req.context_fingerprint != fingerprint:
             raise HTTPException(409,'Le contexte réalisé a changé depuis l’éventail. Relancez le Mark to Future avant d’ouvrir le détail.')
         validate_compiled_dates(compiled)
-        outer_per_chunk = max(1, MTF_MAX_BATCH // req.n_inner)
-        chunk_starts = {
-            (int(i) // outer_per_chunk) * outer_per_chunk
-            for i in req.scenario_ids
-            if 0 <= int(i) < req.n_outer
-        }
-        chunk_paths = [
-            (min(req.n_outer, start + outer_per_chunk) - start) * req.n_inner
-            for start in chunk_starts
-        ]
-        peak_paths = max([req.n_outer, *chunk_paths])
-        total_paths = req.n_outer + sum(chunk_paths)
-        steps = None
-        if aligned and T_eff > 0.:
-            steps, _ = mtf_simulation_axis(compiled, T_eff, mtm_dates, True,
-                                           strike_set_t=valuation.strike_set_t, steps_per_year=req.steps_per_year)
-        calculation_budget = estimate_mc_batch(
-            operation="mark_to_future_drilldown",
-            maturity_years=T_eff if aligned and T_eff > 0 else max(T_eff,mtm_dates[-1]),
-            simulation_steps=steps,
-            underlyings=n,
-            paths_per_run=peak_paths,
-            total_runs=total_paths / peak_paths,
-            model=req.model,
-            antithetic=False,
-            expanded_dates=count_compiled_dates(compiled),
-        )
-        ensure_budget(calculation_budget)
+        terminated = bool(ctx and ctx.residuel.early_recall)
+        actual_mode = LEGACY if terminated else _mtf_mode_for_valuation(req, compiled, valuation)
+        if actual_mode != LEGACY:
+            budget = estimate_event_fan(
+                compiled, T_eff, valuation.underlyings, mtm_dates, req.n_outer, req.n_inner, actual_mode,
+                strike_set_t=valuation.strike_set_t, initial_flow_count=len(dated_flows),
+                drilldown_counts={date: len(req.scenario_ids) for date in mtm_dates if abs(date - req.t) <= 1e-8})
+        else:
+            budget = mtf_drilldown_budget(compiled, T_eff, valuation.underlyings, req.model, mtm_dates, req.t,
+                                        req.n_outer, req.n_inner, req.scenario_ids, aligned_grid=aligned,
+                                        strike_set_t=valuation.strike_set_t, initial_terminated=terminated,
+                                        diffusion_knots=knots, inner_rng=req.inner_rng)
+        if budget is not None and req.model == 'lsv':
+            from ..core.payscript.lsv_leverage import RESIDUAL_TRAINING_PATHS, TRAINING_PATHS
+            fit_paths = RESIDUAL_TRAINING_PATHS if valuation.local_vol_anchor is not None else TRAINING_PATHS
+            budget = replace(budget, work_units=budget.work_units + budget.steps * n * fit_paths,
+                             estimated_peak_bytes=max(budget.estimated_peak_bytes, 96 * fit_paths))
+        if budget is not None:
+            ensure_budget(budget, memory_limit_bytes=WORKER_MEMORY_LIMIT_BYTES, work_limit=ABSOLUTE_WORK_LIMIT)
         leverage = None
-        if req.model == 'lsv':
+        if req.model == 'lsv' and not terminated:
             import hmac
             from ..core.payscript.lsv_leverage import leverage_digest, prepare_mtf_leverage
             if not req.lsv_qualification:
                 raise HTTPException(409, "La qualification LSV est absente. Relancez le Mark to Future.")
-            leverage = prepare_mtf_leverage(compiled, valuation, mtm_dates, qualify=False)
+            leverage = prepare_mtf_leverage(compiled, valuation, mtm_dates, qualify=False, diffusion_knots=knots)
             if not hmac.compare_digest(req.lsv_qualification, _lsv_mtf_receipt(fingerprint, leverage_digest(leverage))):
                 raise HTTPException(409, "Le levier LSV a changé. Relancez le Mark to Future.")
         result = run_mtf_drilldown(
             compiled, valuation.underlyings, corr, valuation.r, T_eff,
             state=ctx.mc_kwargs if ctx is not None else None,
-            initial_flows=dated_flows, initial_terminated=bool(ctx and ctx.residuel.early_recall),
+            initial_flows=dated_flows, initial_terminated=terminated,
+            initial_recalled=bool(ctx and ctx.residuel.replay.get('early_recall')),
+            initial_stop_t=ctx.residuel.T_actual - ctx.T_elapsed
+            if ctx is not None and ctx.residuel.T_actual is not None else 0.,
             maturity_payment_t=valuation.maturity_payment_t, mtm_dates=mtm_dates,
             main_price=req.main_price,
             t0=req.t,
@@ -1085,22 +1237,32 @@ def mtf_drilldown_endpoint(req: MtfDrilldownRequest):
             n_outer=req.n_outer,
             n_inner=req.n_inner,
             n_dates=req.n_dates,
-            seed=req.seed,
+            seed=valuation.seed,
             user_params=analysis_user_params(req,ctx),
             barrier_monitoring=req.barrier_monitoring,
-            yield_curve=req.yield_curve,
-            sigma_r=req.sigma_r,
+            yield_curve=valuation.yield_curve,
+            sigma_r=valuation.sigma_r,
             aligned_grid=aligned,
+            allow_deterministic_curves=aligned,
+            physical_projection=req.physical_projection,
+            inner_rng=req.inner_rng,
+            **({"engine_mode": req.engine_mode} if req.engine_mode is not None else {}),
+            wing_policy='edge' if aligned and valuation.model == 'localvol' else None,
             strike_set_t=valuation.strike_set_t,
+            diffusion_knots=knots,
             gbm_atm_curve=req.gbm_atm_curve,
             lsv_leverage=leverage,
         steps_per_year=req.steps_per_year, local_vol_anchor=valuation.local_vol_anchor)
         result["context_fingerprint"] = fingerprint
+        result.update(_mtf_fixing_context(req))
         result["model"] = req.model
+        result["seed"] = valuation.seed
+        result["projection_measure"] = req.projection_measure
         result["origin_date"] = (ctx.valuation if ctx is not None else analysis_origin(req)).isoformat()
         result["in_life"] = ctx is not None and not ctx.residuel.pre_strike
         result.update(_mtf_forward_dates(ctx))
-        result["calculation_budget"] = calculation_budget.to_dict()
+        result["calculation_budget"] = (budget.to_dict() if budget is not None else
+                                        dict(work_units=0, estimated_peak_bytes=0, estimated_peak_mb=0))
         return result
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))

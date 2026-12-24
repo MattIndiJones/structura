@@ -25,12 +25,33 @@ def _variance_parameters(u):
 
 
 def supports_frozen_lsv(underlyings, *, yield_curve=None, sigma_r=0.,
-                        barrier_monitoring="weekly", strike_set_t=None, residual=False):
-    return (not yield_curve and not sigma_r and barrier_monitoring == "weekly"
+                        barrier_monitoring="weekly", strike_set_t=None, residual=False,
+                        allow_deterministic_curves=False):
+    return ((allow_deterministic_curves or not yield_curve)
+            and not sigma_r and barrier_monitoring == "weekly"
             and not strike_set_t and not residual and bool(underlyings)
-            and all(u.get("vol_surface") and not u.get("dividend_curve")
+            and all(u.get("vol_surface") and (allow_deterministic_curves or not u.get("dividend_curve"))
                     and not u.get("ccyh") and not u.get("fx_mode") and not u.get("sigma_fx", 0.) * u.get("rho_sfx", 0.)
                     for u in underlyings))
+
+
+def _carry_input(values, steps):
+    """Keep scalar arithmetic on flat inputs and key curves by their step values."""
+    if np.ndim(values) == 0:
+        return float(values)
+    if len(values) != steps:
+        raise ValueError("Le carry LSV ne correspond pas à la grille de diffusion.")
+    return tuple(float(value) for value in values)
+
+
+def _step_carry(r, q, step):
+    return (r[step] if isinstance(r, tuple) else r) - (q[step] if isinstance(q, tuple) else q)
+
+
+def _integrated(values, intervals, times):
+    if isinstance(values, tuple):
+        return np.cumsum(np.asarray(values) * intervals)
+    return values * times
 
 
 def _conditional_mean(indices, values, counts):
@@ -99,7 +120,7 @@ def _fit_marginal(intervals, r, q, params, lo, hi, nodes, target_bytes, training
         grid[step] = leverage
         effective = np.clip(np.interp(spots, log_nodes, leverage) * root_variance, .001, EFFECTIVE_VOL_CAP)
         z_s, z_v = rng.standard_normal((2, training_paths))
-        spots += (r - q - .5 * effective**2) * dt + effective * math.sqrt(dt) * z_s
+        spots += (_step_carry(r, q, step) - .5 * effective**2) * dt + effective * math.sqrt(dt) * z_s
         variance = _heston_qe_vectorized(variance, kappa, theta, xi, dt, rho*z_s + rho_independent*z_v)
         time += dt
     grid.setflags(write=False)
@@ -178,13 +199,16 @@ def own_measure_leverage(underlyings, r, intervals, local_grid, *, diagnostics=N
     ) for u, grid in zip(underlyings, grids))
 
 
-def frozen_leverage(underlyings, r, intervals, local_grid, *, diagnostics=None, training_paths=TRAINING_PATHS):
+def frozen_leverage(underlyings, r, intervals, local_grid, *, diagnostics=None, training_paths=TRAINING_PATHS,
+                    dividend_steps=None):
     grids, nodes, lo, hi = local_grid
+    r = _carry_input(r, len(intervals))
     fits = tuple(_fit_marginal(
-        tuple(float(t) for t in intervals), float(r), float(u.get("q", .02)),
+        tuple(float(t) for t in intervals), r,
+        _carry_input(u.get("q", .02) if dividend_steps is None else dividend_steps[:, i], len(intervals)),
         _variance_parameters(u),
         lo, hi, nodes, grid.tobytes(), training_paths,
-    ) for u, grid in zip(underlyings, grids))
+    ) for i, (u, grid) in enumerate(zip(underlyings, grids)))
     if diagnostics is not None:
         for i, (u, (_, limited)) in enumerate(zip(underlyings, fits)):
             if limited:
@@ -195,17 +219,23 @@ def frozen_leverage(underlyings, r, intervals, local_grid, *, diagnostics=None, 
 
 
 def leverage_controls(u, r, intervals, target, leverage, lo, hi, checkpoints,
-                      paths=CONTROL_PATHS, seeds=CONTROL_SEEDS, strikes=(.60, 1., 1.20), martingale_control=False):
+                      paths=CONTROL_PATHS, seeds=CONTROL_SEEDS, strikes=(.60, 1., 1.20),
+                      martingale_control=False, dividend_steps=None):
     """Out-of-sample paired premiums against the Dupire grid used in pricing."""
     from .engine import _heston_qe_vectorized
 
-    q = float(u.get("q", .02))
+    r = _carry_input(r, len(intervals))
+    q = _carry_input(u.get("q", .02) if dividend_steps is None else dividend_steps, len(intervals))
     v0, kappa, theta, xi, rho = _variance_parameters(u)
     orthogonal = math.sqrt(max(0., 1. - rho**2))
     nodes = np.linspace(lo, hi, target.shape[1])
     strikes = np.asarray(strikes, dtype=float)
     log_strikes = np.log(strikes)
     times = np.cumsum(intervals)
+    rate_integral = _integrated(r, intervals, times)
+    carry_integral = (_integrated(r-q, intervals, times)
+                      if not isinstance(r, tuple) and not isinstance(q, tuple)
+                      else rate_integral - _integrated(q, intervals, times))
     sums = np.zeros((len(checkpoints), 2, len(strikes)))
     squares = np.zeros_like(sums)
     model_sums=np.zeros((2,*sums.shape)); model_squares=np.zeros_like(model_sums)
@@ -218,8 +248,9 @@ def leverage_controls(u, r, intervals, target, leverage, lo, hi, checkpoints,
             lv = np.interp(s_lv, nodes, target[step])
             lsv = np.clip(np.interp(s_lsv, nodes, leverage[step]) *
                           np.sqrt(np.maximum(variance, 0.)), .001, EFFECTIVE_VOL_CAP)
-            mu_lsv = s_lsv + (r-q-.5*lsv**2)*dt
-            mu_lv = s_lv + (r-q-.5*lv**2)*dt
+            carry = _step_carry(r, q, step)
+            mu_lsv = s_lsv + (carry-.5*lsv**2)*dt
+            mu_lv = s_lv + (carry-.5*lv**2)*dt
             if step in checkpoint_index:
                 # Integrate the final Gaussian exactly, reducing digital noise.
                 def values(mu, vol):
@@ -227,7 +258,7 @@ def leverage_controls(u, r, intervals, target, leverage, lo, hi, checkpoints,
                     d2 = (mu[:, None] - log_strikes) / sd
                     put = strikes*ndtr(-d2) - np.exp(mu[:, None]+.5*sd**2)*ndtr(-d2-sd)
                     return np.stack((put, ndtr(-d2)))
-                discount=math.exp(-r*times[step])
+                discount=math.exp(-rate_integral[step])
                 premiums=np.stack([values(mu_lsv,lsv),values(mu_lv,lv)])*discount
                 diff = premiums[0]-premiums[1]
                 if martingale_control:
@@ -236,10 +267,10 @@ def leverage_controls(u, r, intervals, target, leverage, lo, hi, checkpoints,
                     # draws) reduces premium noise without changing its mean.
                     terminal_spread=discount*(np.exp(mu_lsv+.5*lsv**2*dt)-np.exp(mu_lv+.5*lv**2*dt))
                     sd0=math.sqrt(max(v0*times[step],1e-12))
-                    d1=(-log_strikes+(r-q)*times[step]+.5*sd0**2)/sd0
+                    d1=(-log_strikes+carry_integral[step]+.5*sd0**2)/sd0
                     diff[0]-=(-ndtr(-d1))[None,:]*terminal_spread[:,None]
                     d2=d1-sd0
-                    digital_delta=-np.exp(-.5*d2**2)/math.sqrt(2*math.pi)/(math.exp((r-q)*times[step])*sd0)
+                    digital_delta=-np.exp(-.5*d2**2)/math.sqrt(2*math.pi)/(math.exp(carry_integral[step])*sd0)
                     diff[1]-=digital_delta[None,:]*terminal_spread[:,None]
                 i = checkpoint_index[step]
                 model_sums[:,i]+=premiums.sum(axis=2)
@@ -272,8 +303,9 @@ def leverage_controls(u, r, intervals, target, leverage, lo, hi, checkpoints,
 def _qualification_rows(intervals, r, q, params, lo, hi, nodes, target_bytes, checkpoints, strikes=(.60, 1., 1.20), training_paths=TRAINING_PATHS, martingale_control=False, control_seeds=CONTROL_SEEDS):
     leverage, _ = _fit_marginal(intervals, r, q, params, lo, hi, nodes, target_bytes, training_paths)
     target = np.frombuffer(target_bytes, dtype=np.float64).reshape(len(intervals), nodes)
-    u = dict(zip((key for key, _ in VARIANCE_DEFAULTS), params), q=q)
-    return leverage_controls(u, r, intervals, target, leverage, lo, hi, checkpoints, seeds=control_seeds, strikes=strikes, martingale_control=martingale_control)
+    u = dict(zip((key for key, _ in VARIANCE_DEFAULTS), params))
+    return leverage_controls(u, r, intervals, target, leverage, lo, hi, checkpoints, seeds=control_seeds,
+                             strikes=strikes, martingale_control=martingale_control, dividend_steps=q)
 
 
 def leverage_digest(grids):
@@ -283,23 +315,32 @@ def leverage_digest(grids):
     return digest.hexdigest()
 
 
-def prepare_mtf_leverage(script, context, dates, *, qualify):
+def prepare_mtf_leverage(script, context, dates, *, qualify, diffusion_knots=()):
     from .engine import (_build_lv_grid, _build_rate_term, _durations, _step_at,
                          mtf_simulation_axis, validate_model)
+    from .local_vol import _build_dividend_step_matrix
 
     validate_model("lsv", context.underlyings)
-    steps, dt = mtf_simulation_axis(script, context.T, dates, True, steps_per_year=context.steps_per_year)
+    steps, dt = mtf_simulation_axis(script, context.T, dates, True, steps_per_year=context.steps_per_year,
+                                    underlyings=context.underlyings, diffusion_knots=diffusion_knots)
     intervals = tuple(float(t) for t in _durations(dt, steps))
+    rates = _build_rate_term(context.yield_curve or [], steps, dt, context.r)
+    rate_steps = context.r if rates.step_fwd is None else rates.step_fwd
+    dividend_steps = _build_dividend_step_matrix(context.underlyings, steps, dt)
     grids, nodes, lo, hi = _build_lv_grid(
-        context.underlyings, _build_rate_term([], steps, dt, context.r), steps, dt,
+        context.underlyings, rates, steps, dt,
         allow_ssvi_wings=True)
-    leverage = frozen_leverage(context.underlyings, context.r, intervals, (grids, nodes, lo, hi),
-        training_paths=RESIDUAL_TRAINING_PATHS if context.local_vol_anchor is not None else TRAINING_PATHS)
+    residual = context.local_vol_anchor is not None
+    training_paths = RESIDUAL_TRAINING_PATHS if residual else TRAINING_PATHS
+    leverage = frozen_leverage(context.underlyings, rate_steps, intervals, (grids, nodes, lo, hi),
+        training_paths=training_paths, dividend_steps=dividend_steps)
     if not qualify:
         return leverage
-    if context.local_vol_anchor is not None:
+    if residual or context.yield_curve or dividend_steps is not None:
+        anchors = context.local_vol_anchor if residual else [1.] * len(context.underlyings)
         qualify_residual_leverage(script, context.user_params, context.underlyings,
-            context.r, intervals, (grids,nodes,lo,hi), leverage, context.local_vol_anchor)
+            rate_steps, intervals, (grids,nodes,lo,hi), leverage, anchors, dividend_steps=dividend_steps,
+            training_paths=training_paths, control_seeds=RESIDUAL_CONTROL_SEEDS if residual else CONTROL_SEEDS)
         return leverage
     times = np.cumsum(intervals)
     # The MTF grid may not contain exactly six months. Use the nearest
@@ -326,14 +367,17 @@ def prepare_mtf_leverage(script, context, dates, *, qualify):
     return leverage
 
 
-def qualify_residual_leverage(script, user_params, underlyings, r, intervals, local_grid, leverage, anchors):
-    """Out-of-sample qualification at current ATM and contractual barriers.
+def qualify_residual_leverage(script, user_params, underlyings, r, intervals, local_grid, leverage, anchors, *,
+                               dividend_steps=None, training_paths=RESIDUAL_TRAINING_PATHS,
+                               control_seeds=RESIDUAL_CONTROL_SEEDS):
+    """Out-of-sample qualification at the market anchor and contractual barriers.
 
     Strikes in controls are relative to the current market anchor; the payoff
     and official fixings remain relative to their contractual initial fixing.
     """
     from .engine import _step_at
     times = np.cumsum(intervals)
+    r = _carry_input(r, len(intervals))
     required = {len(intervals)-1, int(np.argmin(abs(times-.5)))}
     required.update(_step_at(intervals,t)-1 for ev in script.events for t in ev.dates or [] if 0<t<=times[-1]+1e-9)
     checkpoints = tuple(sorted(i for i in required if 0<=i<len(intervals)))
@@ -353,11 +397,12 @@ def qualify_residual_leverage(script, user_params, underlyings, r, intervals, lo
             raise ValueError('LSV résiduel : plus de 16 niveaux distincts à qualifier pour un sous-jacent.')
         if any(not math.exp(lo)<strike<math.exp(hi) for strike in strikes):
             raise ValueError('LSV résiduel : une barrière contractuelle sort du domaine de qualification du levier.')
-        args=tuple(float(t) for t in intervals),float(r),float(u.get('q',.02)),_variance_parameters(u),lo,hi,nodes,target.tobytes()
-        fitted,_=_fit_marginal(*args,RESIDUAL_TRAINING_PATHS)
+        q = _carry_input(u.get('q',.02) if dividend_steps is None else dividend_steps[:, i], len(intervals))
+        args=tuple(float(t) for t in intervals),r,q,_variance_parameters(u),lo,hi,nodes,target.tobytes()
+        fitted,_=_fit_marginal(*args,training_paths)
         if not np.array_equal(fitted,leverage[i]):
             raise ValueError('Le levier LSV fourni ne correspond pas à la calibration résiduelle.')
-        rows=_qualification_rows(*args,checkpoints,strikes,RESIDUAL_TRAINING_PATHS,True,RESIDUAL_CONTROL_SEEDS)
+        rows=_qualification_rows(*args,checkpoints,strikes,training_paths,True,control_seeds)
         worst=max(rows,key=lambda row:(abs(row['error_bp'])+row['half_ci95_bp'])/row['limit_bp'])
         if abs(worst['error_bp'])+worst['half_ci95_bp']>worst['limit_bp']:
             raise ValueError(f"Levier LSV résiduel non qualifié pour {u.get('name',i+1)} : {worst['kind']} "
@@ -366,19 +411,25 @@ def qualify_residual_leverage(script, user_params, underlyings, r, intervals, lo
                 f"seuil ± {worst['limit_bp']:.0f} pb.")
         from ..volatility_surface import surface_from_underlying
         surface=surface_from_underlying(u,float(times[-1]))
-        def surface_put(strike,expiry):
-            forward=math.exp((r-float(u.get('q',.02)))*expiry)
+        rate_integral = _integrated(r, intervals, times)
+        dividend_integral = _integrated(q, intervals, times)
+
+        def surface_put(strike, expiry, step):
+            carry = (r - q) * expiry if not isinstance(r, tuple) and not isinstance(q, tuple) else (
+                rate_integral[step] - dividend_integral[step])
+            forward=math.exp(carry)
             sigma=float(surface.implied_vol(strike/forward,expiry))
             sd=sigma*math.sqrt(expiry)
             d1=(math.log(forward/strike)+.5*sd**2)/sd
-            return math.exp(-r*expiry)*(strike*ndtr(-d1+sd)-forward*ndtr(-d1))
+            return math.exp(-rate_integral[step])*(strike*ndtr(-d1+sd)-forward*ndtr(-d1))
         # Copy cached rows before enriching; shared cache entries are immutable inputs.
         rows=[dict(row) for row in rows]
         for row in rows:
             k,t=row['strike'],row['expiry']
+            step = int(np.searchsorted(times, t))
             h=1e-4*min(1.,k)
-            target_price=(surface_put(k,t) if row['kind']=='vanille'
-                          else (surface_put(k+h,t)-surface_put(k-h,t))/(2*h))
+            target_price=(surface_put(k,t,step) if row['kind']=='vanille'
+                          else (surface_put(k+h,t,step)-surface_put(k-h,t,step))/(2*h))
             row.update(surface_premium=target_price,
                 lsv_vs_surface_bp=1e4*(row['lsv_premium']-target_price),
                 dupire_vs_surface_bp=1e4*(row['dupire_premium']-target_price))
@@ -388,6 +439,6 @@ def qualify_residual_leverage(script, user_params, underlyings, r, intervals, lo
                             anchor_spot_over_contract_strike=anchor,initial_variance=_variance_parameters(u)[0]))
     return dict(status='QUALIFIED',version=LEVERAGE_VERSION,digest=leverage_digest(leverage),
                 control_method='CONDITIONAL_LAST_STEP_AND_MARTINGALE_CV',
-                variance_policy='CONTEXT_V0_ASSUMPTION',training_paths=RESIDUAL_TRAINING_PATHS,
-                control_paths=CONTROL_PATHS*len(RESIDUAL_CONTROL_SEEDS),effective_vol_cap=EFFECTIVE_VOL_CAP,
+                variance_policy='CONTEXT_V0_ASSUMPTION',training_paths=training_paths,
+                control_paths=CONTROL_PATHS*len(control_seeds),effective_vol_cap=EFFECTIVE_VOL_CAP,
                 underlyings=reports)

@@ -41,7 +41,7 @@ def compute_greeks(script: CompiledScript, underlyings, corr_matrix,
                    funding_curve=None, funding_spread: float = 0.0,
                    strike_set_t: float | None = None,
                    maturity_payment_t: float | None = None,
-                   value_date_t: float = 0.0, local_vol_anchor=None):
+                   value_date_t: float = 0.0, local_vol_anchor=None, acquired_cashflows=()):
     """CRN bump-and-reprice greeks.
 
     Every term of every finite difference — including the CENTER of gamma/
@@ -108,6 +108,10 @@ def compute_greeks(script: CompiledScript, underlyings, corr_matrix,
     def reprice(spot_vec=None, script_=None, T_=None, index_=None,
                 maturity_payment_t_=None, **bumps) -> dict:
         sv = list(spot_vec) if spot_vec is not None else base_spots
+        flows = acquired_cashflows
+        if T_ is not None and flows:
+            elapsed = T - T_
+            flows = [dict(flow, payment_t=flow['payment_t'] - elapsed) for flow in flows]
         return run_mc(
             script if script_ is None else script_,
             underlyings, corr_matrix, r, T if T_ is None else T_, N_g, model, seed,
@@ -119,7 +123,10 @@ def compute_greeks(script: CompiledScript, underlyings, corr_matrix,
             maturity_payment_t=(maturity_payment_t if maturity_payment_t_ is None
                                 else maturity_payment_t_),
             value_date_t=value_date_t,
-            spot_mult=sv, spot_base=base_spots, local_vol_anchor=local_vol_anchor, qualify_lsv=False,
+            # At issuance the engine defaults the unbumped spot to 1.
+            # An explicit spot_base signals a residual state to frozen LSV.
+            spot_mult=sv, spot_base=base_spots if state is not None else None,
+            local_vol_anchor=local_vol_anchor, qualify_lsv=False,
             wof_min_init=st.get("wof_min"), bof_max_init=st.get("bof_max"), wof_max_init=st.get("wof_max"),
             index_offset=st.get("index", 0) if index_ is None else index_,
             memo_init=st.get("memo"), accum_init=st.get("accum", 0.0),
@@ -127,6 +134,7 @@ def compute_greeks(script: CompiledScript, underlyings, corr_matrix,
             s_prev_init=st.get("s_prev"), wof0_init=min(sv),
             realvol_state_init=st.get("realvol_state"),
             fix_state_init=st.get("fix_state"),
+            **({"acquired_cashflows": flows} if flows else {}),
             **bumps,
         )
 
@@ -179,9 +187,15 @@ def compute_greeks(script: CompiledScript, underlyings, corr_matrix,
             greeks["vega_scope"] = {"type": "total", "coverage": None}
 
     if "theta" in sel:
-        theta, theta_event = _theta_and_event(
-            script, T, st, base_g, base_res, reprice,
-            maturity_payment_t=maturity_payment_t)
+        settlements = [flow['payment_t'] for flow in acquired_cashflows
+                       if 1e-9 < flow['payment_t'] <= 1 / grid_frequency() + 1e-9 and flow['amount'] != 0.]
+        if settlements:
+            theta, theta_event = None, {"reason": "acquired_settlement_transition_required",
+                                        "t_years": min(settlements)}
+        else:
+            theta, theta_event = _theta_and_event(
+                script, T, st, base_g, base_res, reprice,
+                maturity_payment_t=maturity_payment_t)
         greeks["theta"] = theta
         greeks["theta_event"] = theta_event
 

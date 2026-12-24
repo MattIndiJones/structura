@@ -341,7 +341,7 @@ def _compiler_variante(variant: VariantTerms, p: InLifeProduct,
 def build_residual(p: InLifeProduct, prices: dict, dates_list: list,
                    T_elapsed: float, asof: date,
                    variant: Optional[VariantTerms] = None, *, retain_terminated=False,
-                   include_flow_labels: bool = False) -> Residual:
+                   include_flow_labels: bool = False, dividends_at_valuation=False) -> Residual:
     """Rejoue le passé sur cours réels et construit le produit résiduel.
 
     L'historique arrive de l'appelant, en cours NUS : un payoff ne se lit pas
@@ -425,7 +425,7 @@ def build_residual(p: InLifeProduct, prices: dict, dates_list: list,
             p, market, underlyings_json, compiled, variant, T_elapsed, state,
             realized_cfs, [1.0] * len(underlyings_json), {}, prices, dates_list,
             user_params, replay, start_idx, r_frac, pre_strike=True,
-            strike_set_t=-T_elapsed)
+            strike_set_t=-T_elapsed, dividends_at_valuation=dividends_at_valuation)
 
     # Chaque date de l'échéancier se lit à sa date, depuis le strike. Transposée
     # à 252 séances par an, une constatation postérieure à la valorisation
@@ -481,7 +481,8 @@ def build_residual(p: InLifeProduct, prices: dict, dates_list: list,
     return _assembler_residuel(
         p, market, underlyings_json, compiled, variant, T_elapsed, state,
         realized_cfs, norm_spots, s0_map, prices, dates_list,
-        user_params, replay, start_idx, r_frac, pre_strike=False, retain_terminated=retain_terminated)
+        user_params, replay, start_idx, r_frac, pre_strike=False, retain_terminated=retain_terminated,
+        dividends_at_valuation=dividends_at_valuation)
 
 
 def _assembler_residuel(p: InLifeProduct, market: dict, underlyings_json: list,
@@ -490,7 +491,8 @@ def _assembler_residuel(p: InLifeProduct, market: dict, underlyings_json: list,
                         norm_spots: list, s0_map: dict, prices: dict,
                         dates_list: list, user_params: dict, replay: dict,
                         start_idx: int, r_frac: float, pre_strike: bool,
-                        strike_set_t: Optional[float] = None, retain_terminated=False) -> Residual:
+                        strike_set_t: Optional[float] = None, retain_terminated=False,
+                        dividends_at_valuation=False) -> Residual:
     """Monte le produit à pricer une fois le passé connu — ou une fois établi
     qu'il n'y en a pas.
 
@@ -507,6 +509,18 @@ def _assembler_residuel(p: InLifeProduct, market: dict, underlyings_json: list,
     # rappelé. À partir d'ici on price la vie restante, et une variante peut
     # substituer ses propres termes. Les deux ne se rencontrent jamais.
     if retain_terminated and (replay['early_recall'] or T_elapsed >= p.tenor-1e-6):
+        if not replay["early_recall"]:
+            required_dates = [
+                when
+                for event in compiled.events
+                for when in ([p.tenor] if event.type == "AT_MATURITY" else event.dates)
+            ]
+            last_readable = replay.get("passe_jusqu_a")
+            if required_dates and (last_readable is None or max(required_dates) > last_readable + 1e-6):
+                raise ValuationError(
+                    "La dernière constatation du produit n'est pas couverte par l'historique. "
+                    "Impossible de déterminer les flux dus à maturité."
+                )
         return Residual(early_recall=True,T_actual=replay.get('T_actual'),compiled=compiled,
             residual_script=compiled,state=state,realized_flows=realized_cfs,
             norm_spots=norm_spots,engine_uls=_engine_underlyings(market,underlyings_json),T_elapsed=T_elapsed,r_frac=r_frac,
@@ -568,8 +582,9 @@ def _assembler_residuel(p: InLifeProduct, market: dict, underlyings_json: list,
             f"couvre pas ; la moyenne ne peut pas être reconstituée.")
 
     engine_uls = _engine_underlyings(market, underlyings_json)
-    for underlying in engine_uls:
-        _shift_dividend_curve(underlying, T_elapsed)
+    if not dividends_at_valuation:
+        for underlying in engine_uls:
+            _shift_dividend_curve(underlying, T_elapsed)
 
     # Les PARAM de la vie restante. Hors variante, ce sont ceux du rejeu — d'où
     # l'égalité par défaut, qui laisse toute valorisation ordinaire inchangée.

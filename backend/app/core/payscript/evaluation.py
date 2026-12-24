@@ -6,8 +6,11 @@ Split out of engine.py on 18/11/2026; engine.py re-exports every name.
 from __future__ import annotations
 
 import math
+import inspect
 import numpy as np
 from typing import NamedTuple
+from functools import wraps
+from .batch_evaluation import RepeatedBatchMemo, UnsupportedBatch, evaluate_batch
 from .bindings import effective_parameters
 from .parser import CompiledScript
 from .time_grid import step_at as _step_at, times as _times
@@ -444,7 +447,7 @@ def _path_references(values, levels, path):
     return references.tolist()
 
 
-def _eval_paths(script: CompiledScript, S: np.ndarray, ts: int, n: int, N: int,
+def _eval_paths_generic(script: CompiledScript, S: np.ndarray, ts: int, n: int, N: int,
                 dt: float, r_eff: float, user_params: dict,
                 step_map: dict, mat_events: list, flux_map: dict,
                 record: bool, df_arr: np.ndarray | None = None,
@@ -777,6 +780,87 @@ def _eval_paths(script: CompiledScript, S: np.ndarray, ts: int, n: int, N: int,
             })
 
     return payoffs, payoffs_raw
+
+
+_evaluation_signature = inspect.signature(_eval_paths_generic)
+
+
+def _batch_payoffs(args, *, array_payoffs=False):
+    script, S, ts, n, N = (args[key] for key in ("script", "S", "ts", "n", "N"))
+    if args["record"] or N < 32 or S.dtype != np.float64 or any(args.get(name) is not None for name in (
+            "stop_times_out", "state_out", "flows_out", "flow_labels_out", "flow_observations_out", "analysis_out")):
+        raise UnsupportedBatch
+    steps, maturity = args["step_map"], args["mat_events"]
+    programs = {}
+    for event in [*(ev for events in steps.values() for ev in events), *maturity]:
+        fn = event.fn
+        if fn not in programs:
+            program = getattr(fn, "batch_program", None)
+            if program is None:
+                raise UnsupportedBatch
+            programs[fn] = program
+    initializer = getattr(script.init_fn, "batch_program", None)
+    if script.init_fn and initializer is None:
+        raise UnsupportedBatch
+
+    dt = args["dt"]
+    axis = _times(dt, ts)
+    event_times = _event_times(steps, dt)
+    r_eff, discount_grid = args["r_eff"], args.get("df_arr")
+    pay_map, pay_df = args.get("pay_map"), args.get("pay_df")
+    levels, ranks = args.get("lvl_map"), args.get("rank_map")
+    pv_rebase = args.get("pv_rebase", 1.)
+    initial_spots = args.get("s_prev_init")
+    initial_spots = np.ones((n, 1)) if initial_spots is None else np.asarray(initial_spots, dtype=float).reshape(n, -1)
+    initial_spots = np.broadcast_to(initial_spots, (n, N))
+
+    def default_discount(step):
+        return math.exp(-r_eff * float(axis[step])) if discount_grid is None else discount_grid[step]
+
+    def events():
+        for step in sorted(steps):
+            previous_time = None
+            discount = default_discount(step)
+            for i, ev in enumerate(steps[step]):
+                when = event_times[step][i]
+                payment = pay_map[step][i] if pay_map and step in pay_map else None
+                level = levels[step][i] if levels and step in levels else None
+                rank = ranks[step][i] if ranks and step in ranks else None
+                yield (programs[ev.fn], when, True, previous_time != when, rank, S[step] if level is None else level,
+                       (discount if payment is None else pay_df[payment]) * pv_rebase)
+                previous_time = when
+        if maturity:
+            factor = args.get("mat_pay_df")
+            discount = (default_discount(ts) if factor is None else factor) * pv_rebase
+            for ev in maturity:
+                yield programs[ev.fn], float(axis[ts]), False, False, None, S[ts], discount
+
+    params = effective_parameters(script.params, args["user_params"])
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        return evaluate_batch(initializer, events(), params, args.get("memo_init"),
+                              args.get("index_offset", 0), initial_spots, N, array_payoffs=array_payoffs)
+
+
+@wraps(_eval_paths_generic)
+def _eval_paths(*args, execution_mode_out=None, array_payoffs=False, fallback_budget=None, **kwargs):
+    """Use batch PayScript where it can reproduce the generic interpreter."""
+    bound = None
+    try:
+        bound = _evaluation_signature.bind(*args, **kwargs)
+        result = (_batch_payoffs(bound.arguments, array_payoffs=True) if array_payoffs
+                  else _batch_payoffs(bound.arguments))
+    except (UnsupportedBatch, FloatingPointError, IndexError, OverflowError, TypeError):
+        if fallback_budget is not None and bound is not None:
+            fallback_budget(bound.arguments)
+        if isinstance(kwargs.get("memo_init"), RepeatedBatchMemo):
+            kwargs["memo_init"] = kwargs["memo_init"].expand()
+        result = _eval_paths_generic(*args, **kwargs)
+        if execution_mode_out is not None:
+            execution_mode_out.append("generic")
+    else:
+        if execution_mode_out is not None:
+            execution_mode_out.append("numpy_batch")
+    return result
 
 
 def _eval_paths_detailed(script: CompiledScript, S: np.ndarray, ts: int, n: int, N: int,

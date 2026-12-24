@@ -24,7 +24,7 @@ from ...services.business_access import can_read_deal as _can_access_deal
 from ._router import router
 from .common import _ensure_alert, _reject_workflow_action, _workflow_failure
 from .serializers import _deal_row, _event_row, _get_events, _proposal_row
-from .fixing_controls import _fixing_record_hash, _spot_failures
+from .fixing_controls import _event_after_maturity_failure, _fixing_record_hash, _spot_failures
 from .lifecycle_rules import _evaluate_lifecycle, _payout_reconciliation_tolerance, _terminal_deal_state
 
 class AutoFixingExceptionResolutionRequest(BaseModel):
@@ -329,14 +329,7 @@ def _user_exception_lifecycle_evaluation(
             return None, failures
         # A terminal prefix ends contractual life even when replay happens
         # years later. Subsequent observations are no longer required.
-        if official_result.get("outcome") == "callé":
-            return official_result, []
-    if today >= deal.maturity_date:
-        maturity = max(reached, key=lambda row: row.t_years)
-        # DealEvent stores a rounded display time. The immutable contractual
-        # date identifies maturity; comparing it with an unrounded T can
-        # leave a fully fixed product active forever.
-        if maturity.event_date >= deal.maturity_date:
+        if official_result.get("outcome") in {"callé", "final", "ki"}:
             return official_result, []
     return {"outcome": "en_cours"}, []
 
@@ -395,7 +388,8 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session, *,
         if event.current_fixing_version_id else None
     )
     replace_synthetic = body.replace_synthetic_strike
-    failures: list[dict] = []
+    maturity_failure = _event_after_maturity_failure(deal, event)
+    failures: list[dict] = [maturity_failure] if maturity_failure else []
     if deal.fixing_policy != FixingPolicy.AUTO_YAHOO.value:
         failures.append(_workflow_failure(
             "AUTO_EXCEPTION_POLICY_REQUIRED", "fixing_policy",
@@ -859,6 +853,10 @@ def _auto_validate_yahoo_event(
     session: Session,
     actor_user_id: int | None,
 ) -> tuple[bool, dict | None]:
+    if maturity_failure := _event_after_maturity_failure(deal, event):
+        # A legacy calendar anomaly must not change an existing official version.
+        return False, {"event_id": event.id, "event_date": event.event_date,
+                       "waiting_for_close": False, "failures": [maturity_failure]}
     spots, used_dates, failures, waiting = _auto_yahoo_event_values(
         event, underlyings, reference_data)
     if spots:

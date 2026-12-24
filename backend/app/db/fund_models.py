@@ -146,6 +146,25 @@ class FundCashMovement(SQLModel, table=True):
     transfer_key: str | None = Field(default=None, index=True)
 
 
+class FundCouponApplication(SQLModel, table=True):
+    """Signed allocation of a bank receipt to a dated coupon of the same deal."""
+
+    __tablename__ = "fund_coupon_applications"
+    __table_args__ = (
+        UniqueConstraint("fund_id", "request_key", name="uq_fund_coupon_application_request"),
+        CheckConstraint("amount != 0", name="ck_fund_coupon_application_nonzero"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    fund_id: int = Field(foreign_key="funds.id")
+    receipt_id: int = Field(foreign_key="fund_cash_movements.id", index=True)
+    due_date: date
+    amount: float
+    request_key: str
+    created_by: int = Field(foreign_key="users.id")
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
 class FundExternalMark(SQLModel, table=True):
     """An append-only external valuation observation scoped to a fund position."""
 

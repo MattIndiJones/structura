@@ -271,7 +271,8 @@ def _atm_step_vols(underlyings, dt, ts):
 def _simulate_gbm(ts: int, n: int, N: int, dt: float, sq_dt: float,
                   underlyings, r_eff: float, L: np.ndarray,
                   Z: np.ndarray, spot_mult=None, vol_add=None,
-                  r_path=None, Z_r=None, vol_out=None, *, step_vols=None) -> np.ndarray:
+                  r_path=None, Z_r=None, vol_out=None, *, step_vols=None,
+                  dividend_steps=None, spot_drift_shift=None) -> np.ndarray:
     """Vectorized GBM — all paths at once via cumsum. Returns (ts+1, n, N).
 
     r_path (ts, N) and Z_r (ts, N) are the optional stochastic-rate level and raw
@@ -294,7 +295,8 @@ def _simulate_gbm(ts: int, n: int, N: int, dt: float, sq_dt: float,
         S[0] = _seed_spot(spot_mult)
 
     r_term = r_eff if r_path is None else r_path
-    dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
+    if dividend_steps is None:
+        dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
     for i, u in enumerate(underlyings):
         sig = u.get("sigma", 0.20) if step_vols is None else step_vols[:, i, None]
         if vol_add is not None:
@@ -306,6 +308,8 @@ def _simulate_gbm(ts: int, n: int, N: int, dt: float, sq_dt: float,
         q_term = (u.get("q", 0.02) if dividend_steps is None
                   else dividend_steps[:, i, None])
         drift = asset_carry_rate(u, r_term) - q_term - q_adj - 0.5 * sig * sig
+        if spot_drift_shift is not None:
+            drift = drift + spot_drift_shift[:, i, None]
         lengths = _durations(dt, ts)[:, None]
         log_ret = drift * lengths + sig * np.sqrt(lengths) * z_i
         S[1:, i, :] = S[0, i] * np.exp(np.cumsum(log_ret, axis=0))
@@ -318,7 +322,7 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
                      Z: np.ndarray, Zv: np.ndarray,
                      spot_mult=None, vol_add=None, r_path=None, Z_r=None,
                      vol_out=None, *, factor_init=None, factor_out=None,
-                     vol_factor=None) -> np.ndarray:
+                     vol_factor=None, spot_drift_shift=None, dividend_steps=None) -> np.ndarray:
     """Vectorized Heston QE simulation (Andersen 2007) — step-major, every
     path advanced together per step via numpy array ops (same structure as
     _simulate_lv/_simulate_lsv), using _heston_qe_vectorized for the QE draw
@@ -359,7 +363,8 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
         V = list(factor_init)
     if factor_out is not None:
         factor_out[0] = V
-    dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
+    if dividend_steps is None:
+        dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
 
     lengths = _durations(dt, ts)
     for step in range(ts):
@@ -416,6 +421,8 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
                       else dividend_steps[step, i])
             drift = (asset_carry_rate(u, r_term, step) - q_term
                      - q_adj - 0.5 * bumped_variance)
+            if spot_drift_shift is not None:
+                drift = drift + spot_drift_shift[step, i]
 
             # Andersen (2007) spot update — see docstring for the martingale
             # derivation, unchanged from the original per-path formula.
@@ -433,7 +440,7 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
                    Z: np.ndarray, Za: np.ndarray,
                    spot_mult=None, vol_add=None, r_path=None, Z_r=None,
                    vol_out=None, *, factor_init=None, factor_out=None,
-                   vol_factor=None) -> np.ndarray:
+                   vol_factor=None, dividend_steps=None) -> np.ndarray:
     """Vectorized SABR SDE simulation (Euler-Maruyama) — step-major, every
     path advanced together per step via numpy array ops, same structure as
     _simulate_heston above. Formulas UNCHANGED from the original per-path
@@ -464,7 +471,8 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
         alpha = list(factor_init)
     if factor_out is not None:
         factor_out[0] = alpha
-    dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
+    if dividend_steps is None:
+        dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
 
     lengths = _durations(dt, ts)
     for step in range(ts):
@@ -526,7 +534,8 @@ def _simulate_lv(ts: int, n: int, N: int, dt: float, sq_dt: float,
                   underlyings, r_eff: float, L: np.ndarray, Z: np.ndarray,
                   lv_grids, nK: int, logKmin: float, logKmax: float,
                   spot_mult=None, vol_add=None, r_path=None, Z_r=None,
-                  vol_out=None, local_vol_anchor=None) -> np.ndarray:
+                  vol_out=None, local_vol_anchor=None, *, dividend_steps=None,
+                  spot_drift_shift=None) -> np.ndarray:
     """Vectorized Dupire local vol simulation using precomputed grid.
 
     r_path/Z_r: see _simulate_gbm — optional stochastic-rate level/shock, no-op
@@ -543,7 +552,8 @@ def _simulate_lv(ts: int, n: int, N: int, dt: float, sq_dt: float,
         S[0] = _seed_spot(spot_mult)
 
     dlogK = (logKmax - logKmin) / (nK - 1)
-    dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
+    if dividend_steps is None:
+        dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
 
     lengths = _durations(dt, ts)
     for step in range(ts):
@@ -562,6 +572,8 @@ def _simulate_lv(ts: int, n: int, N: int, dt: float, sq_dt: float,
             q_term = (u.get("q", 0.02) if dividend_steps is None
                       else dividend_steps[step, i])
             drift = asset_carry_rate(u, r_term, step) - q_term - q_adj - 0.5*lvs**2
+            if spot_drift_shift is not None:
+                drift = drift + spot_drift_shift[step, i]
             S[step+1, i, :] = S_c * np.exp(drift*dt + lvs*sq_dt*z_i)
 
     return S
@@ -621,7 +633,7 @@ def _simulate_lsv(ts: int, n: int, N: int, dt: float, sq_dt: float,
                    lv_grids, nK: int, logKmin: float, logKmax: float,
                    spot_mult=None, vol_add=None, r_path=None, Z_r=None,
                    vol_out=None, *, leverage_grids=None, factor_init=None, factor_out=None, local_vol_anchor=None,
-                   vol_factor=None) -> np.ndarray:
+                  vol_factor=None, spot_drift_shift=None, dividend_steps=None) -> np.ndarray:
     """Local-Stochastic Vol (Guyon & Henry-Labordère) — a stochastic variance
     process (the same Heston QE dynamics as _simulate_heston, but vectorized
     via _heston_qe_vectorized) whose effect on the spot is rescaled at every
@@ -686,7 +698,8 @@ def _simulate_lsv(ts: int, n: int, N: int, dt: float, sq_dt: float,
     conditional_buckets = max(_LSV_CONDITIONAL_BUCKETS,
         round((logKmax-logKmin)/math.log(15)*(_LSV_CONDITIONAL_BUCKETS-1))+1)
     conditional_step = (logKmax-logKmin)/(conditional_buckets-1)
-    dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
+    if dividend_steps is None:
+        dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
 
     lengths = _durations(dt, ts)
     for step in range(ts):
@@ -751,6 +764,8 @@ def _simulate_lsv(ts: int, n: int, N: int, dt: float, sq_dt: float,
             q_term = (u.get("q", 0.02) if dividend_steps is None
                       else dividend_steps[step, i])
             drift = asset_carry_rate(u, r_term, step) - q_term - q_adj - 0.5*eff_vol**2
+            if spot_drift_shift is not None:
+                drift = drift + spot_drift_shift[step, i]
             S[step+1, i, :] = S_c * np.exp(drift*dt + eff_vol*sq_dt*z_i)
             V[i] = V_next
             if factor_out is not None:

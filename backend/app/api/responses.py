@@ -332,7 +332,9 @@ class InLifeEarlyRecall(Contract):
 class InLifePrice(Contract):
     """api/inlife.price_in_life: the residual price and what produced it."""
     price: float
+    acquired_pv: Optional[float] = None
     valuation_context: Json
+    curve_conventions: Optional[Json] = None
     frozen_calendar: Optional[Json] = None
     T_elapsed: float
     steps_per_year: int

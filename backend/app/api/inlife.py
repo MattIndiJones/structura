@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, timedelta
 import json
-from typing import Annotated, Optional
+from typing import Annotated, Optional, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException
 from ..core.simulation_grid import GridFrequency
@@ -36,6 +36,7 @@ from sqlmodel import Session, select
 from ..core.inlife_valuation import (
     InLifeProduct, ValuationError, VariantTerms, build_residual,
 )
+from ..core.curve_origins import CurveOrigin, describe_request_curves
 from ..core.lifecycle_controls import path_dependency_reasons
 from ..core.official_history import OfficialHistory, read_official_history
 from ..core.payscript.engine import compute_greeks
@@ -47,9 +48,9 @@ from ..core.compute_budget import (
     validate_compiled_dates,
     count_compiled_dates,
 )
-from ..core.schemas import UnderlyingParams, VariantOverrides, validate_term_curve
+from ..core.schemas import MtfRequest, UnderlyingParams, VariantOverrides, validate_term_curve
 from ..core.valuation_context import (
-    ValuationContext, build_pricing_receipt, run_valuation,
+    ValuationContext, build_pricing_receipt, residual_contract_flows, run_valuation,
 )
 from ..db.database import engine
 from ..db.models import Deal, DealEvent, User
@@ -89,6 +90,7 @@ class InLifePricingRequest(BaseModel):
     # de taux ou un modèle de taux stochastique saisis à l'écran ne partaient
     # pas, et le prix ne bougeait pas d'un iota quand on les changeait.
     yield_curve: list[list[float]] = Field(default_factory=list)
+    curve_origin: Optional[CurveOrigin] = None
     # Spread emetteur, actualisation seule. La courbe par piliers l'emporte
     # sur le niveau plat. Sur une valorisation de marche secondaire c'est le
     # levier qui manquait le plus : il explique l'essentiel de l'ecart entre
@@ -149,7 +151,32 @@ class InLifePricingRequest(BaseModel):
         return self
 
 
-def prepare_booked_history(req: InLifePricingRequest, current: User | None) -> InLifePricingRequest:
+BookedPricingRequest = TypeVar("BookedPricingRequest", bound=InLifePricingRequest | MtfRequest)
+
+
+def _mtf_contract_fixing_dates(terms, canonical):
+    from ..core.payscript.parser import effective_T_max, parse_script, resolve_constats
+    from ..core.product.calendar import restore_calendar
+
+    compiled = parse_script(terms.script)
+    if canonical["frozen_schedule"] is not None:
+        compiled = restore_calendar(compiled, canonical["frozen_schedule"])
+    else:
+        compiled = resolve_constats(compiled, canonical["constats"], anchor=terms.strike_date,
+                                    currency=terms.settlement_ccy)
+    times = set(compiled.strike_fix_dates or [])
+    tenor = (terms.maturity_date - terms.strike_date).days / 365.25
+    for event in compiled.events:
+        if event.type == "AT_MATURITY":
+            times.add(effective_T_max(compiled, tenor))
+        times.update(event.dates or [])
+        for window in event.window_dates or []:
+            times.update(window)
+    dates = {(terms.strike_date + timedelta(days=round(t * 365.25))).isoformat() for t in times}
+    return dates | {terms.strike_date.isoformat()}
+
+
+def prepare_booked_history(req: BookedPricingRequest, current: User | None) -> BookedPricingRequest:
     """Authorize and freeze the official history when accepting the calculation."""
     if req.deal_id is None or req._booked_history is not None:
         return req
@@ -165,8 +192,22 @@ def prepare_booked_history(req: InLifePricingRequest, current: User | None) -> I
         if deal.product_id is None:
             raise HTTPException(409, {"code": "DEAL_PRODUCT_MISSING",
                 "message": "Le deal ne possède pas de Product canonique."})
+        mtf = isinstance(req, MtfRequest)
+        if mtf:
+            if variant_terms_or_none(req) is not None:
+                raise HTTPException(409, {"code": "DEAL_MTF_VARIANT_UNSUPPORTED",
+                    "message": "Le Mark to Future d’un deal booké utilise exclusivement ses termes contractuels."})
+            if req.product_id is not None and req.product_id != deal.product_id:
+                raise HTTPException(409, {"code": "DEAL_PRODUCT_MISMATCH",
+                    "message": "Le Product transmis ne correspond pas au deal. Rouvrez le deal."})
+            if deal.product_terms_version is None or (
+                req.product_terms_version is not None and req.product_terms_version != deal.product_terms_version
+            ):
+                raise HTTPException(409, {"code": "PRODUCT_TERMS_VERSION_MISMATCH",
+                    "message": "La version des termes Product ne correspond pas au deal. Rouvrez le deal."})
         try:
-            product = load_product(session, deal.product_id)
+            version = {"terms_version": deal.product_terms_version} if mtf else {}
+            product = load_product(session, deal.product_id, **version)
             product.terms.require_complete()
         except ProductError as exc:
             raise HTTPException(exc.status, {"code": exc.code, "message": str(exc)}) from exc
@@ -192,8 +233,45 @@ def prepare_booked_history(req: InLifePricingRequest, current: User | None) -> I
             raise HTTPException(422, "La date de valorisation ne peut pas précéder la date de trade.")
         events = session.exec(select(DealEvent).where(DealEvent.deal_id == deal.id)
                               .order_by(DealEvent.event_index)).all()
-        history = read_official_history(session, deal, events, valuation)
+        strict_mtf = mtf and req.product_id is not None
+        settled_mtf = mtf and valuation >= terms.maturity_date
+        canonical = terms.pricing_fields()
+        provider = market_data_provider_for_deal(deal, session)
+        if strict_mtf or settled_mtf:
+            # An applied official recall ends the contract even if the request
+            # dates from after its original maturity. The reader still checks
+            # the fixing version at the event which triggered that recall.
+            recall_date = min((event.event_date for event in events if event.status == "callé"
+                               and event.current_fixing_version_id and event.event_date <= valuation.isoformat()),
+                              default=None)
+            cutoff = recall_date or valuation.isoformat()
+            events = [event for event in events if event.event_date <= cutoff]
+        history = read_official_history(session, deal, events, valuation, require_official=strict_mtf)
+        if strict_mtf or settled_mtf:
+            try:
+                required = _mtf_contract_fixing_dates(terms, canonical)
+            except ValueError as exc:
+                raise HTTPException(409, {"code": "PRODUCT_TERMS_INCOMPLETE", "message": str(exc)}) from exc
+            # Older clients can still use their stored legacy strike for a
+            # live deal. After expiry they also need evidence of the fixing
+            # that determines the terminal claim, irrespective of the API shape.
+            due = {day for day in required if day <= cutoff}
+            checked = due if strict_mtf else {recall_date or max(required)}
+            missing = sorted(checked - history.rows.keys())
+            if missing:
+                raise HTTPException(409, {"code": "OFFICIAL_FIXING_REQUIRED", "event_dates": missing,
+                    "message": "Une constatation contractuelle échue ne figure pas au registre officiel."})
+            if recall_date is not None:
+                history = replace(history, evidence={**history.evidence, "applied_recall_date": recall_date})
+            terminal = recall_date is not None or (valuation >= terms.maturity_date and max(required) <= cutoff)
+            if terminal and due <= history.rows.keys() and history.strike and not path_dependency_reasons(terms.script):
+                provider = "OFFICIAL_FIXING_REGISTRY"
+                history = replace(history, evidence={**history.evidence, "authority": "OFFICIAL_FIXINGS_ONLY",
+                                                     "provider_history_overridden": False})
         if valuation >= req.strike_date and not history.strike:
+            if strict_mtf:
+                raise HTTPException(409, {"code": "DEAL_STRIKE_FIXING_UNAVAILABLE",
+                    "message": "Le deal ne possède pas de fixing initial officiel à cette date."})
             # Keep the same explicit legacy reference as Booking when a
             # stored initial level predates the versioned fixing register.
             legacy = next((e for e in events if e.t_years == 0 and not e.current_fixing_version_id), None)
@@ -203,13 +281,15 @@ def prepare_booked_history(req: InLifePricingRequest, current: User | None) -> I
                     "message": "Le deal ne possède pas de fixing initial enregistré à cette date."})
             history = replace(history, strike=legacy_strike,
                               evidence={**history.evidence, "strike_authority": "LEGACY_UNVERIFIED"})
-        canonical = terms.pricing_fields()
-        prepared = req.model_copy(update={
+        updates = {
             "deal_contract_version": deal.contract_version,
             "user_params": canonical["user_params"], "constats": canonical["constats"],
             "frozen_schedule": canonical["frozen_schedule"],
-        })
-        prepared._booked_history = (history, market_data_provider_for_deal(deal, session))
+        }
+        if mtf:
+            updates.update(product_id=deal.product_id, product_terms_version=deal.product_terms_version)
+        prepared = req.model_copy(update=updates)
+        prepared._booked_history = (history, provider)
         return prepared
 
 
@@ -274,7 +354,7 @@ class ResidualContext:
     """
 
     def __init__(self, residuel, valuation, T_elapsed, T_remaining, niveaux,
-                 corr_matrix, payment_t, produit=None):
+                 corr_matrix, payment_t, produit=None, *, curves_at_valuation=False):
         self.residuel = residuel
         # Le produit d'origine : ses `underlyings` gardent nom et ticker, que la
         # jambe résiduelle ne porte plus.
@@ -285,6 +365,7 @@ class ResidualContext:
         self.niveaux = niveaux
         self.corr_matrix = corr_matrix
         self.payment_t = payment_t
+        self.curves_at_valuation = curves_at_valuation
 
     @property
     def script(self):
@@ -343,9 +424,11 @@ class ResidualContext:
             fix_state_init=etat["fix_state"],
         )
 
-    def sur_axe_residuel(self, courbe):
-        """Décale les piliers d'une courbe sur l'axe du MC résiduel."""
+    def sur_axe_residuel(self, courbe, *, funding=False):
+        """Resolve the supplied rate curve or historical funding convention."""
         courbe = list(courbe or [])
+        if self.curves_at_valuation and not funding:
+            return courbe
         # Before the strike nothing has elapsed: the curve starts at the
         # valuation date, as the dividend curve and the deal MtM already do.
         ecoule = max(0.0, self.T_elapsed)
@@ -394,6 +477,11 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
     l'identique.
     """
     valuation = req.valuation_date or req.strike_date
+    try:
+        conventions = describe_request_curves(req, valuation)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    curves_at_valuation = conventions is not None and conventions["origin"] != "legacy"
     if valuation >= req.maturity_date and not retain_terminated:
         raise HTTPException(
             422, f"La date de valorisation ({valuation}) atteint la maturité "
@@ -423,12 +511,13 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
     booked = getattr(req, "_booked_history", None)
     if getattr(req, "deal_id", None) is not None and booked is None:
         raise HTTPException(409, "Le registre officiel du deal doit être chargé avant le calcul.")
-    px = ({"dates": [], "prices": {}} if pre_strike else
+    official_only = bool(booked and booked[0].evidence.get("authority") == "OFFICIAL_FIXINGS_ONLY")
+    px = ({"dates": [], "prices": {}} if pre_strike or official_only else
           load_hist_prices(tickers, debut, valuation.isoformat(), **({"provider": booked[1]} if booked else {})))
     if "error" in px:
         raise HTTPException(422, px["error"])
     dates_list, prices = px.get("dates", []), px.get("prices", {})
-    if not dates_list and not pre_strike:
+    if not dates_list and not (pre_strike or official_only):
         raise HTTPException(
             422, "Aucun historique sur la période — vérifiez les tickers et la date "
                  "de constatation initiale.")
@@ -436,7 +525,7 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
     # Un payoff qui dépend du chemin ne se reconstitue pas sans historique :
     # mieux vaut refuser que rendre un nombre plausible et faux.
     manquants = [tk for tk in tickers if not prices.get(tk)]
-    if manquants and not pre_strike:
+    if manquants and not (pre_strike or official_only):
         chemin = path_dependency_reasons(req.script)
         detail = (f"Historique absent pour {', '.join(manquants)}.")
         if chemin:
@@ -495,9 +584,18 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
     report_pricing_progress("preparing" if pre_strike else "replay")
     try:
         residuel = build_residual(produit, prices, dates_list, T_elapsed,
-                                  valuation, variant=variant, retain_terminated=retain_terminated)
+                                  valuation, variant=variant, retain_terminated=retain_terminated,
+                                  dividends_at_valuation=curves_at_valuation)
     except ValuationError as exc:
         raise HTTPException(422, str(exc))
+
+    recall_date = booked[0].evidence.get("applied_recall_date") if booked else None
+    if recall_date is not None:
+        replayed = (produit.strike_date + timedelta(days=round(residuel.T_actual * 365.25))).isoformat() \
+            if residuel.replay.get("early_recall") and residuel.T_actual is not None else None
+        if replayed != recall_date:
+            raise HTTPException(409, {"code": "OFFICIAL_RECALL_REPLAY_MISMATCH",
+                "message": "Le rejeu des fixings ne confirme pas le rappel officiel du deal."})
 
 
     T_remaining = (req.maturity_date - valuation).days / 365.25
@@ -510,7 +608,8 @@ def build_request_residual(req, variant: VariantTerms | None = None, *, retain_t
     paiement = ((req.payment_date - valuation).days / 365.25
                 if req.payment_date else None)
     return ResidualContext(residuel, valuation, T_elapsed, T_remaining, niveaux,
-                            getattr(req, "corr_matrix", None), paiement, produit)
+                            getattr(req, "corr_matrix", None), paiement, produit,
+                            curves_at_valuation=curves_at_valuation)
 
 
 @router.post("/price/in-life", responses=returns(InLifeResult))
@@ -539,14 +638,17 @@ def price_in_life(
     T_remaining = ctx.T_remaining
     paiement_residuel = ctx.payment_t
     etat = residuel.state
-    # Les courbes se lisent sur l'axe du Monte Carlo résiduel, qui démarre à la
-    # date de valorisation : leurs piliers sont décalés du temps déjà écoulé,
-    # sinon un pilier « 2 ans » du contrat serait relu comme 2 ans après
-    # aujourd'hui.
+    # Explicit market curves already use residual tenors. Archived inputs
+    # without a declared origin retain the historical pillar convention.
     courbe_residuelle = ctx.sur_axe_residuel(req.yield_curve)
-    funding_residuel = ctx.sur_axe_residuel(req.funding_curve)
+    funding_residuel = ctx.sur_axe_residuel(req.funding_curve, funding=True)
+    acquired = [flow for flow in residual_contract_flows(ctx, contractual_payment=req.payment_date is not None)
+                if flow['payment_t'] > 1e-9 and flow['amount'] != 0.]
     try:
         validate_compiled_dates(residuel.residual_script)
+        from ..core.valuation_context import valuation_context_from_request
+        valuation_context = valuation_context_from_request(req, residuel.residual_script, residual=ctx)
+        dividend_dates = [t for u in residuel.engine_uls for t, _ in u.get("dividend_curve", [])]
         calculation_budget = estimate_pricing_request(
             corr_matrix=req.corr_matrix,
             maturity_years=T_remaining,
@@ -560,12 +662,23 @@ def price_in_life(
                              if req.compute_greeks else None),
             expanded_dates=count_compiled_dates(residuel.residual_script),
             steps_per_year=req.steps_per_year,
-            simulation_steps=_simulation_axis(T_remaining,residuel.residual_script, steps_per_year=req.steps_per_year)[0])
+            simulation_steps=_simulation_axis(T_remaining, residuel.residual_script, dividend_dates,
+                                              steps_per_year=req.steps_per_year)[0])
+        if req.model == "lsv" and valuation_context.local_vol_anchor is not None:
+            from ..core.payscript.lsv_leverage import CONTROL_PATHS, supports_frozen_lsv
+            from .pricing import _lsv_qualification_work
+
+            if supports_frozen_lsv(valuation_context.underlyings,
+                                   yield_curve=valuation_context.yield_curve, sigma_r=req.sigma_r,
+                                   barrier_monitoring=req.barrier_monitoring, strike_set_t=valuation_context.strike_set_t,
+                                   allow_deterministic_curves=True):
+                fit_work = _lsv_qualification_work(calculation_budget.steps, len(residuel.engine_uls), residual=True)
+                calculation_budget = replace(
+                    calculation_budget, work_units=calculation_budget.work_units + fit_work,
+                    estimated_peak_bytes=max(calculation_budget.estimated_peak_bytes, 1536 * CONTROL_PATHS))
         ensure_budget(calculation_budget)
-        from ..core.valuation_context import valuation_context_from_request
-        valuation_context = valuation_context_from_request(req, residuel.residual_script, residual=ctx)
         report_pricing_progress("lsv_pricing" if req.model == "lsv" else "pricing")
-        res = run_valuation(residuel.residual_script, valuation_context)
+        res = run_valuation(residuel.residual_script, valuation_context, acquired_cashflows=acquired)
     except ValueError as exc:
         raise HTTPException(422, f"Monte Carlo résiduel impossible : {exc}")
 
@@ -590,6 +703,7 @@ def price_in_life(
                 antithetic=req.antithetic,
                 maturity_payment_t=paiement_residuel,
                 strike_set_t=residuel.strike_set_t,
+                acquired_cashflows=acquired,
                 state={
                     "spot_base": residuel.norm_spots,
                     "wof_min": etat["wof_min"], "bof_max": etat["bof_max"], "wof_max": etat.get("wof_max"),
@@ -622,10 +736,13 @@ def price_in_life(
     etat_repris = {k: v for k, v in etat["memo"].items() if k not in noms_params and not k.startswith('__')}
     schedule = (residuel.compiled.echeancier.to_dict()
                 if residuel.compiled and residuel.compiled.echeancier else None)
+    from ..core.p0_reconciliation import pricing_provenance
     from ..core.product.calendar import freeze_calendar
     return {
         "price": res["price"],
+        "acquired_pv": res.get("acquired_pv", 0.),
         "valuation_context": valuation_context.to_dict(),
+        "curve_conventions": valuation_context.curve_conventions,
         "frozen_calendar": freeze_calendar(residuel.compiled),
         "T_elapsed": T_elapsed,
         "steps_per_year": req.steps_per_year,
@@ -682,6 +799,8 @@ def price_in_life(
                 "price": res["price"], "ic95": res["ic95"],
                 "median": res["median"], "var5": res["var5"],
                 "prob_gt100": res["prob_gt100"],
+                "reconciliation_provenance": pricing_provenance(
+                    valuation_context, residuel.residual_script, res, acquired),
             }),
         # De quoi écrire le bandeau d'état sans le recalculer côté écran.
         "past": {

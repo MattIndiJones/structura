@@ -6,6 +6,7 @@ Split out of engine.py on 18/11/2026; engine.py re-exports every name.
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 import numpy as np
 from typing import NamedTuple
 from .bridge import semidefinite_factor
@@ -14,38 +15,49 @@ from .time_grid import durations as _durations, time_at as _time_at, times as _t
 
 # ── Yield-curve discount factors ────────────────────────────────────
 
+def _zero_rate_at(curve, fallback: float):
+    """Interpolate continuous zero rates, with constant end-pillar values."""
+    if not curve:
+        return lambda _t: fallback
+    points = sorted(curve, key=lambda point: point[0])
+    maturities, rates = zip(*points)
+
+    def at(t: float) -> float:
+        if t <= maturities[0]:
+            return rates[0]
+        if t >= maturities[-1]:
+            return rates[-1]
+        right = bisect_left(maturities, t)
+        left = right - 1
+        weight = (t - maturities[left]) / (maturities[right] - maturities[left])
+        return rates[left] + weight * (rates[right] - rates[left])
+
+    return at
+
+
+def build_payment_discount(r: float, yield_curve=None, *, dr: float = 0.0,
+                           funding_curve=None, funding_spread: float = 0.0,
+                           ds: float = 0.0):
+    """Return D(0,t) using exact payment times on the valuation clock.
+
+    Interest and funding inputs are continuous zero rates. The optional shifts
+    are applied to all pillars or to their flat fallbacks. Funding is a payment
+    discount only and is deliberately absent from the diffusion rate term.
+    """
+    risk_free = _zero_rate_at(yield_curve, r)
+    if not (funding_curve or funding_spread or ds):
+        return lambda t: math.exp(-(risk_free(t) + dr) * t)
+    funding = _zero_rate_at(funding_curve, funding_spread)
+    return lambda t: math.exp(-(risk_free(t) + dr + funding(t) + ds) * t)
+
+
 def _build_df_arr(yield_curve: list, ts: int, dt: float, r_eff: float) -> np.ndarray:
     """Pre-compute discount factor P(0,t) for each MC time step from zero-rate pillars.
     yield_curve: list of [T_years, zero_rate] pairs (rates as decimals).
     Falls back to flat r_eff if empty.
     """
-    df = np.empty(ts + 1, dtype=np.float64)
-    if not yield_curve:
-        for s in range(ts + 1):
-            df[s] = math.exp(-r_eff * _time_at(dt, s))
-        return df
-
-    yc = sorted(yield_curve, key=lambda p: p[0])
-    Ts = [p[0] for p in yc]
-    Rs = [p[1] for p in yc]
-
-    for s in range(ts + 1):
-        t = _time_at(dt, s)
-        if t <= 0.0:
-            df[s] = 1.0
-        elif t <= Ts[0]:
-            df[s] = math.exp(-Rs[0] * t)
-        elif t >= Ts[-1]:
-            df[s] = math.exp(-Rs[-1] * t)
-        else:
-            r_t = Rs[-1]
-            for k in range(len(Ts) - 1):
-                if Ts[k] <= t <= Ts[k + 1]:
-                    frac = (t - Ts[k]) / (Ts[k + 1] - Ts[k])
-                    r_t = Rs[k] + frac * (Rs[k + 1] - Rs[k])
-                    break
-            df[s] = math.exp(-r_t * t)
-    return df
+    at = build_payment_discount(r_eff, yield_curve)
+    return np.fromiter((at(_time_at(dt, s)) for s in range(ts + 1)), dtype=np.float64, count=ts + 1)
 
 
 # ── Stochastic short rate (optional, driftless Gaussian perturbation) ──
@@ -65,14 +77,14 @@ def _build_df_arr(yield_curve: list, ts: int, dt: float, r_eff: float) -> np.nda
 
 def _df_at_time(df_arr: np.ndarray | None, t: float, dt: float, ts: int,
                 r_eff: float):
-    """Discount factor at an arbitrary time, off a curve defined on grid steps.
+    """Discount factor interpolated on simulated rate trajectories.
 
     A payment date almost never lands on a simulation step: a coupon observed
     on a weekly grid and settled five business days later falls between two
     steps, and a redemption settled after the last fixing falls beyond the grid
-    entirely. Log-linear in the discount factor — linear in the zero rate over
-    each interval — and, past the last point, extension at the curve's own
-    final forward rate rather than at the flat r.
+    entirely. Preserve log-linear interpolation in path discount factors and
+    extension at the last simulated forward rate. Deterministic market curves
+    should instead use build_payment_discount at the contractual time.
 
     Returns a scalar for a deterministic curve, one factor per path for a
     stochastic one."""

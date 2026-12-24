@@ -11,15 +11,20 @@ from ..compute_budget import ABSOLUTE_WORK_LIMIT, WORKER_MEMORY_LIMIT_BYTES, cou
 from ..simulation_grid import grid_frequency, with_simulation_grid
 from .parser import CompiledScript
 from .time_grid import durations as _durations, step_at as _step_at, time_at as _time_at, times as _times
-from .diffusion import _atm_step_vols, cholesky, validate_model
+from .diffusion import _atm_step_vols, _local_vol_at_spot, cholesky, validate_model
 from .evaluation import _basket_references, _eval_paths, _fusionner_realise, _rangs_observation
+from .exact_event_gbm import event_axis, event_inner_paths, prepare_event_gbm
 from .mark_to_future import (
-    MTF_MAX_BATCH, _exact_mtf_residual, _mtf_claim_rows, _mtf_forward_step, _mtf_inner_paths,
-    _mtf_known_only_row, _mtf_observed_paths, _mtf_outer_state, _mtf_payment_args,
+    MTF_MAX_BATCH, _exact_mtf_residual, _mtf_claim_rows, _mtf_discount, _mtf_forward_step,
+    _mtf_inner_paths, _mtf_known_only_row, _mtf_market_terms, _mtf_observed_paths,
+    _mtf_outer_state, _mtf_payment_args,
     _mtf_realized_fix, _mtf_reject_unsupported, _mtf_releves_realises, _mtf_replay,
-    _scenario_realise, mtf_date_grid, mtf_simulation_axis,
+    _record_mtf_wing_use, _scenario_realise, mtf_date_grid, mtf_simulation_axis,
 )
 from .mc_axis import SY, _event_schedule
+from .mtf_diagnostics import PhysicalProjection
+from .mtf_execution import LEGACY_INNER_RNG, SCENARIO_INNER_RNG
+from .mtf_modes import EVENT_ENGINE_VERSION, LEGACY, _event_outer_paths, estimate_event_fan, select_mtf_mode
 
 
 # ── Analytics: Mark-to-Future drill-down ────────────────────────────
@@ -28,39 +33,38 @@ from .mc_axis import SY, _event_schedule
 # mark date and hands back, for a handful of named scenarios, everything that
 # produced their number: the market path that got there, what the contract had
 # already paid, what it is expected to pay next and with what probability, the
-# discount factor on each of those flows, and — for comparison — what that same
-# trajectory actually ends up paying if you let it run to maturity.
+# discount factor on each of those flows, and the payments along that
+# trajectory from the valuation origin onward.
 #
-# The whole thing rests on one property: the fan's outer scenarios are
-# REPRODUCIBLE. _simulate_mtf_outer draws (ts, n, N) in C order, so extending
-# the horizon leaves every earlier step bit-identical; and the inner draws are
-# keyed on (seed, date index k, chunk start). Replaying the same k and the same
-# chunk therefore reproduces the fan's inner paths exactly, which is why the
-# `mtf` reported here equals `pvs[i]` from the fan to the last decimal instead
-# of merely being close to it. An explain panel that did not tie out would be
-# worse than none.
+# The fan and drill-down use the same outer axis and the same inner random
+# stream for each mark and scenario. Keeping the engine and stream version
+# allows the detailed cash flows to reconcile to the corresponding fan value.
 
-def _mtf_flux_rows(flux_map: dict, n_paths: int, t0: float) -> list[dict]:
+def _mtf_flux_rows(flux_map: dict, n_paths: int, t0: float, *, r: float,
+                   discount=None) -> list[dict]:
     """Turn a flux_map (aggregated over the inner paths of ONE outer scenario)
     into the expected-cash-flow table behind a mark.
 
-    Per (date, label): probability of firing, expected amount, implied discount
+    Per (date, label): probability of firing, expected amount, contractual discount
     factor and present value. Summing `pv` reconstructs the mark — that identity
     is returned as a check rather than asserted, so a caller can display the
     residual instead of the engine hiding it."""
     rows = []
     for v in flux_map.values():
         n_fire, tot, pv = v["n"], v["sum"], v["pv"]
+        payment_years = v.get("t_pay", v["t"])
+        payment_t = t0 + payment_years
+        df = math.exp(-r * payment_years) if discount is None else discount(t0, payment_t)
         rows.append({
-            "t": round(v.get('t_pay',v['t']),6),
-            "t_abs": round(t0+v.get('t_pay',v['t']),6),
-            "observation_t": t0+v['t'], "payment_t": t0+v.get('t_pay',v['t']),
+            "t": round(payment_years, 6),
+            "t_abs": round(payment_t, 6),
+            "observation_t": t0 + v["t"], "payment_t": payment_t,
             "status": 'CONDITIONAL',
             "lbl": v["lbl"],
             "proba": round(n_fire / n_paths * 100, 3),   # % des chemins internes
             "e_amount": round(tot / n_paths * 100, 6),   # espérance, % du nominal
             "amount_if_fires": round(tot / n_fire * 100, 6) if n_fire else 0.0,
-            "df": round(pv / tot, 6) if abs(tot) > 1e-12 else 1.0,
+            "df": round(df, 6),
             "pv": round(pv / n_paths * 100, 6),          # contribution au mark
         })
     rows.sort(key=lambda x: (x["t"], x["lbl"]))
@@ -127,6 +131,90 @@ def _mtf_barriers(script: CompiledScript, source: str, user_params: dict) -> lis
     return out
 
 
+def _mtf_mark_index(dates, mark):
+    index = min(range(len(dates)), key=lambda i: abs(dates[i] - mark), default=None)
+    if index is None or not abs(dates[index] - mark) < 1e-6:
+        raise ValueError(
+            f"La date {mark} ne figure pas dans la grille de l'éventail {dates}. "
+            "Le tirage interne dépend du rang de la date. Demandez une date de la grille."
+        )
+    return index
+
+
+def mtf_drilldown_budget(script, maturity, underlyings, model, dates, mark, n_outer, n_inner,
+                         scenario_ids, *, aligned_grid=False, strike_set_t=None,
+                         initial_terminated=False, simulation_steps=None, diffusion_knots=(),
+                         inner_rng=LEGACY_INNER_RNG, engine_mode=None, initial_flow_count=0):
+    """Estimate the outer replay and needed inner batches for API and engine."""
+    mark = dates[_mtf_mark_index(dates, mark)]
+    if initial_terminated:
+        return None
+    valid_ids = {i for i in scenario_ids if 0 <= i < n_outer}
+    if engine_mode not in (None, LEGACY):
+        return estimate_event_fan(
+            script, maturity, underlyings, dates, n_outer, n_inner, engine_mode,
+            strike_set_t=strike_set_t, initial_flow_count=initial_flow_count,
+            drilldown_counts={mark: len(valid_ids)},
+        )
+    if simulation_steps is None:
+        simulation_steps, _ = mtf_simulation_axis(
+            script, maturity, dates, aligned_grid, strike_set_t=strike_set_t, underlyings=underlyings,
+            diffusion_knots=diffusion_knots)
+    chunk_paths = []
+    if mark < maturity - 1e-9 and inner_rng == SCENARIO_INNER_RNG:
+        chunk_paths = [n_inner] * len(valid_ids)
+    elif mark < maturity - 1e-9:
+        outer_per_chunk = max(1, MTF_MAX_BATCH // n_inner)
+        starts = {(i // outer_per_chunk) * outer_per_chunk for i in valid_ids}
+        chunk_paths = [(min(n_outer, start + outer_per_chunk) - start) * n_inner for start in starts]
+    peak_paths = max([n_outer, *chunk_paths])
+    return estimate_mc_batch(
+        operation="mark_to_future_drilldown",
+        simulation_steps=simulation_steps,
+        maturity_years=maturity,
+        underlyings=len(underlyings),
+        paths_per_run=peak_paths,
+        total_runs=(n_outer + sum(chunk_paths)) / peak_paths,
+        model=model,
+        antithetic=False,
+        expanded_dates=count_compiled_dates(script),
+    )
+
+
+def _mtf_mark_volatility(model, underlying, asset, step, scenario, spot, factors, step_vols,
+                         local_grid, local_vol_anchor):
+    if model == 'constant':
+        return (underlying.get('sigma', .20), 'constant') if step_vols is None else (
+            float(step_vols[step, asset]), 'forward_atm')
+    if model == 'heston':
+        return float(np.sqrt(max(factors[step, asset, scenario], 0.))), 'spot_variance_state'
+    if model == 'sabr':
+        alpha = factors[step, asset, scenario]
+        beta = underlying.get('beta', 1.)
+        vol = alpha if abs(beta - 1.) < 1e-4 else alpha * max(spot, 1e-8)**(beta-1.)
+        return float(np.clip(vol, .001, 3.)), 'sabr_cev'
+    if model in {'localvol', 'lsv'} and local_grid is not None:
+        grids, nodes, log_min, log_max = local_grid[:4]
+        coord = spot if local_vol_anchor is None else spot / local_vol_anchor[asset]
+        log_step = (log_max-log_min) / (nodes-1)
+        if model == 'localvol':
+            return float(_local_vol_at_spot(coord, grids[asset][step], log_min, log_step)), 'dupire_grid'
+        leverage = _local_vol_at_spot(coord, local_grid[4][asset][step], log_min, log_step)
+        vol = leverage * np.sqrt(max(factors[step, asset, scenario], 0.))
+        return float(np.clip(vol, .001, 3.)), 'lsv_effective'
+    return None, None
+
+
+def _mtf_mark_payment(maturity, maturity_payment_t, mark, r, discount):
+    payment = maturity if maturity_payment_t is None else maturity_payment_t
+    fields = dict(remaining_maturity_years=max(maturity-mark, 0.), maturity_payment_t=payment,
+                  maturity_payment_discount_factor=None)
+    if payment > mark + 1e-9:
+        fields['maturity_payment_discount_factor'] = (
+            float(np.exp(-r*(payment-mark))) if discount is None else discount(mark, payment))
+    return fields
+
+
 @with_simulation_grid
 def run_mtf_drilldown(script: CompiledScript,
                       underlyings,
@@ -151,7 +239,10 @@ def run_mtf_drilldown(script: CompiledScript,
                       max_scenarios: int = 12, state=None, maturity_payment_t=None,
                       initial_flows=None, initial_terminated=False, aligned_grid=False,
                       gbm_atm_curve=False, lsv_leverage=None, local_vol_anchor=None,
-                      strike_set_t: float | None = None) -> dict:
+                      strike_set_t: float | None = None, *,
+                      initial_recalled: bool = True, initial_stop_t: float = 0.,
+                      allow_deterministic_curves=False, physical_projection=None, wing_policy=None,
+                      diffusion_knots=(), inner_rng=LEGACY_INNER_RNG, engine_mode=None) -> dict:
     """Full explain of a handful of outer scenarios at one Mark-to-Future date.
 
     `scenario_ids` are indices into the fan's `pvs` / `alive` arrays. The date
@@ -161,24 +252,28 @@ def run_mtf_drilldown(script: CompiledScript,
     mode this whole design exists to prevent, so the grid is echoed back in the
     response for the caller to check against the fan it came from."""
     _mtf_reject_unsupported(model, barrier_monitoring, yield_curve, sigma_r,
-                            underlyings, aligned_grid=aligned_grid)
+                            underlyings, aligned_grid=aligned_grid,
+                            allow_deterministic_curves=allow_deterministic_curves)
     if aligned_grid:
         validate_model(model, underlyings)
+    projection = None
+    if physical_projection is not None:
+        if not aligned_grid:
+            raise ValueError("La projection P/Q exige les scénarios extérieurs du Pricer.")
+        projection = PhysicalProjection.model_validate(physical_projection)
+        projection.validate_market(model, underlyings)
+    projection_info = dict(projection_measure="P/Q" if projection else "Q/Q")
+    if projection:
+        projection_info['physical_projection'] = projection.disclosure(model, underlyings)
     t_run0 = time.perf_counter()
     user_params = user_params or {}
     n = len(underlyings)
-    dt = 1.0 / grid_frequency()
+    if engine_mode is not None and not aligned_grid:
+        raise ValueError("Le choix du moteur exige le parcours Pricer du Mark to Future.")
 
     grid = mtf_date_grid(script,T_max,n_dates,maturity_payment_t,mtm_dates)
-    t0 = float(t0)
-    k = next((i for i, d in enumerate(grid) if abs(d - t0) < 1e-6), None)
-    if k is None:
-        raise ValueError(
-            f"La date {t0} ne figure pas dans la grille de l'éventail {grid}. "
-            f"Le tirage interne dépend du rang de la date : l'expliquer depuis "
-            f"une autre grille produirait un mark voisin mais différent de celui "
-            f"affiché. Relancez le Mark-to-Future ou demandez une date de la grille."
-        )
+    k = _mtf_mark_index(grid, float(t0))
+    t0 = grid[k]
     ids = []
     for i in scenario_ids:
         i = int(i)
@@ -192,8 +287,16 @@ def run_mtf_drilldown(script: CompiledScript,
         raise ValueError(
             f"{len(ids)} scénarios demandés, {max_scenarios} au maximum — chacun "
             f"rejoue {n_inner} chemins internes et renvoie sa trajectoire complète.")
+    # Known payments still due at origin belong to the trajectory's final cash.
+    # They enter the cash-to-mark view upon settlement, as any simulated flow.
+    discount = _mtf_discount(r, yield_curve)
+    payment_state = _mtf_mark_payment(T_max, maturity_payment_t, t0, r, discount)
+    origin_claims = _mtf_claim_rows(initial_flows or [], 0., r, discount=discount)
+    carried_cash = sum(f['e_amount'] for f in origin_claims)
+    carried_pv = sum(f['pv'] for f in origin_claims)
+    carried_flows = [dict(t=f['payment_t'], v=f['e_amount']) for f in origin_claims]
     if initial_terminated:
-        row = _mtf_known_only_row(initial_flows or [],t0,r,n_outer,main_price)
+        row = _mtf_known_only_row(initial_flows or [],t0,r,n_outer,main_price,discount=discount)
         claims = row['unsettled_flows'][0]
         settled = row['settled_flows'][0]
         scenarios = []
@@ -205,15 +308,34 @@ def run_mtf_drilldown(script: CompiledScript,
                 realized_flows=[dict(t=f['payment_t'],observation_t=f['observation_t'],v=f['amount']*100,lbl=f['lbl']) for f in settled],
                 realized_cash=sum(f['amount']*100 for f in settled),recall_proba=None,expected_life=None,
                 wof_t0=None,spots_t0=[],path=dict(t=[],wof=[],assets=[[] for _ in underlyings]),observations=[],
-                final=dict(stop_t=0.,recalled=True,total_undiscounted=sum(f['amount']*100 for f in initial_flows or []),
-                    pv_at_0=sum(f['amount']*100*math.exp(-r*f['payment_t']) for f in initial_flows or [] if f['payment_t']>0),
-                    flows=[dict(t=f['payment_t'],v=f['amount']*100) for f in initial_flows or []])))
+                market_state={**payment_state, 'next_interval': None, 'assets': []},
+                final=dict(stop_t=initial_stop_t, recalled=initial_recalled, total_undiscounted=carried_cash,
+                           pv_at_0=carried_pv, flows=carried_flows)))
         return dict(t=t0,k=k,step_k=0,mtm_dates=grid,main_price=main_price,n_outer=n_outer,n_inner=n_inner,
             T_max=T_max,r=r,n_assets=n,asset_names=[u.get('name','Sous-jacent') for u in underlyings],
-            barriers=[],scenarios=scenarios,terminated_at_origin=True,elapsed_ms=(time.perf_counter()-t_run0)*1000)
-    t0 = grid[k]
-    ts_full, full_dt = mtf_simulation_axis(script, T_max, grid, aligned_grid, strike_set_t=strike_set_t)
-    full_dt = _durations(full_dt, ts_full)
+            barriers=[],scenarios=scenarios,terminated_at_origin=True,elapsed_ms=(time.perf_counter()-t_run0)*1000,
+            **projection_info,
+            **({"execution": {"requested_engine": engine_mode, "engine": "known_cashflows_only"}}
+               if engine_mode is not None else {}))
+    actual_mode, mode_reason, analytical = select_mtf_mode(
+        engine_mode, script, model, underlyings, r, T_max, user_params, state=state,
+        barrier_monitoring=barrier_monitoring, sigma_r=sigma_r, gbm_atm_curve=gbm_atm_curve,
+        yield_curve=yield_curve, strike_set_t=strike_set_t, maturity_payment_t=maturity_payment_t,
+        inner_rng=inner_rng,
+    )
+    sparse = actual_mode != LEGACY
+    if sparse:
+        full_dt = np.diff(event_axis(script, T_max, marks=grid, strike_set_t=strike_set_t))
+        ts_full = len(full_dt)
+    else:
+        ts_full, full_dt = mtf_simulation_axis(script, T_max, grid, aligned_grid, strike_set_t=strike_set_t,
+                                              underlyings=underlyings, diffusion_knots=diffusion_knots)
+        full_dt = _durations(full_dt, ts_full)
+    market_terms = _mtf_market_terms(underlyings, r, full_dt, yield_curve)
+    rate_steps = market_terms.rates.step_fwd if market_terms is not None else None
+    dividend_steps = market_terms.dividend_steps if market_terms is not None else None
+    forwards = np.full(ts_full, r) if rate_steps is None else rate_steps
+    drift_shift = projection.drift_shift(forwards) if projection else None
     strike_step = _mtf_forward_step(script, strike_set_t, T_max, full_dt,
                                     aligned_grid=aligned_grid, model=model)
     step_k = _step_at(full_dt, min(t0,T_max))
@@ -221,62 +343,73 @@ def run_mtf_drilldown(script: CompiledScript,
     if step_k < 1:
         raise ValueError(f"Date de valorisation trop proche de t=0 : {t0}.")
 
-    _outer_per_chunk = max(1, MTF_MAX_BATCH // n_inner)
-    _chunk_starts = {(i // _outer_per_chunk) * _outer_per_chunk for i in ids}
-    _chunk_paths = [
-        (min(n_outer, start + _outer_per_chunk) - start) * n_inner
-        for start in _chunk_starts
-    ]
-    _peak_paths = max([n_outer, *_chunk_paths])
-    _total_paths = n_outer + sum(_chunk_paths)
     ensure_budget(
-        estimate_mc_batch(
-            operation="mark_to_future_drilldown",
-            simulation_steps=ts_full,
-            maturity_years=T_max,
-            underlyings=n,
-            paths_per_run=_peak_paths,
-            total_runs=_total_paths / _peak_paths,
-            model=model,
-            antithetic=False,
-            expanded_dates=count_compiled_dates(script),
-        ),
+        mtf_drilldown_budget(script, T_max, underlyings, model, grid, t0, n_outer, n_inner,
+                             ids, aligned_grid=aligned_grid, strike_set_t=strike_set_t,
+                             simulation_steps=ts_full, inner_rng=inner_rng, engine_mode=actual_mode,
+                             initial_flow_count=len(initial_flows or [])),
         memory_limit_bytes=WORKER_MEMORY_LIMIT_BYTES,
         work_limit=ABSOLUTE_WORK_LIMIT,
     )
     lab = {i: (labels[j] if labels and j < len(labels) else None)
            for j, i in enumerate(ids)}
 
-    # ── Outer paths, extended to MATURITY ───────────────────────────
-    # The fan stops at its last mark date; the drill-down needs the rest of the
-    # trajectory to show what this scenario actually ends up paying. Extending
-    # the horizon is safe precisely because the prefix is bit-identical.
-    step_vols = _atm_step_vols(underlyings, full_dt, ts_full) if gbm_atm_curve else None
+    step_vols = None
+    if gbm_atm_curve and sparse:
+        outer_axis = event_axis(script, T_max, marks=grid, strike_set_t=strike_set_t)
+        integrated = prepare_event_gbm(underlyings, corr_matrix, r, outer_axis,
+                                       yield_curve=yield_curve, gbm_atm_curve=True)
+        step_vols = np.sqrt(integrated.integrated_variance / full_dt[:, None])
+    elif gbm_atm_curve:
+        step_vols = _atm_step_vols(underlyings, full_dt, ts_full)
     local_vol_wings = []
-    S_full, factors, local_grid = _mtf_outer_state(
-        model, underlyings, corr_matrix, r, grid, n_outer, seed,
-        (state or {}).get('spot_mult'), full_dt, step_vols, wing_diagnostics=local_vol_wings,
-        lsv_leverage=lsv_leverage, local_vol_anchor=local_vol_anchor)
+    if sparse:
+        S_full, _ = _event_outer_paths(
+            script, underlyings, corr_matrix, r, T_max, grid, n_outer, seed, (state or {}).get('spot_mult'),
+            gbm_atm_curve=gbm_atm_curve, yield_curve=yield_curve, strike_set_t=strike_set_t,
+            physical_projection=projection)
+        factors = local_grid = None
+    else:
+        S_full, factors, local_grid = _mtf_outer_state(
+            model, underlyings, corr_matrix, r, grid, n_outer, seed,
+            (state or {}).get('spot_mult'), full_dt, step_vols, wing_diagnostics=local_vol_wings,
+            lsv_leverage=lsv_leverage, local_vol_anchor=local_vol_anchor, market_terms=market_terms,
+            spot_drift_shift=drift_shift, wing_policy=wing_policy)
+    if projection and (not np.all(np.isfinite(S_full)) or np.any(S_full <= 0)):
+        raise ValueError("La projection P/Q produit des spots numériquement invalides. Vérifiez les hypothèses économiques.")
+    _record_mtf_wing_use(local_vol_wings, S_full, local_vol_anchor, phase='outer')
 
     # ── Replay to the mark date (same call as the fan) ──────────────
     _S_past, outer_states, outer_flows, ledger, alive = _mtf_replay(
         script,S_full,step_k,past_dt,T_max,maturity_payment_t,r,user_params,underlyings,state,initial_flows,
-        strike_step=strike_step)
+        strike_step=strike_step, discount=discount)
     fix_state_k = _fusionner_realise((state or {}).get('fix_state_init'),
                                     _mtf_realized_fix(script,S_full,step_k,full_dt)[0])
     releves_k = _mtf_releves_realises(script,_S_past,step_k,full_dt)
     matured = t0 >= T_max-1e-9
-    if not matured:
+    if not matured and analytical is None:
+        residual_axis = event_axis(script, T_max, start=t0, strike_set_t=strike_set_t) if sparse else None
+        intervals = np.diff(residual_axis) if sparse else full_dt[step_k:] if aligned_grid else None
         residual_script, step_map, mat_events, ts_eff, dt = _exact_mtf_residual(
-            script, t0, T_max, full_dt[step_k:] if aligned_grid else None)
+            script, t0, T_max, intervals)
         dt = _durations(dt, ts_eff)
+        if sparse:
+            inner_coefficients = prepare_event_gbm(underlyings, corr_matrix, r, residual_axis,
+                                                   yield_curve=yield_curve, gbm_atm_curve=gbm_atm_curve)
+            inner_strike_step = (
+                _step_at(dt, strike_set_t - t0)
+                if strike_step > step_k else 0
+            )
+        else:
+            inner_strike_step = max(strike_step - step_k, 0)
         final_pay = (maturity_payment_t if maturity_payment_t is not None else T_max)-t0
-        inner_payment_args = _mtf_payment_args(residual_script,step_map,T_max-t0,final_pay,dt,r)
+        inner_payment_args = _mtf_payment_args(residual_script,step_map,T_max-t0,final_pay,dt,r,
+                                                origin=t0,discount=discount)
     else:
         ts_eff, dt = 0, np.array([])
         inner_payment_args = {}
 
-    L = cholesky(corr_matrix, n)
+    L = None if sparse else cholesky(corr_matrix, n)
     outer_per_chunk = max(1, MTF_MAX_BATCH // n_inner)
 
     # ── Full-script evaluation of each trajectory, out to maturity ──
@@ -287,12 +420,14 @@ def run_mtf_drilldown(script: CompiledScript,
     contract_steps = _step_at(full_dt,T_max)
     contract_dt = full_dt[:contract_steps]
     full_step_map, full_mat, _ = _event_schedule(script.events,contract_steps,contract_dt,horizon=T_max)
-    full_payment_args = _mtf_payment_args(script,full_step_map,T_max,maturity_payment_t,contract_dt,r,collect=True)
+    full_payment_args = _mtf_payment_args(script,full_step_map,T_max,maturity_payment_t,contract_dt,r,
+                                           collect=True,discount=discount)
     inherited = dict(state or {})
     inherited.pop('spot_mult',None); inherited.pop('spot_base',None)
     inherited_fix = inherited.pop('fix_state_init',None)
     axis = _times(full_dt, ts_full).tolist()
     before_fixing = bool(strike_step and step_k < strike_step)
+    fixing_unfinished = before_fixing or any(d > t0 + 1e-12 for d in (script.strike_fix_dates or ()))
     base_references = _basket_references(underlyings) if strike_step else None
 
     out_scen: list[dict] = []
@@ -318,7 +453,7 @@ def run_mtf_drilldown(script: CompiledScript,
             fired.setdefault(s, []).append(
                 {"lbl": v["lbl"], "v": round(v["sum"] * 100, 6)})
 
-        acquired = _mtf_claim_rows(ledger[i],t0,r)
+        acquired = _mtf_claim_rows(ledger[i],t0,r,discount=discount)
         settled = [f for f in ledger[i] if f['payment_t'] <= t0+1e-9]
         outstanding = bool(alive[i]) or bool(acquired)
         if strike_step:
@@ -333,10 +468,28 @@ def run_mtf_drilldown(script: CompiledScript,
                                 for series in contract_path.T])
             marked_spot = _S_past[step_k, :, i]
         else:
-            wof_i = path_i[1:].min(axis=1)[:, 0]
-            path = dict(t=axis, wof=[1.0] + [round(float(v), 6) for v in wof_i],
+            path_wof = S_full[:, :, i].min(axis=1)
+            wof_i = path_wof[1:contract_steps+1]
+            path = dict(t=axis, wof=[round(float(v), 6) for v in path_wof],
                         assets=[[round(float(v), 6) for v in S_full[:, a, i]] for a in range(n)])
             marked_spot = S_full[_step_at(full_dt,t0), :, i]
+        next_interval = None
+        if not matured:
+            next_interval = dict(t_end=axis[step_k+1], risk_free_forward_rate=float(forwards[step_k]))
+        assets = []
+        for asset, underlying in enumerate(underlyings):
+            raw_spot = S_full[step_k, asset, i]
+            origin_spot = S_full[0, asset, i]
+            row = dict(name=underlying.get('name', ''),
+                       spot_ratio_to_valuation=float(raw_spot / origin_spot) if origin_spot > 0 else None,
+                       spot_ratio_to_fixing=None if fixing_unfinished else float(_S_past[step_k, asset, i]))
+            if next_interval is not None:
+                row['dividend_forward_rate'] = (underlying.get('q', .02) if dividend_steps is None
+                                                else float(dividend_steps[step_k, asset]))
+                row['volatility'], row['volatility_kind'] = _mtf_mark_volatility(
+                    model, underlying, asset, step_k, i, raw_spot, factors, step_vols, local_grid, local_vol_anchor)
+            assets.append(row)
+        path_flows = [dict(t=round(t, 6), v=round(v * 100, 6)) for t, v in flows_full[0]]
         out_scen.append({
             "id": i,
             "label": lab[i],
@@ -348,20 +501,20 @@ def run_mtf_drilldown(script: CompiledScript,
             "wof_t0": None if before_fixing else round(float(marked_spot.min()), 6),
             "spots_t0": [] if before_fixing else [round(float(v), 6) for v in marked_spot],
             "path": path,
+            "market_state": {**payment_state, "next_interval": next_interval, "assets": assets},
             "observations": _mtf_observations(script, wof_i, contract_steps, step_k,
                                               stop_step, fired, full_dt),
             # Ce qui a DÉJÀ été encaissé avant la date de valorisation.
             "realized_flows": [dict(t=f['payment_t'],observation_t=f['observation_t'],v=f['amount']*100,
                                      lbl=f['lbl']) for f in settled],
             "realized_cash": sum(f['amount']*100 for f in settled),
-            # Payoff RÉEL de cette trajectoire si on la laisse courir.
+            # Payments along this trajectory from the valuation origin onward.
             "final": {
                 "stop_t": round(stop_t, 6),
                 "recalled": bool(stop_step < contract_steps),
-                "total_undiscounted": round(float(pay_raw[0]) * 100, 6),
-                "pv_at_0": round(float(pay_full[0]) * 100, 6),
-                "flows": [{"t": round(t, 6), "v": round(v * 100, 6)}
-                          for t, v in flows_full[0]],
+                "total_undiscounted": round(carried_cash + float(pay_raw[0]) * 100, 6),
+                "pv_at_0": round(carried_pv + float(pay_full[0]) * 100, 6),
+                "flows": sorted(carried_flows + path_flows, key=lambda flow: flow["t"]),
             },
         })
         if strike_step:
@@ -375,28 +528,44 @@ def run_mtf_drilldown(script: CompiledScript,
     # ── Inner repricing, chunk by chunk, exactly as the fan drew it ──
     by_chunk: dict[int, list[int]] = {}
     for i in ids:
-        by_chunk.setdefault((i // outer_per_chunk) * outer_per_chunk, []).append(i)
+        start = i if inner_rng == SCENARIO_INNER_RNG else (i // outer_per_chunk) * outer_per_chunk
+        by_chunk.setdefault(start, []).append(i)
 
     marks: dict[int, dict] = {}
     for start, members in by_chunk.items():
-        if matured:
+        if matured or (inner_rng == SCENARIO_INNER_RNG and not alive[start]):
             for i in members:
                 marks[i] = dict(mtf=0.,future_flows=[],sum_pv=0.,recall_proba=None,expected_life=None)
             continue
+        if analytical is not None:
+            for i in members:
+                spot = _S_past[step_k, 0, i]
+                rows = analytical.flow_rows(t0, spot)
+                value = 100. * float(analytical.value(t0, spot))
+                marks[i] = dict(mtf=round(value, 6), future_flows=rows,
+                                sum_pv=round(sum(row["pv"] for row in rows), 6),
+                                recall_proba=0., expected_life=T_max)
+            continue
 
-        end = min(n_outer, start + outer_per_chunk)
+        end = start + 1 if inner_rng == SCENARIO_INNER_RNG else min(n_outer, start + outer_per_chunk)
         n_chunk = end - start
         N_chunk = n_chunk * n_inner
         sl = slice(start, end)
-        S_in = _mtf_inner_paths(model, underlyings, r, L, dt, n_inner, seed, k,
-                               start, end, S_full[step_k], factors, local_grid, step_k, step_vols)
+        if sparse:
+            S_in = event_inner_paths(inner_coefficients, S_full[step_k][:, sl], n_inner,
+                                      seed, k, range(start, end))
+        else:
+            S_in = _mtf_inner_paths(model, underlyings, r, L, dt, n_inner, seed, k,
+                                    start, end, S_full[step_k], factors, local_grid, step_k, step_vols,
+                                    market_terms=market_terms,
+                                    **({"inner_rng": inner_rng} if inner_rng != LEGACY_INNER_RNG else {}))
+        _record_mtf_wing_use(local_vol_wings, S_in, local_vol_anchor, phase='inner', first_step=step_k)
 
         for i in members:
             j = i - start
             cols = slice(j * n_inner, (j + 1) * n_inner)
             flux: dict = {}
             stops_in: list = []
-            inner_strike_step = max(strike_step - step_k, 0)
             known_strike = (np.repeat(S_full[strike_step, :, i:i+1], n_inner, axis=1)
                             if strike_step and not before_fixing else None)
             _S_i, _lvl_i, references_i = _mtf_observed_paths(
@@ -425,7 +594,7 @@ def run_mtf_drilldown(script: CompiledScript,
                 rank_map=_rangs_observation(step_map, dt),
                 **inner_payment_args, state_start_step=inner_strike_step, reference_spots=references_i)
             mtf_i = float(np.mean(payoffs)) * 100
-            rows = _mtf_flux_rows(flux, n_inner, t0)
+            rows = _mtf_flux_rows(flux, n_inner, t0, r=r, discount=discount)
             mat_t = T_max-t0
             recalled = sum(1 for s in stops_in if s < mat_t - 1e-9)
             marks[i] = {
@@ -464,6 +633,11 @@ def run_mtf_drilldown(script: CompiledScript,
         "asset_names": [u.get("name") or f"S{a + 1}" for a, u in enumerate(underlyings)],
         "barriers": _mtf_barriers(script, script_source, user_params),
         "scenarios": out_scen,
+        **projection_info,
+        **({"execution": {"requested_engine": engine_mode, "engine": actual_mode,
+                         "eligibility_note": mode_reason, "engine_version": EVENT_ENGINE_VERSION if sparse else None,
+                         "path_grid": "contract_observations_and_marks" if sparse else "full_diffusion_grid"}}
+           if engine_mode is not None else {}),
         **({"local_vol_wings": local_vol_wings} if local_vol_wings else {}),
         "elapsed_ms": round((time.perf_counter() - t_run0) * 1000, 1),
     }

@@ -23,7 +23,8 @@ from ...services.product_lifecycle import stage_product_lifecycle
 from ._router import router
 from .common import _ensure_alert, _ops_deal, _reject_workflow_action, _workflow_failure
 from .serializers import _event_row
-from .fixing_controls import EventUpdate, _fixing_record_hash, _fixing_record_payload, _fixing_submission_failures, _spot_failures
+from .fixing_controls import (EventUpdate, _event_after_maturity_failure, _fixing_record_hash,
+                              _fixing_record_payload, _fixing_submission_failures, _spot_failures)
 
 class FixingValidationRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=1000)
@@ -300,7 +301,8 @@ def validate_fixing(
         session.get(OfficialFixingVersion, ev.current_fixing_version_id)
         if ev.current_fixing_version_id else None
     )
-    failures: list[dict] = []
+    maturity_failure = _event_after_maturity_failure(deal, ev)
+    failures: list[dict] = [maturity_failure] if maturity_failure else []
     if not version:
         failures.append(_workflow_failure(
             "FIXING_PROVENANCE_MISSING",

@@ -14,7 +14,7 @@ from sqlmodel import SQLModel, Session, create_engine, select
 from backend.app.api import alerts as alerts_api
 from backend.app.api import deals as deals_api
 from backend.app.core.lifecycle_controls import (
-    replay_official_fixings, semantic_maturity_outcome,
+    official_input_hash, replay_official_fixings, semantic_maturity_outcome,
 )
 from backend.app.core.payscript.parser import parse_script
 from backend.app.core.product.models import FrozenObject, ProductTerms, UnderlyingIdentity
@@ -462,6 +462,34 @@ def test_validation_freezes_official_replay_and_application_uses_it():
     assert validated["proposal"]["status"] == "APPLIED"
     assert validated["deal"]["realized_payout"] == 0.25
     assert validated["deal"]["resolution_outcome"] == "final"
+
+
+def test_a_previously_validated_proposal_cannot_apply_a_maturity_on_the_wrong_day():
+    session = _session()
+    deal = _deal(session)
+    events = _events(session, deal)
+    trigger = events[-1]
+    trigger.event_date = deal.payment_date
+    session.add(trigger)
+    proposal = _proposal(session, deal, payout=0.25)
+    proposal.status = "VALIDATED"
+    proposal.official_result_json = json.dumps({"outcome": "final", "event_id": trigger.id,
+                                                 "event_date": trigger.event_date, "maturity_payout": 0.25})
+    proposal.official_input_hash = official_input_hash(deal, events)
+    session.add(proposal)
+    session.commit()
+    with pytest.raises(HTTPException) as rejection:
+        deals_api.apply_lifecycle_proposal(
+            deal.id, proposal.id,
+            deals_api.LifecycleValidationRequest(reason="Contrôle de la maturité", confirmed_outcome="final"),
+            CHECKER, session,
+        )
+    assert rejection.value.status_code == 409
+    assert any(failure["code"] == "OFFICIAL_REPLAY_MATURITY_FIXING_MISSING"
+               for failure in rejection.value.detail["failures"])
+    assert deal.settlement_amount is None
+    assert deal.status == "actif"
+    assert proposal.status == "VALIDATED"
 
 
 def test_payout_difference_above_currency_tolerance_blocks_authorization():

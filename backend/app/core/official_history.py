@@ -26,12 +26,12 @@ class OfficialHistory:
         return overlaid, combined
 
 
-def read_official_history(session, deal, events, asof):
+def read_official_history(session, deal, events, asof, *, require_official=False):
     underlyings = json.loads(deal.underlyings_json or "[]")
     names = {u["name"]: u["ticker"] for u in underlyings}
     rows, versions, strike = {}, [], {}
     for event in events:
-        if event.event_date > asof.isoformat():
+        if event.event_date > asof.isoformat() or (require_official and event.status == "annulé"):
             continue
         version = session.get(OfficialFixingVersion, event.current_fixing_version_id) if event.current_fixing_version_id else None
         if not version:
@@ -39,6 +39,10 @@ def read_official_history(session, deal, events, asof):
                 raise HTTPException(409, {"code": "OFFICIAL_FIXING_VERSION_MISSING", "event_id": event.id})
             if event.data_category == "FIXING_CANDIDATE":
                 raise HTTPException(409, {"code": "OFFICIAL_FIXING_PENDING", "event_id": event.id})
+            if require_official:
+                raise HTTPException(409, {"code": "OFFICIAL_FIXING_REQUIRED", "event_id": event.id,
+                    "event_date": event.event_date,
+                    "message": "Une constatation contractuelle échue doit disposer d’un fixing officiel."})
             continue
         if version.status not in {"VALIDATED", "APPLIED"}:
             raise HTTPException(409, {"code": "OFFICIAL_FIXING_PENDING", "event_id": event.id,

@@ -5,7 +5,8 @@ from statistics import NormalDist
 
 import numpy as np
 
-from ..payscript.engine import run_mc, _build_rate_term, _funding_df_arr, _df_at_time
+from ..payscript.engine import run_mc
+from ..payscript.rates import build_payment_discount
 from .contracts import VALIDATION_SEEDS
 from .statistics import apply_summary, summarize_paths, normal_interval
 from .market import market_engine_kwargs
@@ -32,11 +33,9 @@ def parameter_diagnostic(result, script, inputs, candidate, pairs, alpha, defini
     if quantity <= 1e-10:
         return diagnostic("UNAVAILABLE_ZERO_COUPON" if definition["key"] == "coupon" else "UNAVAILABLE_ZERO_PARAMETER")
     dt = inputs["T"]/max(1, round(inputs["T"]*52))
-    steps = max(1, round(inputs["T"]*52))
-    df = _build_rate_term(inputs.get("yield_curve") or [], steps, dt, inputs["r"]).df
-    funding = _funding_df_arr(inputs.get("funding_curve") or [], inputs.get("funding_spread", 0.), steps, dt)
-    if funding is not None:
-        df = df*funding
+    payment_discount = build_payment_discount(
+        inputs["r"], inputs.get("yield_curve"), funding_curve=inputs.get("funding_curve"),
+        funding_spread=inputs.get("funding_spread", 0.))
     payments = {}
     for event in script.events:
         for observation, payment in zip(event.dates, event.payment_dates or event.dates):
@@ -49,7 +48,7 @@ def parameter_diagnostic(result, script, inputs, candidate, pairs, alpha, defini
             total, slope = 0., 0.
             for (time,amount),label in zip(path,labels[index]):
                 payment = payments[round(time/dt)]
-                discount = float(_df_at_time(df,payment,dt,steps,inputs["r"]))
+                discount = payment_discount(payment)
                 total += amount*discount
                 if label in coupon_labels(candidate.product_family):
                     derivative = amount/quantity
@@ -60,7 +59,7 @@ def parameter_diagnostic(result, script, inputs, candidate, pairs, alpha, defini
             pv.append(total); slopes.append(slope)
         elif candidate.product_family == "autocall_athena":
             life = max(t for t, _ in path)
-            discount = float(_df_at_time(df,payments[round(life/dt)],dt,steps,inputs["r"]))
+            discount = payment_discount(payments[round(life/dt)])
             raw = sum(amount for _, amount in path)
             pv.append(raw*discount); slopes.append(max(0.,raw-1.)/quantity*discount)
         else:

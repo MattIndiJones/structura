@@ -163,6 +163,18 @@ def _parse_official_observed_at(raw: str, timezone_name: str) -> tuple[datetime 
     return observed, failures
 
 
+def _event_after_maturity_failure(deal: Deal, event: DealEvent) -> dict | None:
+    if deal.maturity_date and event.event_date > deal.maturity_date:
+        return _workflow_failure(
+            "FIXING_EVENT_AFTER_MATURITY", "event_date",
+            "La constatation est postérieure à la maturité contractuelle.",
+            expected=deal.maturity_date,
+            action="Rapprochez le calendrier du deal et saisissez le fixing à la date prévue au contrat.",
+            received=event.event_date,
+        )
+    return None
+
+
 def _fixing_submission_failures(
     deal: Deal,
     event: DealEvent,
@@ -172,7 +184,8 @@ def _fixing_submission_failures(
     # A partial candidate may be captured and remains explicitly PARTIAL, but
     # it can never pass Checker validation.  Provenance, however, is mandatory
     # from the first submitted version.
-    failures: list[dict] = []
+    maturity_failure = _event_after_maturity_failure(deal, event)
+    failures: list[dict] = [maturity_failure] if maturity_failure else []
     required_text = (
         ("external_reference", body.external_reference, "la référence externe", "Saisissez l’identifiant du message, fichier ou batch."),
         ("venue", body.venue, "la place ou convention de marché", "Renseignez la place ou convention contractuelle."),

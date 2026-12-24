@@ -1,9 +1,12 @@
 from .simulation_grid import GridFrequency
 import math
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from typing import Optional, List, Dict, Any, Literal
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from typing import Optional, List, Dict, Any, Literal, TYPE_CHECKING
 from datetime import date
+
+if TYPE_CHECKING:
+    from .official_history import OfficialHistory
 
 from .compute_budget import (
     MAX_MATURITY_YEARS,
@@ -11,6 +14,8 @@ from .compute_budget import (
     MAX_UNDERLYINGS,
 )
 from .payscript.models import MODELS
+from .payscript.mtf_diagnostics import PhysicalProjection
+from .curve_origins import CurveOrigin
 
 
 MIN_RATE = -0.25
@@ -212,28 +217,9 @@ class UnderlyingParams(BaseModel):
     @field_validator("dividend_curve")
     @classmethod
     def validate_dividend_curve(cls, curve: List[List[float]]) -> List[List[float]]:
-        previous_q = math.inf
-        normalized: List[List[float]] = []
-        for index, node in enumerate(curve, start=1):
-            if len(node) != 2:
-                raise ValueError("Chaque nœud de dividende doit contenir [maturité, taux].")
-            maturity, rate = float(node[0]), float(node[1])
-            if not (math.isfinite(maturity) and math.isfinite(rate)):
-                raise ValueError("La courbe de dividende contient une valeur non finie.")
-            if abs(maturity - index) > 1e-9:
-                raise ValueError(
-                    "La courbe de dividende doit utiliser des buckets annuels consécutifs "
-                    "1A, 2A, 3A, etc."
-                )
-            if rate < 0.0:
-                raise ValueError("Un rendement de dividende ne peut pas être négatif.")
-            if rate > 2.0:
-                raise ValueError("Un rendement de dividende ne peut pas dépasser 200 %.")
-            if rate > previous_q + 1e-12:
-                raise ValueError("La courbe de dividende dégressive doit être non croissante.")
-            normalized.append([maturity, rate])
-            previous_q = rate
-        return normalized
+        from .payscript.local_vol import _validate_dividend_curve
+
+        return _validate_dividend_curve(curve)
 
 
 class PricingRequest(BaseModel):
@@ -254,6 +240,7 @@ class PricingRequest(BaseModel):
     compute_greeks: bool = False
     selected_greeks: List[str] = ["delta", "gamma", "vega", "theta", "rho"]
     yield_curve: List[List[float]] = []
+    curve_origin: Optional[CurveOrigin] = None
     # Spread emetteur : il n'entre QUE dans l'actualisation, jamais dans le
     # drift. La courbe par piliers l'emporte sur le niveau plat quand elle est
     # fournie. Voir engine._funding_df_arr.
@@ -321,6 +308,7 @@ class PricingRequest(BaseModel):
 class PricingResponse(BaseModel):
     steps_per_year: GridFrequency = 52
     time_axis: Optional[Dict[str, Any]] = None
+    curve_conventions: Optional[Dict[str, Any]] = None
     price: float
     ic95: List[float]
     median: float
@@ -427,6 +415,7 @@ class AnalysisBase(BaseModel):
     model: str = Field(default="constant", pattern=f"^({'|'.join(MODELS)})$")
     user_params: Dict[str, Any] = {}
     yield_curve: List[List[float]] = []
+    curve_origin: Optional[CurveOrigin] = None
     sigma_r: float = Field(default=0.0, ge=0.0, le=0.10)
     a_r: float = Field(default=0.0, ge=0.0, le=2.0)
     barrier_monitoring: str = Field(default="weekly", pattern="^(weekly|continuous)$")
@@ -542,12 +531,55 @@ class MtfRequest(AnalysisBase):
     (% of notional, from a prior /price call), used as the P(MTM >= P0) threshold."""
     mtm_dates: Optional[List[float]] = Field(default=None, min_length=1, max_length=400)
     main_price: float
+    pricer_receipt: Optional[Dict[str, Any]] = None
+    grid_mode: Literal['aligned_pricing_grid', 'independent_projection_grid'] | None = None
+    engine_mode: Literal["auto", "legacy_full_grid_mc", "exact_event_gbm", "analytical_repricing"] | None = None
     reference_paths: Optional[int] = Field(default=None, ge=1000, le=200000)
     gbm_atm_curve: bool = False
     indicative_heston: bool = False
-    n_outer: int = Field(default=200, ge=20, le=2000)
+    inner_rng: Literal["legacy_chunk_v1", "scenario_v1"] = "legacy_chunk_v1"
+    n_outer: int = Field(default=200, ge=20, le=50000)
     n_inner: int = Field(default=500, ge=50, le=5000)
-    n_dates: int = Field(default=5, ge=2, le=12)
+    n_dates: int = Field(default=5, ge=2, le=20)
+    seed: int = Field(default=42, ge=0, le=2**32 - 1, strict=True)
+    deal_id: Optional[int] = Field(default=None, gt=0)
+    deal_contract_version: Optional[int] = Field(default=None, gt=0)
+    product_id: Optional[int] = Field(default=None, gt=0)
+    product_terms_version: Optional[int] = Field(default=None, gt=0)
+    projection_measure: Literal["Q/Q", "P/Q"] = "Q/Q"
+    physical_projection: PhysicalProjection | None = None
+    _booked_history: 'tuple[OfficialHistory, str] | None' = PrivateAttr(default=None)
+
+    @field_validator('seed', mode='before')
+    @classmethod
+    def fixed_monte_carlo_seed(cls, value):
+        # MtF retains the requested seed for replay. Other analyses still fix it to 42.
+        return value
+
+    @model_validator(mode="after")
+    def validate_deal_reference(self):
+        if self.inner_rng == "scenario_v1" and self.reference_paths is None:
+            raise ValueError("Les tirages par scénario exigent un prix initial recalculé par modèle.")
+        if self.inner_rng == "legacy_chunk_v1" and (self.n_outer > 2000 or self.n_dates > 12):
+            raise ValueError("Au-delà de 2 000 scénarios ou 12 dates, sélectionnez les tirages par scénario.")
+        if self.grid_mode is not None and self.reference_paths is None:
+            raise ValueError("La sélection de grille exige un prix initial recalculé par modèle.")
+        if self.engine_mode is not None and self.reference_paths is None:
+            raise ValueError("La sélection du moteur exige un prix initial recalculé par modèle.")
+        if (self.physical_projection is not None) != (self.projection_measure == "P/Q"):
+            raise ValueError("Le mode P/Q exige une hypothèse économique par sous-jacent.")
+        if self.projection_measure == "P/Q" and self.reference_paths is None:
+            raise ValueError("Le mode P/Q exige un prix initial recalculé sous Q.")
+        if self.deal_id is None and self.deal_contract_version is not None:
+            raise ValueError("La version contractuelle doit être associée à un deal.")
+        if self.product_id is not None or self.product_terms_version is not None:
+            if None in (self.deal_id, self.deal_contract_version, self.product_id, self.product_terms_version):
+                raise ValueError("La référence Product exige le deal, sa version contractuelle et la version des termes Product.")
+        if self.deal_id is not None and not (
+            self.strike_date and self.value_date and self.maturity_date and self.settlement_ccy
+        ):
+            raise ValueError("Le Mark to Future d’un deal booké exige ses dates contractuelles et sa devise.")
+        return self
 
 
 class MtfComparisonRequest(BaseModel):
@@ -578,7 +610,7 @@ class ScriptGenerateRequest(AiOptions):
     refine: bool = False
 
 
-class MtfDrilldownRequest(AnalysisBase):
+class MtfDrilldownRequest(MtfRequest):
     """Explication détaillée de quelques scénarios à UNE date de l'éventail MTF.
 
     n_outer / n_inner / n_dates / seed doivent reprendre ceux du run à expliquer :
@@ -587,19 +619,11 @@ class MtfDrilldownRequest(AnalysisBase):
     scenario_ids sont des indices dans les tableaux `pvs` / `alive` de la réponse
     /api/mtf — le client sélectionne lui-même ses quantiles, ce qui évite de
     recalculer tout l'éventail pour en expliquer cinq trajectoires."""
-    mtm_dates: Optional[List[float]] = Field(default=None, min_length=1, max_length=400)
     context_fingerprint: Optional[str] = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     lsv_qualification: Optional[str] = Field(default=None, pattern=r'^[a-f0-9]{64}$')
-    main_price: float
-    reference_paths: Optional[int] = Field(default=None, ge=1000, le=200000)
-    gbm_atm_curve: bool = False
-    indicative_heston: bool = False
     t: float
     scenario_ids: List[int] = Field(min_length=1, max_length=12)
     labels: List[str] = []
-    n_outer: int = Field(default=200, ge=20, le=2000)
-    n_inner: int = Field(default=500, ge=50, le=5000)
-    n_dates: int = Field(default=5, ge=2, le=12)
 
 
 class SolverRequest(AnalysisBase):
