@@ -11,12 +11,15 @@ from .fund_access import (
     Current, Database, commit_fund_change, lock_book, prepare_fund, read_fund,
     require_link, validate_business_date,
 )
-from .fund_contracts import CashEntry, CashTransfer, EquityExecution, ExternalMark, SettlementEntry
+from .fund_contracts import CashEntry, CashTransfer, CouponApplication, EquityExecution, ExternalMark, SettlementEntry
 from ..core.access import require_booking_permission, require_capability
-from ..db.fund_models import FundCashMovement, FundDealAllocation, FundEquityTrade, FundExternalMark
-from ..db.models import Deal, position_sign
+from ..core.risk_lifecycle import TERMINAL_EVENT_STATUSES
+from ..db.fund_models import FundCashMovement, FundCouponApplication, FundDealAllocation, FundEquityTrade, FundExternalMark
+from ..db.models import Deal, DealEvent, position_sign
 from ..db.trading_models import TradingExecution
-from ..services.fund_terminal import recover_terminal_settlements
+from ..runtime import business_today
+from ..services.fund_coupons import AMOUNT_TOLERANCE, coupon_applications, coupon_schedule
+from ..services.fund_terminal import recover_terminal_settlements, terminal_event_matches_contract
 
 router = APIRouter()
 
@@ -36,6 +39,69 @@ def cash_fields(body: CashEntry | SettlementEntry, kind: str) -> dict:
 def cash_row(row: FundCashMovement) -> dict:
     value_date = row.effective_date.isoformat()
     return {**row.model_dump(mode="json"), "value_date": value_date}
+
+
+@router.get("/{fund_id}/coupons")
+def read_coupons(fund_id: int, current: Current, session: Database):
+    fund = read_fund(session, fund_id, current)
+    day = business_today()
+    receipts = session.exec(select(FundCashMovement, Deal.reference).join(
+        Deal, Deal.id == FundCashMovement.deal_id,
+    ).where(FundCashMovement.fund_id == fund.id, FundCashMovement.kind == "COUPON",
+            FundCashMovement.effective_date <= day)
+      .order_by(FundCashMovement.effective_date, FundCashMovement.id)).all()
+    applied = {}
+    for application, _ in coupon_applications(session, fund.id, day):
+        applied.setdefault(application.receipt_id, []).append(application.amount)
+    unapplied = []
+    for receipt, reference in receipts:
+        remaining = receipt.amount - fsum(applied.get(receipt.id, ()))
+        if abs(remaining) > AMOUNT_TOLERANCE:
+            unapplied.append({**cash_row(receipt), "deal_reference": reference, "amount_unapplied": remaining})
+    return {"as_of": day.isoformat(), "coupons": coupon_schedule(session, fund.id, day),
+            "unapplied_receipts": unapplied}
+
+
+def validate_coupon_application(session, receipt, due_date, amount):
+    coupon = next((row for row in coupon_schedule(session, receipt.fund_id, business_today(), receipt.deal_id)
+                   if row["portfolio_id"] == receipt.portfolio_id and row["due_date"] == due_date.isoformat()
+                   and row["currency"] == receipt.currency), None)
+    if coupon is None:
+        raise HTTPException(422, "Aucun coupon justifié à cette échéance pour ce deal.")
+    if (abs(amount) <= AMOUNT_TOLERANCE or coupon["amount_remaining"] * amount <= 0 or
+            abs(amount) > abs(coupon["amount_remaining"]) + AMOUNT_TOLERANCE):
+        raise HTTPException(422, "Le montant ne correspond pas au sens ou au solde du coupon.")
+    used = session.exec(select(func.sum(FundCouponApplication.amount)).where(
+        FundCouponApplication.receipt_id == receipt.id,
+    )).one() if receipt.id is not None else None
+    available = receipt.amount - (used or 0)
+    if available * amount <= 0 or abs(amount) > abs(available) + AMOUNT_TOLERANCE:
+        raise HTTPException(422, "Le montant dépasse le solde de la preuve bancaire ou son sens est incorrect.")
+    return coupon
+
+
+@router.post("/{fund_id}/coupon-applications", status_code=201)
+def post_coupon_application(fund_id: int, body: CouponApplication, current: Current, session: Database):
+    require_capability(current, "trading.settle")
+    lock_book(session)
+    fund = read_fund(session, fund_id, current)
+    receipt = session.get(FundCashMovement, body.receipt_id)
+    if (receipt is None or receipt.fund_id != fund.id or receipt.kind != "COUPON"
+            or receipt.deal_id is None or receipt.effective_date > business_today()):
+        raise HTTPException(404, "Preuve de coupon introuvable dans ce fonds.")
+    payload = body.model_dump(exclude={"request_key"})
+    key = f"manual:{body.request_key}"
+    existing = existing_record(session, FundCouponApplication, fund.id, key, payload)
+    if existing is not None:
+        return existing.model_dump(mode="json")
+    coupon = validate_coupon_application(session, receipt, body.due_date, body.amount)
+    row = FundCouponApplication(fund_id=fund.id, created_by=current.id, request_key=key, **payload)
+    session.add(row)
+    commit_fund_change(session, fund, current, "FUND_COUPON_APPLIED",
+                       after={**body.model_dump(mode="json"), "coupon": coupon},
+                       reference=receipt.reference)
+    session.refresh(row)
+    return row.model_dump(mode="json")
 
 
 @router.post("/{fund_id}/cash", status_code=201)
@@ -181,6 +247,12 @@ def settlement_obligation(session: Session, fund_id: int, body: SettlementEntry)
         # Record it separately from both the opening and final cash transfers.
         return None, deal.devise
     if body.kind == "REDEMPTION":
+        terminal = session.exec(select(DealEvent).where(
+            DealEvent.deal_id == deal.id, DealEvent.status.in_(TERMINAL_EVENT_STATUSES),
+            DealEvent.event_date <= body.value_date.isoformat(),
+        )).all()
+        if len(terminal) != 1 or not terminal_event_matches_contract(deal, terminal[0]):
+            raise HTTPException(422, "La constatation terminale contractuelle reste à confirmer.")
         amount = deal.settlement_amount
         if amount is None:
             evidence = recover_terminal_settlements(session, [deal]).get(deal.id)
@@ -200,12 +272,21 @@ def post_settlement(fund_id: int, body: SettlementEntry, current: Current, sessi
     validate_business_date(body.value_date)
     if (body.deal_id is None) == (body.equity_trade_id is None) or body.amount == 0:
         raise HTTPException(422, "Choisissez une exécution ou un deal et indiquez le mouvement signé.")
+    if body.coupon_due_date is not None and body.kind != "COUPON":
+        raise HTTPException(422, "L’échéance de coupon est réservée aux règlements de coupon.")
     lock_book(session)
     fund = read_fund(session, fund_id, current)
     require_link(session, fund, body.portfolio_id, body.value_date)
     payload = dict(**cash_fields(body, body.kind), deal_id=body.deal_id, equity_trade_id=body.equity_trade_id)
     existing = existing_record(session, FundCashMovement, fund.id, body.request_key, payload)
     if existing is not None:
+        if body.kind == "COUPON":
+            automatic = session.exec(select(FundCouponApplication).where(
+                FundCouponApplication.fund_id == fund.id,
+                FundCouponApplication.request_key == f"receipt:{existing.id}",
+            )).first()
+            if (automatic.due_date if automatic is not None else None) != body.coupon_due_date:
+                raise HTTPException(409, "Cette preuve est déjà enregistrée avec une autre affectation.")
         return cash_row(existing)
     expected, currency = settlement_obligation(session, fund.id, body)
     if currency != body.currency:
@@ -224,8 +305,16 @@ def post_settlement(fund_id: int, body: SettlementEntry, current: Current, sessi
         ):
             raise HTTPException(422, "Le règlement dépasse le solde de l'engagement ou son sens est incorrect.")
     row = FundCashMovement(fund_id=fund.id, created_by=current.id, request_key=body.request_key, **payload)
+    coupon = (validate_coupon_application(session, row, body.coupon_due_date, body.amount)
+              if body.coupon_due_date is not None else None)
     session.add(row)
-    commit_fund_change(session, fund, current, "FUND_SETTLEMENT_RECORDED", after=payload, reference=body.request_key)
+    audit = payload
+    if body.coupon_due_date is not None:
+        session.flush()
+        session.add(FundCouponApplication(fund_id=fund.id, receipt_id=row.id, due_date=body.coupon_due_date,
+                                          amount=body.amount, request_key=f"receipt:{row.id}", created_by=current.id))
+        audit = {**payload, "receipt_id": row.id, "coupon_due_date": body.coupon_due_date, "coupon": coupon}
+    commit_fund_change(session, fund, current, "FUND_SETTLEMENT_RECORDED", after=audit, reference=body.request_key)
     return cash_row(row)
 
 

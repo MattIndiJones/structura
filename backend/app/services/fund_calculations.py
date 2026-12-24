@@ -18,6 +18,7 @@ from ..db.fund_models import (
 from ..db.models import Deal, DealEvent, ValuationRun
 from ..db.trading_models import TradingExecution
 from ..runtime import business_now, business_today
+from .fund_coupons import coupon_applications
 from .fund_marks import json_dict, number, utc
 from .fund_snapshot import build_fund_snapshot, fund_cutoff
 from .fund_terminal import recover_terminal_settlements
@@ -26,7 +27,7 @@ from .fund_terminal import recover_terminal_settlements
 logger = logging.getLogger(__name__)
 FUND_MODES = {"close", "valuation", "risk", "cash"}
 _RUN_TIMEOUT = timedelta(hours=1)
-_CALCULATION_VERSION = "structura-fund-close-v1"
+_CALCULATION_VERSION = "structura-fund-close-v2"
 
 
 def _lock(session: Session):
@@ -99,6 +100,9 @@ def _manifest(session: Session, fund: Fund, as_of: date, portfolio_id: int | Non
             FundCashMovement.fund_id == fund.id, FundCashMovement.portfolio_id.in_(pocket_ids),
             FundCashMovement.effective_date <= as_of,
         ))),
+        "coupon_applications": _serial([
+            application for application, _ in coupon_applications(session, fund.id, as_of, pocket_ids)
+        ]),
         "external_marks": _serial(_source_rows(session, FundExternalMark, (
             FundExternalMark.fund_id == fund.id, FundExternalMark.portfolio_id.in_(pocket_ids),
             FundExternalMark.as_of_date == as_of,

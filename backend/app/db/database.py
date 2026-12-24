@@ -78,10 +78,12 @@ def _ensure_invariants():
     from .archive_integrity import migrate as archive_triggers
     from .audit_integrity import migrate as audit_triggers_and_chain
     from .migrations.m0005_funds import ensure_integrity as fund_triggers
+    from .migrations.m0006_fund_coupon_applications import ensure_integrity as coupon_triggers
     with engine.connect() as conn:
         archive_triggers(conn)
         audit_triggers_and_chain(conn)
         fund_triggers(conn)
+        coupon_triggers(conn)
         conn.commit()
         for table in ("deals", "indicatives", "rfq_requests"):
             _ensure_unique_reference(conn, table)

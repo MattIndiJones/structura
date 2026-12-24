@@ -724,9 +724,7 @@ def test_auto_yahoo_officializes_fixings_and_applies_terminal_lifecycle(monkeypa
 
 def test_auto_yahoo_waits_for_same_day_close_without_manual_exception(monkeypatch):
     session = _session(); deal = _enable_auto_yahoo(session, _deal(session))
-    maturity = _events(session, deal)[-1]
-    maturity.event_date = date.today().isoformat()
-    session.add(maturity); session.commit()
+    patch_deals(monkeypatch, "business_today", lambda: date.fromisoformat(deal.maturity_date))
     patch_deals(monkeypatch, "load_yahoo_reference_closes", lambda *args: _yahoo_closes(deal, maturity_close=None))
     patch_deals(monkeypatch, "_evaluate_lifecycle", lambda *args: {"outcome": "en_cours"})
 

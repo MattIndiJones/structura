@@ -67,7 +67,15 @@ class SettlementEntry(FundInput):
     amount: Amount
     value_date: date
     kind: Literal["SETTLEMENT", "REDEMPTION", "COUPON"] = "SETTLEMENT"
+    coupon_due_date: date | None = None
     reference: Reference
+    request_key: RequestKey
+
+
+class CouponApplication(FundInput):
+    receipt_id: Annotated[int, Field(gt=0)]
+    due_date: date
+    amount: Amount
     request_key: RequestKey
 
 

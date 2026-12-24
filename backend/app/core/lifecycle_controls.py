@@ -225,10 +225,9 @@ def horizon_contractuel(deal, compiled) -> float:
 def replay_official_fixings(deal, events: list) -> tuple[dict | None, list[dict]]:
     """Replay a terminal proposal from validated observation-date fixings.
 
-    La série est celle des fixings officiels, UN COURS PAR DATE de fixing, et le
-    rejeu y lit chaque date de l'échéancier à sa date : le dernier fixing à
-    cette date ou avant. Constante par morceaux entre deux fixings, elle est
-    exacte tant que le script ne lit que des dates fixées. Any running/path
+    La série est celle des fixings officiels, un cours par date. Le rejeu exige
+    le fixing de la constatation principale à la date contractuelle de maturité.
+    Entre deux fixings, la série est constante par morceaux. Any running/path
     observable is rejected before construction.
 
     Elle était posée auparavant sur une grille synthétique de 252 pas par an.
@@ -270,15 +269,16 @@ def replay_official_fixings(deal, events: list) -> tuple[dict | None, list[dict]
     if any(float(strike_spots.get(name, 0) or 0) <= 0 for name in names):
         return None, [{"code": "OFFICIAL_REPLAY_STRIKE_INVALID"}]
 
-    # A replay over an incomplete fixing prefix must stop at the last fixing
-    # actually observed.  Padding every prefix to maturity used to manufacture
-    # a terminal path by carrying the latest spot forward, which could mature
-    # an otherwise live deal (or hide a later autocall) without official data.
-    maturity_reached = any(
-        float(event.t_years) >= float(deal.T) - 1e-9 or
-        event.event_date >= deal.maturity_date
-        for event in ordered
-    )
+    try:
+        maturity_date = date.fromisoformat(deal.maturity_date)
+    except (TypeError, ValueError):
+        return None, [{"code": "OFFICIAL_REPLAY_MATURITY_DATE_INVALID",
+                       "message": "La date contractuelle de maturité du deal est absente ou invalide."}]
+    maturity_day = maturity_date.isoformat()
+    # A late submission still belongs to the contractual observation day.
+    # A tenor or a subsequent market close cannot stand in for that event.
+    maturity_event = next((event for event in ordered if event.event_date == maturity_day
+                           and getattr(event, "parent_event_id", None) is None), None)
 
     # Un cours par date. Deux lignes à la même date — deux fenêtres qui se
     # chevauchent — doivent porter le même fixing : un sous-jacent n'a qu'une
@@ -289,11 +289,16 @@ def replay_official_fixings(deal, events: list) -> tuple[dict | None, list[dict]
         if not event.event_date:
             return None, [{"code": "OFFICIAL_REPLAY_EVENT_DATE_MISSING",
                            "event_id": event.id}]
+        if event.event_date > maturity_day:
+            return None, [{"code": "OFFICIAL_REPLAY_EVENT_AFTER_MATURITY",
+                           "event_id": event.id, "event_date": event.event_date,
+                           "expected_date": maturity_day,
+                           "message": "Une constatation ne peut pas être postérieure à la maturité contractuelle."}]
         spots = json.loads(event.spots_json or "{}")
         cours = {}
         for name, ticker in zip(names, tickers):
             value = float(spots.get(name, 0) or 0)
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 return None, [{
                     "code": "OFFICIAL_REPLAY_FIXING_INVALID",
                     "event_id": event.id,
@@ -317,14 +322,14 @@ def replay_official_fixings(deal, events: list) -> tuple[dict | None, list[dict]
 
     origine = date.fromisoformat(origin)
     horizon = horizon_contractuel(deal, compiled)
-    if maturity_reached:
-        # Le fixing de maturité est fourni : `AT MATURITY` se lit à l'horizon,
-        # sur ce dernier fixing, même si l'horizon tombe un jour après lui.
-        fin = (origine + timedelta(days=round(horizon * 365.25))).isoformat()
-        if fin > dates[-1]:
-            dates.append(fin)
-            for ticker in tickers:
-                prices[ticker].append(prices[ticker][-1])
+    if maturity_event is not None and origine + timedelta(days=round(horizon * 365.25)) != maturity_date:
+        return None, [{"code": "OFFICIAL_REPLAY_MATURITY_CALENDAR_MISMATCH",
+                       "event_id": maturity_event.id, "expected_date": maturity_day,
+                       "message": "Le calendrier résolu du payoff ne correspond pas à la maturité du deal."}]
+    if maturity_event is None and maturity_day in par_date:
+        return None, [{"code": "OFFICIAL_REPLAY_MATURITY_FIXING_MISSING",
+                       "expected_date": maturity_day,
+                       "message": "La constatation principale de maturité n’est pas fixée."}]
 
     replay = eval_script_on_history(
         compiled,
@@ -350,13 +355,15 @@ def replay_official_fixings(deal, events: list) -> tuple[dict | None, list[dict]
 
     realized_payout = round(sum(flow["cf"] for flow in replay["cash_flows"]), 8)
     non_strike = [event for event in ordered if event.t_years > 0]
+    terminal_time = None
     if replay["early_recall"]:
-        trigger = min(non_strike, key=lambda row: abs(row.t_years - replay["T_actual"]))
+        terminal_time, tolerance = replay["T_actual"], 1e-5
+        trigger = min(non_strike, key=lambda row: abs(row.t_years - terminal_time))
         point = next((point for point in compiled.echeancier.constatations
-                      if abs(point.t - replay["T_actual"]) < 1e-5), None)
+                      if abs(point.t - terminal_time) < tolerance), None)
         payment = point.jour_paiement if point and point.jour_paiement else date.fromisoformat(trigger.event_date)
         terminal_amount = sum(flow["cf"] for flow in replay["cash_flows"]
-                              if abs(flow["t"] - replay["T_actual"]) < 1e-5)
+                              if abs(flow["t"] - terminal_time) < tolerance)
         result = {
             "outcome": "callé",
             "outcome_basis": "SCRIPT_STOP",
@@ -367,7 +374,7 @@ def replay_official_fixings(deal, events: list) -> tuple[dict | None, list[dict]
             "settlement_amount": round(terminal_amount, 8),
             "realized_payout": realized_payout,
         }
-    elif not maturity_reached:
+    elif maturity_event is None:
         # Coupons paid by the supplied observations remain part of the replay,
         # but the lifecycle itself is not terminal until a contractual maturity
         # fixing has actually been supplied.
@@ -379,11 +386,12 @@ def replay_official_fixings(deal, events: list) -> tuple[dict | None, list[dict]
             "realized_payout": realized_payout,
         }
     else:
-        trigger = max(ordered, key=lambda row: row.t_years)
+        trigger = maturity_event
+        terminal_time, tolerance = horizon, 1e-6
         outcome, basis = semantic_maturity_outcome(compiled, replay)
         maturity_payout = sum(
             flow["cf"] for flow in replay["cash_flows"]
-            if abs(flow["t"] - horizon) < 1e-6)
+            if abs(flow["t"] - terminal_time) < tolerance)
         result = {
             "outcome": outcome,
             "outcome_basis": basis,
@@ -392,5 +400,10 @@ def replay_official_fixings(deal, events: list) -> tuple[dict | None, list[dict]
             "maturity_payout": round(maturity_payout, 8),
             "realized_payout": realized_payout,
         }
+    if terminal_time is not None:
+        result["coupon_cash_flows"] = [
+            {"payment_date": flow["payment_date"], "fraction": flow["cf"]}
+            for flow in replay["cash_flows"] if terminal_time - flow["t"] >= tolerance
+        ]
     result["input_kind"] = "VALIDATED_EVENT_FIXINGS"
     return result, []

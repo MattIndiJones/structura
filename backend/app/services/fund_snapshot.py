@@ -14,9 +14,10 @@ from ..db.fund_models import Fund, FundCashMovement, FundDealAllocation, FundEqu
 from ..db.models import Deal, DealEvent, Portfolio, position_sign
 from ..db.trading_models import TradingExecution
 from ..runtime import business_now, business_today
+from .fund_coupons import archived_coupon_payloads, coupon_applications, coupon_flows, terminal_coupon_payload
 from .fund_marks import FundMarks, dated, json_dict, number, utc
 from .fund_risk import RiskBook, barrier_details, json_dict_list
-from .fund_terminal import recover_terminal_settlements
+from .fund_terminal import recover_terminal_settlements, terminal_event_matches_contract
 
 
 _CASH_TOLERANCE = 0.000001
@@ -62,6 +63,8 @@ class _Snapshot:
         self.exceptions: list[dict] = []
         self.balances = defaultdict(float)
         self.obligations: list[dict] = []
+        self.coupon_suspense = defaultdict(float)
+        self.coupon_links = defaultdict(float)
         self.inflows: list[dict] = []
         self.risk = RiskBook()
         self.concentrations = defaultdict(lambda: {"nominal": 0.0, "market_value_partial": 0.0,
@@ -84,6 +87,8 @@ class _Snapshot:
 
     def cash(self, movement: FundCashMovement):
         self.balances[movement.portfolio_id, movement.currency] += movement.amount
+        if movement.kind == "COUPON":
+            self.coupon_suspense[movement.portfolio_id, movement.currency, movement.deal_id] += movement.amount
         if movement.kind in INVESTOR_FLOW_KINDS or (
                 self.portfolio_id is not None and movement.kind == "TRANSFER"):
             rate = self.marks.exchange(movement.currency) if movement.effective_date == self.as_of else None
@@ -140,7 +145,8 @@ class _Snapshot:
             self.issue("EXTERNAL_MARK_MISSING", f"Comparaison externe indisponible pour {pos['reference']}.",
                        portfolio_id, key)
 
-    def add_deal(self, allocation, deal, events, confirmed, executions, actor_id, refresh, terminal_settlement):
+    def add_deal(self, allocation, deal, events, confirmed, executions, actor_id, refresh,
+                 terminal_settlement, terminal_coupon_history):
         portfolio_id, key = allocation.portfolio_id, f"deal:{deal.id}"
         try:
             signed_nominal = position_sign(deal) * deal.nominal
@@ -166,16 +172,22 @@ class _Snapshot:
         self.obligation(portfolio_id, currency, principal - actual_principal, dated(deal.value_date),
                         "TRADE_SETTLEMENT", deal.reference, key)
 
-        terminal = next((event for event in events if event.status in TERMINAL_EVENT_STATUSES and
-                         dated(event.event_date) is not None and dated(event.event_date) <= self.as_of), None)
+        terminals = [event for event in events if event.status in TERMINAL_EVENT_STATUSES and
+                     dated(event.event_date) is not None and dated(event.event_date) <= self.as_of]
         observations = [event for event in events if event.parent_event_id is None and event.t_years > 0]
         next_rank, next_fixing = next(
             ((rank, event.event_date) for rank, event in enumerate(observations, 1)
              if dated(event.event_date) is not None and dated(event.event_date) > self.as_of),
             (None, None),
         )
-        if terminal is not None:
-            self._terminal(allocation, deal, signed_nominal, currency, key, confirmed, terminal_settlement)
+        if terminals:
+            if len(terminals) != 1 or not terminal_event_matches_contract(deal, terminals[0]):
+                self.issue("REDEMPTION_AMOUNT_MISSING",
+                           f"La constatation terminale contractuelle de {deal.reference} reste à confirmer.",
+                           portfolio_id, key, blocking=True)
+                return
+            self._terminal(allocation, deal, signed_nominal, currency, key, confirmed,
+                           terminal_settlement, terminal_coupon_history)
             return
 
         run, payload, error = self.marks.deal(deal, actor_id, refresh)
@@ -196,7 +208,8 @@ class _Snapshot:
                "allocation_id": allocation.id, "worst_of": worst_of, "barriers": barriers}
         clean_mark = number(payload.get("mtm"))
         raw_mark = clean_mark * signed_nominal if clean_mark is not None else None
-        adjustment = self._coupon_adjustment(allocation, deal, signed_nominal, currency, payload, confirmed)
+        flows = coupon_flows(payload, allocation.effective_date, signed_nominal)
+        adjustment, _ = self._coupon_adjustment(allocation, deal, currency, flows)
         if raw_mark is not None:
             raw_mark += adjustment
         evidence = {"run_id": run.id if run else None, "context_hash": run.context_hash if run else None,
@@ -209,44 +222,36 @@ class _Snapshot:
         self.risk.deal(pos, self.marks, run, deal, None if fx is None else signed_nominal * fx, self.fund.currency)
         self.concentrate(deal, pos, 0.0)
 
-    def _coupon_adjustment(self, allocation, deal, signed_nominal, currency, payload, confirmed):
+    def _coupon_adjustment(self, allocation, deal, currency, flows, *, terminal=False):
         # The deal MtM includes discounted future observed coupons but treats
         # due coupons as paid by date. Replace that assumption with evidence
         # from this fund's settled ledger; do not value a coupon twice.
         key = f"deal:{deal.id}"
-        receipts = confirmed.get((deal.id, "COUPON"), 0.0)
-        raw_flows = [
-            (flow, include) for values, include in ((payload.get("settled_cash_flows", []), False),
-                                                    (payload.get("unsettled_cash_flows", []), True))
-            for flow in values if isinstance(flow, dict)
-        ]
+        pocket = allocation.portfolio_id
         adjustment = 0.0
-        for flow, included in sorted(raw_flows, key=lambda row: row[0].get("payment_date", "")):
-            payment = dated(flow.get("payment_date"))
-            fraction = number(flow.get("cf"))
-            if payment is None or payment < allocation.effective_date or fraction is None or fraction == 0:
-                continue
-            signed = signed_nominal * fraction
-            if signed * receipts > 0:
-                applied = math.copysign(min(abs(receipts), abs(signed)), signed)
-                receipts -= applied
-            else:
+        remaining_amounts = []
+        for flow in flows:
+            included = flow.included_in_mark and not terminal
+            applied = self.coupon_links.pop((pocket, currency, deal.id, flow.due_date), 0.0)
+            if _different(applied) and (flow.amount * applied <= 0 or
+                    abs(applied) > abs(flow.amount) + _CASH_TOLERANCE or (included and flow.pv_in_mark is None)):
+                self.issue("COUPON_APPLICATION_MISMATCH",
+                           f"Affectation de coupon à contrôler pour {deal.reference} au {flow.due_date:%d/%m/%Y}.",
+                           pocket, key, blocking=True)
                 applied = 0.0
-            remaining = signed - applied
-            if included:
-                pv = number(flow.get("pv"))
-                if pv is not None:
-                    adjustment -= pv * signed_nominal * applied / signed
-            else:
+            self.coupon_suspense[pocket, currency, deal.id] -= applied
+            remaining = flow.amount - applied
+            remaining_amounts.append(remaining)
+            if included and flow.pv_in_mark is not None:
+                adjustment -= flow.pv_in_mark * applied / flow.amount
+            elif not included:
                 adjustment += remaining
-            self.obligation(allocation.portfolio_id, currency, remaining, payment,
-                            "COUPON", deal.reference, key, included_in_mtm=True)
-        if receipts and payload.get("partial_cash_history"):
-            self.issue("COUPON_HISTORY_INCOMPLETE", f"Historique des coupons incomplet pour {deal.reference}.",
-                       allocation.portfolio_id, key, blocking=True)
-        return adjustment
+            self.obligation(pocket, currency, remaining, flow.due_date, "COUPON",
+                            deal.reference, key, included_in_mtm=not terminal)
+        return adjustment, math.fsum(remaining_amounts)
 
-    def _terminal(self, allocation, deal, signed, currency, key, confirmed, terminal_settlement):
+    def _terminal(self, allocation, deal, signed, currency, key, confirmed,
+                  terminal_settlement, terminal_coupon_history):
         amount = terminal_settlement.fraction if terminal_settlement else number(deal.settlement_amount)
         portfolio_id = allocation.portfolio_id
         if amount is None:
@@ -257,12 +262,14 @@ class _Snapshot:
         due_date = (terminal_settlement.due_date if terminal_settlement else
                     dated(deal.settlement_date) or dated(deal.payment_date))
         self.obligation(portfolio_id, currency, balance, due_date, "REDEMPTION", deal.reference, key)
+        flows = coupon_flows(terminal_coupon_history, allocation.effective_date, signed)
+        _, past_coupons = self._coupon_adjustment(allocation, deal, currency, flows, terminal=True)
         lifetime = number(deal.realized_payout)
-        past_coupons = 0.0
         if lifetime is not None and (dated(deal.trade_date) or self.as_of) >= allocation.effective_date:
-            past_coupons = (lifetime - amount) * signed - confirmed.get((deal.id, "COUPON"), 0.0)
-            self.obligation(portfolio_id, currency, past_coupons, None, "COUPON", deal.reference, key)
-            if _different(past_coupons):
+            undated = (lifetime - amount) * signed - math.fsum(flow.amount for flow in flows)
+            if _different(undated):
+                past_coupons += undated
+                self.obligation(portfolio_id, currency, undated, None, "COUPON", deal.reference, key)
                 self.issue("COUPON_CASH_RECONCILIATION", f"Coupons historiques à rapprocher pour {deal.reference}.",
                            portfolio_id, key)
         if not (_different(balance) or _different(past_coupons)):
@@ -291,6 +298,17 @@ class _Snapshot:
         line.setdefault("status", "COMPLETE" if deal.counterparty_id is not None else "UNQUALIFIED")
 
     def result(self, scope, transfers):
+        for (portfolio_id, currency, deal_id, due_date), amount in sorted(self.coupon_links.items()):
+            if _different(amount):
+                self.issue("COUPON_EVIDENCE_MISSING",
+                           f"Échéance de coupon absente des preuves de valorisation au {due_date:%d/%m/%Y}.",
+                           portfolio_id, f"deal:{deal_id}", blocking=True)
+        for (portfolio_id, currency, deal_id), amount in self.coupon_suspense.items():
+            if _different(amount):
+                self.obligation(portfolio_id, currency, -amount, None, "COUPON_SUSPENSE",
+                                "Reçu de coupon à affecter", f"deal:{deal_id}")
+                self.issue("COUPON_UNAPPLIED", "Un reçu de coupon reste à affecter à une échéance.",
+                           portfolio_id, f"deal:{deal_id}")
         for transfer, moves in sorted(transfers.items()):
             if len(moves) != 2 or len({m.currency for m in moves}) != 1 or _different(sum(m.amount for m in moves)):
                 for portfolio_id in sorted({m.portfolio_id for m in moves}):
@@ -427,8 +445,11 @@ def build_fund_snapshot(session: Session, fund: Fund, actor_id: int, as_of: date
             snapshot.cash(movement)
             if movement.equity_trade_id is not None:
                 confirmed_equity[movement.equity_trade_id] += movement.amount
-            if movement.deal_id is not None:
+            if movement.deal_id is not None and movement.kind != "COUPON":
                 confirmed_deal[movement.deal_id, movement.kind] += movement.amount
+    for application, receipt in coupon_applications(session, fund.id, as_of, pocket_ids):
+        snapshot.coupon_links[receipt.portfolio_id, receipt.currency, receipt.deal_id, application.due_date] += (
+            application.amount)
     trades = session.exec(select(FundEquityTrade).where(
         FundEquityTrade.fund_id == fund.id, FundEquityTrade.portfolio_id.in_(pocket_ids),
         FundEquityTrade.trade_date <= as_of,
@@ -438,13 +459,24 @@ def build_fund_snapshot(session: Session, fund: Fund, actor_id: int, as_of: date
     executions = defaultdict(list)
     event_rows = session.exec(select(DealEvent).where(DealEvent.deal_id.in_(deal_ids))
                               .order_by(DealEvent.event_date, DealEvent.id)).all()
-    terminal_settlements = recover_terminal_settlements(session, (deal for _, deal in pairs), event_rows)
+    terminal_settlements = recover_terminal_settlements(
+        session, (deal for _, deal in pairs), event_rows, include_projected=True)
+    terminal_ids = {row.deal_id for row in event_rows if row.status in TERMINAL_EVENT_STATUSES
+                    and dated(row.event_date) is not None and dated(row.event_date) <= as_of}
+    terminal_history = archived_coupon_payloads(session, [
+        deal for _, deal in pairs if deal.id in terminal_ids and
+        (deal.id not in terminal_settlements or terminal_settlements[deal.id].coupon_cash_flows is None)
+    ], as_of)
     for event in event_rows:
         events[event.deal_id].append(event)
     for execution in session.exec(select(TradingExecution).where(TradingExecution.deal_id.in_(deal_ids))
                                   .order_by(TradingExecution.id)):
         executions[execution.deal_id].append(execution)
     for allocation, deal in pairs:
+        terminal_settlement = terminal_settlements.get(deal.id)
+        history = terminal_history.get(deal.id, {})
+        if terminal_settlement is not None and terminal_settlement.coupon_cash_flows is not None:
+            history = terminal_coupon_payload(terminal_settlement.coupon_cash_flows)
         snapshot.add_deal(allocation, deal, events[deal.id], confirmed_deal, executions[deal.id],
-                          actor_id, load_market, terminal_settlements.get(deal.id))
+                          actor_id, load_market, terminal_settlement, history)
     return snapshot.result(scope, transfers)

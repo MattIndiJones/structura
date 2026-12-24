@@ -17,6 +17,7 @@ from backend.app.db.models import Deal, DealEvent, Entity, LifecycleProposal, Of
 from backend.app.services import fund_calculations, fund_marks
 from backend.app.services.fund_calculations import publish_fund_run, run_fund_process
 from backend.app.services.fund_marks import json_dict
+from backend.app.services.fund_terminal import recover_terminal_settlements
 
 
 DAY = date(2026, 2, 24)
@@ -200,16 +201,21 @@ def test_recalled_unpaid_note_leaves_risk_and_retains_issuer_receivable(book):
     assert paid["totals"]["nav"] == pytest.approx(2150.0)
 
 
-@pytest.mark.parametrize("outcome,fraction,qualified", [
-    ("callé", 1.10, True), ("final", 0.70, True), ("ki", 0.0, True), ("final", 0.70, False),
+@pytest.mark.parametrize("outcome,fraction,valid_hash,valid_date,projected", [
+    ("callé", 1.10, True, True, False), ("final", 0.70, True, True, False), ("ki", 0.0, True, True, False),
+    ("final", 0.70, False, True, False), ("final", 0.70, True, False, False),
+    ("final", 0.70, True, False, True), ("final", 0.70, False, True, True),
 ])
-def test_legacy_terminal_settlement_uses_only_the_applied_official_payoff(book, outcome, fraction, qualified):
+def test_legacy_terminal_settlement_uses_only_the_applied_official_payoff(
+        book, outcome, fraction, valid_hash, valid_date, projected):
     session, fund, stock, _, actor_id = book
+    maturity = date(2026, 12, 30) if outcome == "callé" else NEXT if valid_date else DAY
     deal = Deal(reference="TERMINAL-LEGACY", user_id=actor_id, entity_id=fund.entity_id,
                 status="callé" if outcome == "callé" else "échu", resolution_outcome=outcome,
                 sens="vente", nominal=1000, devise="EUR", price_traded=100, trade_date=DAY.isoformat(),
-                value_date=DAY.isoformat(), payment_date=(date(2026, 12, 31) if outcome == "callé" else NEXT).isoformat(),
-                realized_payout=fraction + 0.05)
+                value_date=DAY.isoformat(), maturity_date=maturity.isoformat(),
+                payment_date=(date(2026, 12, 31) if outcome == "callé" else NEXT).isoformat(),
+                realized_payout=fraction + 0.05, settlement_amount=fraction if projected else None)
     session.add(deal)
     session.flush()
     session.add(FundDealAllocation(fund_id=fund.id, portfolio_id=stock.id, deal_id=deal.id,
@@ -243,7 +249,7 @@ def test_legacy_terminal_settlement_uses_only_the_applied_official_payoff(book, 
     proposal = LifecycleProposal(deal_id=deal.id, event_id=event.id, dedup_key="terminal-legacy",
                                  status="APPLIED", proposed_outcome=outcome, applied_at=applied_at,
                                  official_result_json=json.dumps(result),
-                                 official_input_hash=digest if qualified else "divergent")
+                                 official_input_hash=digest if valid_hash else "divergent")
     session.add(proposal)
     session.commit()
 
@@ -252,13 +258,26 @@ def test_legacy_terminal_settlement_uses_only_the_applied_official_payoff(book, 
     payment = SettlementEntry(portfolio_id=stock.id, deal_id=deal.id, kind="REDEMPTION", currency="EUR",
                               amount=max(1000 * fraction, 1), value_date=late, reference="Règlement de recette",
                               request_key="terminal-legacy-payment")
-    if not qualified:
+    if not valid_date or (not valid_hash and not projected):
         rejected = json_dict(_process(book, late).result_json)
         assert any(issue["code"] == "REDEMPTION_AMOUNT_MISSING" and issue["blocking"]
                    for issue in rejected["exceptions"])
-        with pytest.raises(HTTPException, match="reste indéterminé"):
+        assert not any(row["kind"] == "REDEMPTION" for cash in rejected["cash"] for row in cash["obligations"])
+        with pytest.raises(HTTPException) as rejection:
             post_settlement(fund.id, payment, actor, session)
+        assert rejection.value.status_code == 422
+        assert session.get(Deal, deal.id).settlement_amount == (fraction if projected else None)
         return
+
+    with_amount = deal.model_copy(update={"settlement_amount": fraction})
+    assert recover_terminal_settlements(session, [with_amount]) == {}
+    official = recover_terminal_settlements(session, [with_amount], include_projected=True)
+    if valid_hash:
+        assert official[deal.id].coupon_cash_flows is None
+    else:
+        assert official == {}
+    inconsistent = with_amount.model_copy(update={"settlement_amount": fraction + 0.1})
+    assert recover_terminal_settlements(session, [inconsistent], include_projected=True) == {}
 
     previous = _process(book, NEXT)
     _publish(book, previous)
@@ -266,9 +285,10 @@ def test_legacy_terminal_settlement_uses_only_the_applied_official_payoff(book, 
     before = json_dict(outstanding.result_json)
     projection = json_dict(outstanding.context_json)["deals"][0]
     assert projection["settlement_amount"] == fraction
-    assert projection["settlement_date"] == NEXT.isoformat()
-    assert projection["settlement_evidence"] == {"proposal_id": proposal.id, "event_id": event.id,
-                                                 "official_input_hash": digest}
+    if valid_hash:
+        assert projection["settlement_date"] == NEXT.isoformat()
+        assert projection["settlement_evidence"] == {"proposal_id": proposal.id, "event_id": event.id,
+                                                     "official_input_hash": digest}
     assert not any(issue["blocking"] for issue in before["exceptions"])
     redemptions = [row for cash in before["cash"] for row in cash["obligations"] if row["kind"] == "REDEMPTION"]
     if fraction == 0:
@@ -285,4 +305,4 @@ def test_legacy_terminal_settlement_uses_only_the_applied_official_payoff(book, 
     assert paid["totals"]["pending_cash"] == pytest.approx(50)
     assert paid["totals"]["nav"] == pytest.approx(before["totals"]["nav"])
     assert paid["totals"]["pnl"] == pytest.approx(0)
-    assert session.get(Deal, deal.id).settlement_amount is None
+    assert session.get(Deal, deal.id).settlement_amount == (fraction if projected else None)

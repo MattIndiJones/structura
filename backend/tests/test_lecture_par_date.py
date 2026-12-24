@@ -248,6 +248,51 @@ def test_le_remboursement_d_une_maturite_calendaire_se_retrouve():
     assert resultat["realized_payout"] == pytest.approx(0.5)
 
 
+def test_un_tenor_atteint_avant_la_date_de_maturite_ne_declenche_pas_de_remboursement():
+    deal = _deal("AT MATURITY\n  PAY WOF", {}, T=0.5)
+    previous = _evenement(2, date(2027, 9, 13), 70.0)
+    result, failures = replay_official_fixings(deal, [_evenement(1, STRIKE, 100.0), previous])
+    assert failures == []
+    assert result["outcome"] == "en_cours"
+    assert "maturity_payout" not in result
+    assert result["realized_payout"] == 0
+
+
+def test_une_constatation_apres_maturite_ne_fait_pas_office_de_fixing_final():
+    deal = _deal("AT MATURITY\n  PAY WOF", {})
+    late = _evenement(2, date(2027, 9, 15), 60.0)
+    result, failures = replay_official_fixings(deal, [_evenement(1, STRIKE, 100.0), late])
+    assert result is None
+    assert failures[0]["code"] == "OFFICIAL_REPLAY_EVENT_AFTER_MATURITY"
+    assert failures[0]["expected_date"] == deal.maturity_date
+
+
+def test_un_releve_ne_remplace_pas_la_constatation_principale_de_maturite():
+    deal = _deal("AT MATURITY\n  PAY WOF", {})
+    child = _evenement(2, date(2027, 9, 14), 60.0, parent=3)
+    result, failures = replay_official_fixings(deal, [_evenement(1, STRIKE, 100.0), child])
+    assert result is None
+    assert failures[0]["code"] == "OFFICIAL_REPLAY_MATURITY_FIXING_MISSING"
+
+
+def test_le_fixing_de_maturite_saisi_en_retard_garde_son_cours_et_les_coupons_dates():
+    deal = _deal("CONSTAT CPN\nAT CPN:\n  PAY 0.05\nAT MATURITY\n  PAY WOF",
+                 {"CPN": {"date": "2026-12-15", "settlement_lag": 2}}, T=0.5)
+    deal.payment_date = "2027-09-16"
+    maturity = _evenement(3, date(2027, 9, 14), 60.0)
+    maturity.fixing_entered_at = deal.payment_date
+    result, failures = replay_official_fixings(deal, [
+        _evenement(1, STRIKE, 100.0), _evenement(2, date(2026, 12, 15), 100.0), maturity,
+    ])
+    assert failures == []
+    assert result["outcome"] == "final"
+    assert result["event_id"] == maturity.id
+    assert result["event_date"] == deal.maturity_date
+    assert result["maturity_payout"] == pytest.approx(0.6)
+    assert result["realized_payout"] == pytest.approx(0.65)
+    assert result["coupon_cash_flows"] == [{"payment_date": "2026-12-17", "fraction": 0.05}]
+
+
 # ── Surveillance sur historique Yahoo ─────────────────────────────────
 
 def test_la_surveillance_decide_le_rappel_sur_les_cours_de_ses_dates():
