@@ -256,7 +256,10 @@ def test_effective_valuation_source_is_archived_independently_of_request(source)
     SQLModel.metadata.create_all(db)
     with Session(db) as session:
         deal,_=_add_deal(session,'AT MATURITY:\n  PAY 1','C18-SOURCE')
+        # This archive witness uses the legacy payload shape without a residual
+        # script. Contractual-clock replay has separate dated coverage.
         c=context().to_dict()
+        c.pop('contractual_payoff_time')
         ctx=dict(valuation_context=c,product_terms=dict(script='AT MATURITY:\n  PAY 1',
             value_date='2026-01-01',strike_date='2026-01-01',settlement_ccy='EUR'),
             T_elapsed=0,state={'index':0},norm_spots=[1.],corr=[[1]],
