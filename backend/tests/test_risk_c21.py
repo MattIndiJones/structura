@@ -247,8 +247,12 @@ def test_c04_amendment_rechecks_short_claim_cva_without_mutating_terms(scope_cli
 
 def test_var_http_production_uat_and_c01_visibility_are_preserved(scope_client, monkeypatch):
     from types import SimpleNamespace
+    from unittest.mock import Mock
+
     client, _, _, deals, _ = scope_client
     client.app.include_router(var.router)
+    wake_worker = Mock()
+    client.app.state.var_worker = SimpleNamespace(wake=wake_worker)
     recorded = []
     def enqueue(*args, **kwargs):
         recorded.append(kwargs['params'])
@@ -267,3 +271,4 @@ def test_var_http_production_uat_and_c01_visibility_are_preserved(scope_client, 
     assert {d['deal_id'] for d in recorded[-1]['requested_deals']} == {deals[1].id, deals[2].id}
     assert recorded[-1]['is_test']
     assert deals[3].id not in {d['deal_id'] for p in recorded for d in p['requested_deals']}
+    assert wake_worker.call_count == 2
