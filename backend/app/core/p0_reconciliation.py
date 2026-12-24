@@ -15,8 +15,13 @@ def pricing_provenance(context, script, result, cashflows=()):
     times = (result.get('time_axis') or {}).get('grid_times')
     if not times:
         return None
-    events = [{field.name: getattr(event, field.name) for field in fields(event) if field.name != 'fn'}
-              for event in script.events]
+    events = []
+    for event in script.events:
+        row = {field.name: getattr(event, field.name) for field in fields(event)
+               if field.name not in {"fn", "contract_times"}}
+        if event.contract_times and event.reads_payoff_time and context.contractual_payoff_time:
+            row["contract_times"] = event.contract_times
+        events.append(row)
     contract = dict(source=context.script_text, events=events, strike_dates=script.strike_fix_dates,
                     strike_reduction=script.strike_fix_reduction,
                     realized_windows=script.releves_realises, maturity=context.T,

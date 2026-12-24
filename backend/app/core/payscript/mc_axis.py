@@ -49,7 +49,7 @@ def _event_schedule(events, steps, dt, *, horizon=None, maturity_payment_t=None,
     compiled/frozen contract is never mutated. Dated blocks precede MATURITY.
     """
     occurrences, maturity = [], []
-    fields = ("payment_dates", "window_dates", "ranks", "releves_passes")
+    fields = ("payment_dates", "window_dates", "ranks", "releves_passes", "contract_times")
     for source_order, event in enumerate(events):
         if event.type == "AT_MATURITY":
             maturity.append(event)

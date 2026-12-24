@@ -1,6 +1,6 @@
 # Feuille de route du Mark-to-Future
 
-**Statut du chantier** · Développements MtF temporairement suspendus après la phase 4 pour poursuivre les autres fonctionnalités de Structura et préparer la présentation de mardi. Ce document constitue le point de reprise. L’audit du 20 décembre 2026 et sa preuve de concept documentent les travaux futurs. Les phases 4.1 à 9 restent à traiter selon leur périmètre et leur qualification.
+**Statut du chantier** · La phase 4 est livrée et le lot 1 traite ses trois défauts P0. L’audit du 20 décembre 2026 et sa preuve de concept documentent les phases 4.1 à 9 et leurs critères de qualification.
 
 ## 1. État actuel du moteur
 
@@ -57,25 +57,28 @@ Athena mono-actif à 5 ans, fixing et spot 100, volatilité 20 %, taux 2,50 %, d
 
 La référence de phase 4 a fait passer **1 014 tests backend**, dont 45 nouveaux contrôles, puis rejoué ces 45 tests après copie vers Structura. **220 tests React**, TypeScript et les builds de production React et Vue passent. Chrome a vérifié le repricing analytique automatique et le GBM exact forcé, l’éventail, la vue Valeur & P&L et le détail sur une instance isolée. Les modèles de repli Dupire, Heston standard, SABR et LSV ont reproduit les empreintes financières de leurs cas de contrôle. Les temps des modèles de repli sont des mesures ponctuelles.
 
-## 2. Anomalies résiduelles et priorités P0
+## 2. Correctifs P0 du lot 1
 
 ### MTF-P0-01 · Instabilité du Heston QE aux faibles valeurs de vol de vol
 
 - **Reproduction et preuve** · Dans les sorties `fallbacks-original-baseline.json` et `fallbacks-final-candidate.json`, cas `heston_near_zero_vol_of_vol`. Call ATM de 0,55 an, taux 2,5 %, dividende 1 %, `v0 = theta = 0.0625` (volatilité de 25 %), `kappa = 2`, `rho_h = -0.4`, `xi = 1e-8` et graine 42. Le prix observé sur les deux versions atteint environ `4,42 × 10²³ %`, contre environ **7,7311 %** pour l’oracle à variance déterministe du cas. Le cas standard de contrôle utilise `xi = 0.15`.
 - **Cause et impact** · Dans `diffusion.py`, le plancher du ratio de dispersion `psi` du QE introduit une dispersion numérique dans la variance. La reconstruction du terme corrélé du log-spot amplifie cette erreur par `rho_h / xi`. L’explosion des prix perturbe les distributions et les sensibilités dans cette zone.
-- **Acceptation future** · Vérifier, dans le pricer et le MtF, la convergence continue vers la limite de variance déterministe, y compris si `v0 != theta`. Comparer prix, forward et variance du log-spot à un oracle, sur une grille de `xi` incluant le cas pathologique, avec corrélations positives, nulles et négatives. Garder la contribution brownienne du spot dans la limite. Rejouer les cas Heston ordinaires appariés et les consommateurs de la diffusion touchée.
+- **Correction** · Le tirage QE reste stable quand sa dispersion conditionnelle tend vers zéro. Le pas spot utilise la variance intégrée conditionnelle en régime quasi déterministe et conserve les deux composantes browniennes. Dans la transition, une compensation par le moment conditionnel QE maîtrise le drift du forward. La compensation s’applique aussi lorsque l’estimation de l’erreur de drift liée au pas et à la vitesse de retour à la moyenne dépasse son seuil. Le calcul historique est conservé hors des zones activées.
+- **Recette** · Le call témoin à `xi = 10⁻⁸` revient à **7,7076 %** avec un intervalle **[7,6474 %, 7,7678 %]** qui contient l’oracle **7,7311 %**. Les tests comparent la limite de variance déterministe, les Greeks, le prix et le détail MtF, avec `v0 != theta` et plusieurs corrélations. Des témoins de transition à 52 et 104 pas/an, avec corrélation jusqu’à ±0,98 et retour à la moyenne jusqu’à 40, contrôlent le forward. [Tests Heston](../../backend/tests/test_heston_near_deterministic.py)
 
 ### MTF-P0-02 · Sous-estimation de la mémoire du P₀ Legacy
 
 - **Reproduction et preuve** · Athena Legacy dans `legacy-standard-q.json`, 1 000 × 256, 20 dates, 100 000 chemins indépendants P₀, mesure du processus sur les graines de référence. **537,6 Mio estimés** pour environ **2,7 Gio de RSS** observés. Le profil cible 10 000 × 1 000 avait séparément été refusé sur la charge.
 - **Cause et impact** · Le pic réel de la référence sur grille complète dépasse l’estimateur d’admission. Les plafonds serveur de 2 Gio estimés et d’un milliard d’unités de travail constituent des gardes d’admission. L’attribution précise du pic entre tenseurs de diffusion, antithétiques, évaluation, réduction et transport reste à profiler. Des jobs admis peuvent consommer plus de mémoire que prévu et affecter les autres calculs ou s’interrompre.
-- **Acceptation future** · Isoler l’allocation de P₀ et le RSS individuel et cumulé, à froid et à chaud, avec et sans antithétiques, puis sur plusieurs tailles de grilles, de paniers et de files. Dimensionner le pic simultané ou borner les lots P₀. Vérifier l’admission et le refus autour du plafond, la stabilité de la référence aux tailles de lots, l’absence de baisse implicite du nombre de chemins et la compatibilité des reçus et prix Legacy.
+- **Correction** · Le P₀ réutilise les trajectoires et évalue le payoff par tranches. La graine, les paires antithétiques, l’ordre des trajectoires et les réductions restent identiques. L’admission API et la garde du worker dimensionnent les allocations denses et la matrice de travail par tranche. La comparaison A/B réserve le budget des deux calculs.
+- **Recette** · Sur Athena à 1 000 × 256 et 20 dates, avec 100 000 paires P₀ et la graine 42, le pic RSS mesuré passe de **2 780,47 à 1 193,36 Mio**. L’estimation du P₀ corrigée est **1 391,4 Mio**. P₀ **95,1542 %**, intervalle de confiance et résultats du fan identiques. La mesure porte sur un job isolé. Le RSS cumulé en concurrence réelle et les grilles multi-modèles restent à mesurer.
 
 ### MTF-P0-03 · Origine de la variable temporelle PayScript `T`
 
 - **Reproduction et preuve** · `backend/tests/test_exact_event_gbm_phase4.py::test_contract_time_reads_are_excluded_till_clock_semantics_are_reconciled`. `AT MATURITY` puis `PAY T` pour une échéance d’un an, avec taux et volatilité nuls et une marque à 0,25 an. Le payoff complet lit un an et le MtF Legacy publie 75 % à la première marque. Le moteur événementiel exclut cette lecture.
 - **Cause et impact** · Le rebasage de l’échéancier résiduel fait lire à l’évaluateur un temps de 0,75 an. Un payoff dont le montant dépend de l’horloge peut changer en cours de vie. Le sens métier de `T` doit être établi avant correction.
-- **Acceptation future** · Spécifier les horloges contrat, valeur et calcul résiduel. Définir le traitement des scripts sauvegardés et des reçus puis tester les échéances, constats intermédiaires, fixings futurs, appels d’état réalisé, paiements et le rejeu du détail. Le cas déterministe doit réconcilier P₀, éventail, mark natif compatible et détail sur la convention retenue. Rouvrir l’éligibilité événementielle uniquement après preuve de parité.
+- **Correction** · Le temps lu par PayScript reste celui du constat sur l’axe du strike, y compris après plusieurs rebasages. L’actualisation utilise la date de paiement sur l’axe de valorisation. Les anciens contextes sans marqueur conservent leur convention de rejeu. Les éventails et reçus portant un payoff qui lit `T` identifient la convention corrigée. Le moteur événementiel continue de passer la main à Legacy pour ce payoff.
+- **Recette** · Pour le flux `PAY T` d’un an, avec un taux nul, le P₀ et le mark à 0,25 an valent **100 %**. Au taux de 3 %, le même flux vaut **97,775124 %** à 0,25 an, valeur identique dans la file et le détail à la précision affichée. Les tests couvrent les constats intermédiaires, le règlement différé et le rejeu de la convention archivée.
 
 ### Autres observations documentées
 

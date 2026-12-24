@@ -64,6 +64,8 @@ def replay_context(deal: Deal, ctx: dict, mtm_payload: dict) -> dict:
         return {"settlement_claim": True, **deepcopy(ctx["claim_inputs"])}
     valuation_context = deepcopy(ctx["valuation_context"])
     product_terms = ctx["product_terms"]
+    contractual_maturity_t = next((event.contract_times[0] for event in ctx["residual_script"].events
+                                   if event.type == "AT_MATURITY" and event.contract_times), None)
     from .product.calendar import freeze_calendar
     return {
         "script_text": product_terms["script"],
@@ -73,6 +75,7 @@ def replay_context(deal: Deal, ctx: dict, mtm_payload: dict) -> dict:
         "strike_date": product_terms["strike_date"],
         "settlement_ccy": product_terms["settlement_ccy"],
         "T_elapsed": ctx["T_elapsed"],
+        "contractual_maturity_t": contractual_maturity_t,
         "passe_jusqu_a": ctx.get("passe_jusqu_a"),
         "state": deepcopy(ctx["state"]),
         "norm_spots": list(ctx["norm_spots"]),

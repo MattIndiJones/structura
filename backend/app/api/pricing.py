@@ -470,6 +470,10 @@ def _mtf_context_fingerprint(script,valuation,dates,flows,req,*,reference_price=
         payment=valuation.maturity_payment_t,dates=dates,flows=flows,
         n_outer=req.n_outer,n_inner=req.n_inner,seed=req.seed,steps_per_year=req.steps_per_year)
     payload.update(_mtf_fixing_context(req))
+    timed_events = [(index, event.contract_times) for index, event in enumerate(script.events)
+                    if event.reads_payoff_time]
+    if timed_events:
+        payload['payoff_clock'] = dict(version='contractual_strike_v1', timed_events=timed_events)
     if valuation.local_vol_anchor is not None:
         payload['local_vol_anchor'] = valuation.local_vol_anchor
     if valuation.yield_curve:
@@ -618,7 +622,8 @@ def _pricer_mtf_job(req, resolved):
     from ..core.compute.pricers.mtf import freeze_mtf_script
     from ..core.payscript.mc_axis import aligned_pricing_knots
     from ..core.payscript.mtf_execution import (
-        SCENARIO_INNER_RNG, WORKER_RESIDENT_ALLOWANCE_BYTES, estimate_scenario_fan, mtf_result_bytes,
+        SCENARIO_INNER_RNG, WORKER_RESIDENT_ALLOWANCE_BYTES, estimate_legacy_reference,
+        estimate_scenario_fan, mtf_result_bytes,
     )
     from ..core.payscript.mtf_modes import LEGACY, estimate_event_fan
     from ..core.payscript.time_grid import durations
@@ -664,8 +669,8 @@ def _pricer_mtf_job(req, resolved):
             fan = estimate_scenario_fan(script, valuation.T, valuation.underlyings, valuation.model,
                                         durations(grid_dt, steps), dates, req.n_outer, req.n_inner,
                                         initial_flow_count=len(flows))
-        reference = estimate_mc(operation='mark_to_future_reference', paths=req.reference_paths,
-                                antithetic=req.antithetic, **common)
+        reference_dates = () if req.grid_mode == 'independent_projection_grid' else (*dates, *knots)
+        reference, _ = estimate_legacy_reference(script, valuation, reference_dates)
         budget = fan.to_dict()
         budget['work_units'] = fan.work_units + reference.work_units
         if req.model == 'lsv':
@@ -675,11 +680,14 @@ def _pricer_mtf_job(req, resolved):
                 # The ordinary reference can require a second, separately qualified leverage.
                 qualification_work *= 2
             budget['work_units'] += qualification_work
+        reference_peak = reference.estimated_peak_bytes
         if req.grid_mode == 'aligned_pricing_grid' and req.pricer_receipt is not None:
             budget['work_units'] += reference.work_units
+            # The aligned control can reprice while the full fan is retained.
+            reference_peak += mtf_result_bytes(req.n_outer, len(dates), common['expanded_dates'] + len(flows))
         peak_bytes = fan.estimated_peak_bytes if req.inner_rng == SCENARIO_INNER_RNG else (
             fan.estimated_peak_bytes + outer.estimated_peak_bytes)
-        budget['estimated_peak_bytes'] = max(reference.estimated_peak_bytes, peak_bytes)
+        budget['estimated_peak_bytes'] = max(reference_peak, peak_bytes)
         if req.model == 'lsv':
             from ..core.payscript.lsv_leverage import CONTROL_PATHS
             budget['estimated_peak_bytes'] = max(budget['estimated_peak_bytes'], 1536 * CONTROL_PATHS)

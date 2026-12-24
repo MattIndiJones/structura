@@ -20,6 +20,7 @@ from .fx_overlay import asset_carry_rate, heston_effective_theta, heston_varianc
 # rejected outright rather than silently used (see cholesky).
 CORR_REPAIR_TOL = 0.02
 PSI_C = 1.5   # Heston QE switching threshold
+_QE_SMALL_PSI = 1e-12
 
 
 # ── Cholesky decomposition ──────────────────────────────────────────
@@ -176,6 +177,11 @@ def _heston_qe_scalar(Vi: float, kappa: float, theta: float, xi: float,
     s2 = Vi * xi2 * ek / kappa * (1 - ek) + theta * xi2 / (2 * kappa) * (1 - ek) ** 2
     s2 = max(s2, 0.0)
     psi = s2 / (m_v * m_v) if m_v > 1e-10 else 2.0
+    if psi < _QE_SMALL_PSI:
+        # Equivalent to a*(sqrt(b2) + z)^2, without b2 diverging as psi -> 0.
+        half_psi = psi / 2
+        a = m_v * half_psi / (1 + math.sqrt(1 - half_psi))
+        return (math.sqrt(m_v - a) + math.sqrt(a) * zv) ** 2
     if psi <= PSI_C:
         inv = 2.0 / psi
         b2 = inv - 1 + math.sqrt(max(0.0, inv * (inv - 1)))
@@ -188,6 +194,16 @@ def _heston_qe_scalar(Vi: float, kappa: float, theta: float, xi: float,
         if U <= p_exp:
             return 0.0
         return max(0.0, math.log(max(1e-14, (1 - p_exp) / max(1e-14, 1 - U))) / beta)
+
+
+def _heston_qe_moments(V, kappa, theta, xi, dt):
+    ek = math.exp(-kappa * dt)
+    xi2 = xi * xi
+    mean = theta + (V - theta) * ek
+    variance = V * xi2 * ek / kappa * (1 - ek) + theta * xi2 / (2 * kappa) * (1 - ek) ** 2
+    mean_safe = np.where(mean > 1e-10, mean, 1.0)
+    ratio = np.where(mean > 1e-10, np.maximum(variance, 0.0) / (mean_safe * mean_safe), 2.0)
+    return mean, mean_safe, ratio
 
 
 def _heston_qe_vectorized(V: np.ndarray, kappa: float, theta: float, xi: float,
@@ -208,19 +224,19 @@ def _heston_qe_vectorized(V: np.ndarray, kappa: float, theta: float, xi: float,
     unselected branch can harmlessly divide by ~0 for some paths (RuntimeWarning,
     not a bug: that value is never used), hence the errstate suppression."""
     with np.errstate(divide='ignore', invalid='ignore'):
-        ek = math.exp(-kappa * dt)
-        xi2 = xi * xi
-        m_v = theta + (V - theta) * ek
-        s2 = V * xi2 * ek / kappa * (1 - ek) + theta * xi2 / (2 * kappa) * (1 - ek) ** 2
-        s2 = np.maximum(s2, 0.0)
-        m_v_safe = np.where(m_v > 1e-10, m_v, 1.0)
-        psi = np.where(m_v > 1e-10, s2 / (m_v_safe * m_v_safe), 2.0)
+        m_v, m_v_safe, psi = _heston_qe_moments(V, kappa, theta, xi, dt)
 
         # Quadratic branch (psi <= PSI_C)
-        inv = 2.0 / np.maximum(psi, 1e-12)
+        inv = 2.0 / np.maximum(psi, _QE_SMALL_PSI)
         b2 = inv - 1 + np.sqrt(np.maximum(0.0, inv * (inv - 1)))
         a = m_v / (1 + b2)
         quad = np.maximum(0.0, a * (np.sqrt(b2) + Zv) ** 2)
+        small = psi < _QE_SMALL_PSI
+        if np.any(small):
+            half_psi = psi[small] / 2
+            mean = m_v[small]
+            scale = mean * half_psi / (1 + np.sqrt(1 - half_psi))
+            quad[small] = (np.sqrt(mean - scale) + np.sqrt(scale) * Zv[small]) ** 2
 
         # Exponential branch (psi > PSI_C)
         U = 0.5 * erfc(-Zv / math.sqrt(2))
@@ -236,6 +252,40 @@ def _heston_qe_vectorized(V: np.ndarray, kappa: float, theta: float, xi: float,
 
 
 # ── Simulation engines ──────────────────────────────────────────────
+
+def _smooth_weight(value: float, low: float, high: float) -> float:
+    weight = min(1.0, max(0.0, (value - low) / (high - low)))
+    return weight * weight * (3 - 2 * weight)
+
+
+def _heston_relative_vol_of_vol(underlying) -> float:
+    """CIR stationary relative volatility, using the lower variance as scale."""
+    kappa = underlying.get("kappa", 2.0)
+    variance = min(underlying.get("v0", 0.04), underlying.get("theta", 0.04))
+    return underlying.get("xi", 0.35) / (math.sqrt(2 * kappa) * math.sqrt(variance))
+
+
+def _heston_qe_log_moment(mean, psi, beta, tilt):
+    """Log moment of the QE terminal variance centered on its conditional mean.
+
+    The quadratic branch is a scaled noncentral chi-square. The exponential
+    branch is a mixture with a point mass at zero. Center first to avoid
+    subtracting two large O(1/xi) terms in the spot correction.
+    """
+    quadratic = psi <= PSI_C
+    half_ratio = np.minimum(psi, PSI_C) / 2
+    scale = mean * half_ratio / (1 + np.sqrt(1 - half_ratio))
+    factor = 1 - 2 * tilt * scale
+    if np.any(np.where(quadratic, factor <= 0, beta <= tilt)):
+        raise ValueError("Le moment du spot Heston n'est pas fini sur ce pas. "
+                         "Affinez la grille ou vérifiez les paramètres de variance.")
+    factor = np.where(quadratic, factor, 1.)
+    quadratic_log = (-tilt * scale - .5 * np.log1p(np.where(quadratic, -2 * tilt * scale, 0.))
+                     + 2 * (tilt * scale) * (tilt * (mean - scale)) / factor)
+    tilted_ratio = np.where(quadratic, 0., tilt / np.where(quadratic, 1., beta - tilt))
+    exponential_log = np.log1p(2. / (psi + 1.) * tilted_ratio) - tilt * mean
+    return np.where(quadratic, quadratic_log, exponential_log)
+
 
 def _seed_spot(spot_mult) -> np.ndarray:
     """Build the t=0 spot slice from spot_mult.
@@ -328,16 +378,18 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
     _simulate_lv/_simulate_lsv), using _heston_qe_vectorized for the QE draw
     instead of a per-path Python loop calling _heston_qe_scalar N times.
 
-    Formulas are UNCHANGED from the original per-path implementation — this
-    is a vectorization of the same math, not a new model. In particular the
-    martingale-preserving construction is preserved verbatim: V_bar (not
-    V_next) feeds the drift/vol, and the Andersen correlation correction term
+    In the usual regime, V_bar (not V_next) feeds the drift/vol, and the
+    Andersen correlation correction term
     `corr_term = rho/xi * (V_next - V_old - kappa*(theta-V_bar)*dt)` supplies
-    the rho*dW_V leg of the spot's diffusion so that, combined with the
-    independent rhop*sv*dZ_perp leg, E[exp(...)] integrates to the correct
-    V_bar*dt total variance (see the original per-path code, preserved in
-    git history, for the full derivation). Regression-tested against a literal
-    per-path reference loop in test_heston_vectorized_matches_reference_loop.
+    the rho*dW_V leg of the spot's diffusion. It is regression-tested
+    against a literal path loop.
+
+    Near xi=0 the division amplifies roundoff and the discrepancy between
+    the exact CIR conditional mean and the trapezoidal variance drift.
+    Advance the spot with the conditional mean integrated variance and the
+    same two Brownian drivers, while continuing to evolve the QE factor.
+    The crossover mixes spot multipliers with a conditional martingale
+    correction. Mixing their log returns would itself introduce a bias.
 
     r_path/Z_r: see _simulate_gbm. The rho_rS blend is applied to cZ[i] (the
     asset's inter-asset-correlated Brownian) before it feeds into both the
@@ -366,6 +418,7 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
     if dividend_steps is None:
         dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
 
+    relative_xi = [_heston_relative_vol_of_vol(u) for u in underlyings]
     lengths = _durations(dt, ts)
     for step in range(ts):
         dt = float(lengths[step])
@@ -396,41 +449,68 @@ def _simulate_heston(ts: int, n: int, N: int, dt: float, sq_dt: float,
 
             sig_add = vol_add[i] if vol_add is not None else 0.0
             sv = np.sqrt(np.maximum(0.0, V_bar)) + sig_add
-            if vol_out is not None:
-                vol_out[step, i, :] = sv
-
-            q_adj = u.get("sigma_fx", 0.0) * u.get("rho_sfx", 0.0) * sv
-            # `vol_add` bumps only the independent spot-volatility leg.  The
-            # correlated Heston leg remains driven by sqrt(V_bar), so the
-            # matching quadratic variation is rho^2*V_bar +
-            # (1-rho^2)*sv^2.  Using -0.5*V_bar after changing `sv` breaks the
-            # discounted-spot martingale and creates vega on PAY S[1].
-            #
-            # This is deliberate and it has a price: the resulting vega covers
-            # only the independent leg, so it is scaled by (1-rho_h^2) — half
-            # the true sensitivity at rho_h=-0.7, a fifth at -0.9. Scaling
-            # corr_term to reach the correlated leg does NOT fix it: that term
-            # is Andersen's exact substitution for rho/xi*integral(dV) and
-            # carries its own compensator, so rescaling it shifts E[log S] with
-            # nothing to offset it (measured: +40bp on a prepaid forward at
-            # rho_h=-0.7). A genuine Heston vega means bumping the calibrated
-            # parameters, not the diffusion legs — hence `vega_scope` below,
-            # which reports the coverage rather than pretending it is total.
-            bumped_variance = rh*rh * V_bar + rhop*rhop * sv*sv
+            quanto = u.get("sigma_fx", 0.0) * u.get("rho_sfx", 0.0)
             q_term = (u.get("q", 0.02) if dividend_steps is None
                       else dividend_steps[step, i])
-            drift = (asset_carry_rate(u, r_term, step) - q_term
-                     - q_adj - 0.5 * bumped_variance)
-            if spot_drift_shift is not None:
-                drift = drift + spot_drift_shift[step, i]
+            carry = asset_carry_rate(u, r_term, step) - q_term
+            z_S_perp = rhop * cz_i - rh * z_perp_var
+            spot_weight = _smooth_weight(relative_xi[i], .01, .05)
 
-            # Andersen (2007) spot update — see docstring for the martingale
-            # derivation, unchanged from the original per-path formula.
-            z_S_perp  = rhop * cz_i - rh * z_perp_var
-            corr_term = rh / xi * (V_next - V_old - kap * (th_eff - V_bar) * dt)
-            S[step+1, i, :] = S[step, i, :] * np.exp(
-                drift*dt + corr_term + rhop * sv * sq_dt * z_S_perp
-            )
+            if spot_weight > 0:
+                # With a coarse step or fast mean reversion, estimate the
+                # accumulated log-carry error of the trapezoidal drift from
+                # the initial variance gap. Activate from 1/4 to 1 bp.
+                speed = kap * dt
+                relaxation = -math.expm1(-speed)
+                trapezoid_gap = relaxation - speed * (1 - relaxation / 2)
+                initial_gap = abs(th - u.get("v0", 0.04))
+                carry_error = abs(rh) * initial_gap * abs(trapezoid_gap / relaxation) / xi
+                compensation = max(1 - _smooth_weight(relative_xi[i], .05, .10),
+                                   _smooth_weight(carry_error, .000025, .0001))
+                carry_qe = carry - quanto * sv
+                # The volatility bump remains on the leg orthogonal to dW_V.
+                if compensation < 1:
+                    bumped_variance = rh*rh * V_bar + rhop*rhop * sv*sv
+                    drift = carry_qe - 0.5 * bumped_variance
+                    if spot_drift_shift is not None:
+                        drift = drift + spot_drift_shift[step, i]
+                    corr_term = rh / xi * (V_next - V_old - kap * (th_eff - V_bar) * dt)
+                    usual = np.exp(drift*dt + corr_term + rhop * sv * sq_dt * z_S_perp)
+                if compensation > 0:
+                    mean, safe_mean, psi = _heston_qe_moments(V_old, kap, th_eff, xi, dt)
+                    beta = np.where(mean > 1e-10, 2. / ((psi + 1.) * safe_mean), 1.)
+                    tilt = rh / xi * (1 + speed / 2) - rh*rh * dt / 4
+                    adjustment = _heston_qe_log_moment(mean, psi, beta, tilt)
+                    corr_term = tilt * (V_next - mean) - adjustment
+                    if spot_drift_shift is not None:
+                        carry_qe = carry_qe + spot_drift_shift[step, i]
+                    orthogonal_step = rhop * sv * sq_dt
+                    corrected = np.exp(carry_qe*dt + corr_term + orthogonal_step*z_S_perp
+                                       - .5 * orthogonal_step**2)
+                if compensation == 1:
+                    multiplier = corrected
+                elif compensation == 0:
+                    multiplier = usual
+                else:
+                    multiplier = compensation * corrected + (1 - compensation) * usual
+
+            if spot_weight < 1:
+                decay = -math.expm1(-kap * dt) / (kap * dt)
+                mean_variance = decay * V_old + (1 - decay) * th_eff
+                base_vol = np.sqrt(np.maximum(0.0, mean_variance))
+                limit_vol = base_vol + sig_add
+                limit_variance = rh*rh * mean_variance + rhop*rhop * limit_vol**2
+                drift = carry - quanto * limit_vol - .5 * limit_variance
+                if spot_drift_shift is not None:
+                    drift = drift + spot_drift_shift[step, i]
+                # The variance and orthogonal shocks recover the full spot
+                # Brownian when combined at the same volatility.
+                limit = np.exp(drift*dt + (rh*base_vol*zv + rhop*limit_vol*z_S_perp)*sq_dt)
+                multiplier = limit if spot_weight == 0 else spot_weight * multiplier + (1 - spot_weight) * limit
+                sv = spot_weight * sv + (1 - spot_weight) * limit_vol
+            if vol_out is not None:
+                vol_out[step, i, :] = sv
+            S[step+1, i, :] = S[step, i, :] * multiplier
 
     return S
 

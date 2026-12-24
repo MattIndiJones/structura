@@ -129,12 +129,17 @@ def run_mc(script: CompiledScript,
            # (core/priips_bootstrap.py). The payoff is evaluated as usual.
            path_simulator=None, deterministic_payment_discount=None,
            mtf_wing_policy=None, acquired_cashflows=(), _price_evaluator=None,
-           legacy_grid_pricing=False):
+           legacy_grid_pricing=False, mtf_reference_batch_paths=None):
 
     t0 = time.perf_counter()
     # Internal receipt-only projections reuse the exact same draws, calendar,
     # discount factors and antithetic legs. All public analyses use PayScript.
     evaluate_paths = _price_evaluator or _eval_paths
+    if mtf_reference_batch_paths is not None:
+        from functools import partial
+        from .mtf_execution import evaluate_legacy_reference
+
+        evaluate_paths = partial(evaluate_legacy_reference, batch_paths=mtf_reference_batch_paths)
     if path_simulator is not None and (antithetic or barrier_monitoring == "continuous"
                                        or sigma_r > 0 or spot_mult is not None):
         raise ValueError(

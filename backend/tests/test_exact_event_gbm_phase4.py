@@ -76,13 +76,17 @@ def test_unknown_ir_and_market_features_select_full_grid():
     assert exact_event_rejection(unresolved, "constant", [{}])
 
 
-def test_contract_time_reads_are_excluded_till_clock_semantics_are_reconciled():
+def test_contract_maturity_time_is_stable_in_legacy_mtf_and_drilldown():
     script = parse_script("AT MATURITY\n  PAY T")
     assert "variable PayScript T" in exact_event_rejection(script, "constant", [{}])
-    fan = run_mark_to_future(script, [{"sigma": 0.}], [[1.]], 0., 1., 100.,
-                             n_outer=2, n_inner=2, mtm_dates=[0.25, 1.],
-                             aligned_grid=True, inner_rng="scenario_v1")
-    assert fan["results"][0]["pvs"] == [75., 75.]
+    args = (script, [{"sigma": 0.}], [[1.]], 0., 1., 100.)
+    settings = dict(n_outer=2, n_inner=2, mtm_dates=[0.25, 1.],
+                    aligned_grid=True, inner_rng="scenario_v1")
+    fan = run_mark_to_future(*args, **settings)
+    assert fan["results"][0]["pvs"] == [100., 100.]
+    detail = run_mtf_drilldown(*args, .25, [0], **settings)["scenarios"][0]
+    assert detail["future_flows"][0]["observation_t"] == pytest.approx(1.)
+    assert detail["future_flows"][0]["e_amount"] == detail["sum_pv"] == 100.
 
 
 def test_nearly_coincident_close_and_mark_partition_the_cashflows_once():

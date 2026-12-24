@@ -61,7 +61,8 @@ def price_scenario_grid_job(payload: dict) -> dict:
     _passe = payload.get("residual_passe")
     if _elapsed:
         compiled = CompiledScript(
-            events=_shift_events_for_mtf(compiled.events, _elapsed, passe_jusqu_a=_passe),
+            events=_shift_events_for_mtf(compiled.events, _elapsed, passe_jusqu_a=_passe,
+                                         exact=_elapsed < 0, maturity_t=round(payload["T"] + _elapsed, 6)),
             init_fn=compiled.init_fn, params=compiled.params,
             constats=compiled.constats, has_stop=compiled.has_stop,
             monitors=compiled.monitors,

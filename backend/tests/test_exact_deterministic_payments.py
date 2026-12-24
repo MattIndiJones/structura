@@ -1,14 +1,18 @@
 """Independent discount, price/quote and sensitivity oracles for the Equity engine."""
-from datetime import date
+from datetime import date, timedelta
 import math
 
 import numpy as np
 import pytest
 
 from backend.app.core.compute.pricers.mtf import freeze_mtf_script, price_mtf_job
+from backend.app.core.inlife_valuation import InLifeProduct, build_residual
+from backend.app.core.p0_reconciliation import pricing_provenance
 from backend.app.core.payscript.greeks import compute_greeks
 from backend.app.core.payscript.local_vol import _build_dividend_step_matrix
+from backend.app.core.payscript.mark_to_future import _exact_mtf_residual, run_mark_to_future
 from backend.app.core.payscript.monte_carlo import run_mc
+from backend.app.core.payscript.mtf_drilldown import run_mtf_drilldown
 from backend.app.core.payscript.parser import parse_script
 from backend.app.core.valuation_context import ValuationContext, run_valuation, valuation_context_from_dict
 from backend.tests.test_mtf_curves import DIVIDEND_CURVE, MATURITY, PAYMENT, YIELD_CURVE, discount_at_origin
@@ -51,6 +55,76 @@ def test_archived_context_without_numerical_profile_replays_the_old_payment_conv
     assert run_valuation(script, replay)['price'] == 0.945176
     assert run_valuation(script, valuation_context_from_dict(replay.to_dict()))['price'] == 0.945176
     assert run_valuation(script, valuation_context_from_dict(new.to_dict()))['price'] == 0.944500
+
+
+@pytest.mark.parametrize("elapsed", [-.125, .25])
+def test_contract_time_survives_lifecycle_and_repeated_mtf_rebasing(elapsed):
+    source = ('AT .5, .75\n  IF T < .75\n    PAY T "Early"\n'
+              '  ELSE\n    PAY 2 * T "Late"\nAT MATURITY\n  PAY T "Redemption"')
+    strike = date(2026, 1, 2)
+    as_of = strike + timedelta(days=round(365.25 * elapsed))
+    assets = [{"name": "Asset", "ticker": "TEST", "sigma": 0.}]
+    product = InLifeProduct(source, assets, {"Asset": 100.}, strike, strike, 1.)
+    dates = [strike.isoformat(), as_of.isoformat()] if elapsed >= 0 else []
+    residual = build_residual(product, {"TEST": [100., 100.]} if dates else {}, dates, elapsed, as_of)
+    script = residual.residual_script
+    script.events[0].payment_dates = [.55 - elapsed, .8 - elapsed]
+    maturity = 1. - elapsed
+    payment = 1.1 - elapsed
+    r = .03
+    context = ValuationContext(assets, [[1.]], r, maturity, 2, "constant",
+                               strike_set_t=residual.strike_set_t, maturity_payment_t=payment)
+    amounts = [.5, 1.5, 1.]
+    pay_times = [.55 - elapsed, .8 - elapsed, payment]
+    expected_price = sum(amount * math.exp(-r * due) for amount, due in zip(amounts, pay_times))
+    priced = run_valuation(script, context)
+    assert priced["price"] == pytest.approx(expected_price, abs=1e-6)
+    flows = sorted(priced["flux_table"].values(), key=lambda row: row["t_pay"])
+    assert [row["sum"] / row["n"] for row in flows] == amounts
+    assert [row["t_pay"] for row in flows] == pytest.approx(pay_times)
+
+    mark = .65 - elapsed
+    args = (script, assets, [[1.]], r, maturity, 100 * priced["price"])
+    settings = dict(n_outer=2, n_inner=2, mtm_dates=[mark, maturity, payment],
+                    aligned_grid=True, inner_rng="scenario_v1", maturity_payment_t=payment,
+                    strike_set_t=residual.strike_set_t)
+    fan = run_mark_to_future(*args, **settings)
+    detail = run_mtf_drilldown(*args, mark, [0], **settings)["scenarios"][0]
+    expected_mark = 100 * sum(amount * math.exp(-r * (due - mark))
+                              for amount, due in zip(amounts[1:], pay_times[1:]))
+    assert fan["results"][0]["pvs"] == [round(expected_mark, 4)] * 2
+    assert detail["sum_pv"] == pytest.approx(expected_mark, abs=2e-6)
+    assert [row["e_amount"] for row in detail["future_flows"]] == [150., 100.]
+    assert [row["observation_t"] for row in detail["future_flows"]] == pytest.approx([.75 - elapsed, maturity])
+    assert [row["payment_t"] for row in detail["future_flows"]] == pytest.approx(pay_times[1:])
+
+
+def test_archived_payoff_clock_without_marker_prices_on_original_residual_axis():
+    source = "AT MATURITY\n  PAY T"
+    script = parse_script(source)
+    residual, *_ = _exact_mtf_residual(script, .25, 1.)
+    context = ValuationContext([{"sigma": 0.}], [[1.]], 0., .75, 4, "constant", script_text=source)
+    snapshot = context.to_dict()
+    snapshot.pop("contractual_payoff_time")
+    restored = valuation_context_from_dict(snapshot)
+    assert restored.to_dict() == snapshot
+    historical = run_valuation(residual, restored)
+    current = run_valuation(residual, context)
+    assert historical["price"] == .75
+    assert current["price"] == 1.
+    assert (pricing_provenance(restored, residual, historical)["context"]["contract"]
+            != pricing_provenance(context, residual, current)["context"]["contract"])
+    with pytest.raises(ValueError, match="horloge contractuelle"):
+        price_mtf_job(dict(context=snapshot, script=freeze_mtf_script(residual, source)))
+
+
+def test_price_provenance_ignores_payoff_clock_for_untimed_issued_cashflow():
+    source = "AT MATURITY\n  PAY 1"
+    script = parse_script(source)
+    residual, *_ = _exact_mtf_residual(script, .25, 1.)
+    context = ValuationContext([{"sigma": 0.}], [[1.]], 0., .75, 4, "constant", script_text=source)
+    result = run_valuation(residual, context)
+    assert pricing_provenance(context, residual, result) == pricing_provenance(context, script, result)
 
 
 def test_archived_dividend_bucket_uses_the_literal_end_of_the_grid_step():

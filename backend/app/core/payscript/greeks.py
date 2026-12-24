@@ -223,13 +223,15 @@ def compute_greeks(script: CompiledScript, underlyings, corr_matrix,
     return greeks
 
 
-def _age_compiled_script(script: CompiledScript, shift: float) -> CompiledScript:
+def _age_compiled_script(script: CompiledScript, shift: float, maturity_t: float | None = None) -> CompiledScript:
     """Move the unresolved contractual timeline while preserving its metadata."""
     eps = 1e-9
     aged_events = []
     for ev in script.events:
         if ev.type != "AT":
-            aged_events.append(ev)
+            aged_events.append(replace(ev, contract_times=[maturity_t])
+                               if ev.type == "AT_MATURITY" and ev.contract_times is None and maturity_t is not None
+                               else ev)
             continue
 
         kept = [index for index, event_t in enumerate(ev.dates)
@@ -245,6 +247,7 @@ def _age_compiled_script(script: CompiledScript, shift: float) -> CompiledScript
         aged_events.append(replace(
             ev,
             dates=[round(ev.dates[index] - shift, 6) for index in kept],
+            contract_times=_aligned(ev.contract_times or ev.dates, lambda value: value),
             payment_dates=_aligned(
                 ev.payment_dates,
                 lambda value: None if value is None else round(value - shift, 6),
@@ -332,7 +335,7 @@ def _theta_and_event(script: CompiledScript, T: float, st: dict,
 
     aged_payment_t = (None if maturity_payment_t is None
                       else max(0.0, maturity_payment_t - dt_step))
-    aged = reprice(script_=_age_compiled_script(script, dt_step),
+    aged = reprice(script_=_age_compiled_script(script, dt_step, T),
                    T_=T - dt_step,
                    maturity_payment_t_=aged_payment_t)["price"]
     # Per calendar day: the product was aged by dt_step YEARS, which is

@@ -118,6 +118,8 @@ def build_deal_scenario_base(deal, session: Session, n_paths: int = 3000) -> dic
             "strike_date": terms.strike_date.isoformat(),
             "settlement_ccy": terms.settlement_ccy.strip().upper(),
             "T_elapsed": ctx["T_elapsed"],
+            "contractual_maturity_t": next((event.contract_times[0] for event in ctx["residual_script"].events
+                                            if event.type == "AT_MATURITY" and event.contract_times), None),
             # La coupe passé / vie restante du MtM : le worker doit couper le
             # calendrier au même endroit, sinon la jambe choquée reprice un
             # autre produit que celui dont elle mesure le choc.

@@ -17,7 +17,7 @@ from .simulation_grid import grid_frequency
 from .curve_origins import describe_request_curves
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 import hashlib
 import json
@@ -99,6 +99,7 @@ class ValuationContext:
     curve_conventions: dict | None = None
     schema_version: int = SCHEMA_VERSION
     numerical_profile: str = EXACT_PRICING_PROFILE
+    contractual_payoff_time: bool = True
 
     def __post_init__(self):
         self.steps_per_year = grid_frequency(self.steps_per_year)
@@ -117,6 +118,8 @@ class ValuationContext:
             payload.pop('gbm_atm_curve')
         if self.curve_conventions is None:
             payload.pop('curve_conventions')
+        if not self.contractual_payoff_time:
+            payload.pop("contractual_payoff_time")
         # Fail here, close to construction, rather than much later when a VaR
         # worker or JSON column tries to serialize a live object.
         canonical_json(payload)
@@ -126,10 +129,17 @@ class ValuationContext:
 def valuation_context_from_dict(payload: dict) -> ValuationContext:
     # Unversioned equity marks predate exact payments, integrated dividend
     # buckets and edge wings. Read them with their original pricing rules.
-    payload = {"steps_per_year": 52, "numerical_profile": GRID_PRICING_PROFILE, **payload}
+    payload = {"steps_per_year": 52, "numerical_profile": GRID_PRICING_PROFILE,
+               "contractual_payoff_time": False, **payload}
     known = {name for name in ValuationContext.__dataclass_fields__}
     return ValuationContext(**{key: deepcopy(value) for key, value in payload.items()
                                if key in known})
+
+
+def _script_for_payoff_clock(script, context):
+    if context.contractual_payoff_time or not any(event.contract_times for event in script.events):
+        return script
+    return replace(script, events=[replace(event, contract_times=None) for event in script.events])
 
 
 def residual_surface_anchor(model, underlyings, spots, *, pre_strike=False):
@@ -185,7 +195,7 @@ def run_analysis(script, context: ValuationContext, kind: str, **options):
         'barrier_monitoring', 'maturity_payment_t', 'value_date_t', 'strike_set_t', 'steps_per_year', 'local_vol_anchor')}
     kwargs.update(T_max=context.T, state=deepcopy(context.state), **options)
     kwargs['N_stat' if kind == 'paths' else 'N'] = context.N
-    result = (run_mc_paths if kind == 'paths' else run_mc_proba)(script, **kwargs)
+    result = (run_mc_paths if kind == 'paths' else run_mc_proba)(_script_for_payoff_clock(script, context), **kwargs)
     result['valuation_context_fingerprint'] = json_transport_fingerprint(context.to_dict())
     result['calibration_role'] = 'Frozen input evidence; no new calibration qualification'
     return result
@@ -229,7 +239,8 @@ def validate_mtf_context(script, context: ValuationContext, *, payment_aware=Fal
 def run_valuation(script, context: ValuationContext | dict, *,
                   per_path_flows=False, flows_at_payment=False, additional_grid_dates=(),
                   lsv_leverage=None, path_simulator=None, deterministic_payment_discount=None,
-                  mtf_wing_policy=None, acquired_cashflows=(), _price_evaluator=None, **overrides):
+                  mtf_wing_policy=None, acquired_cashflows=(), _price_evaluator=None,
+                  mtf_reference_batch_paths=None, **overrides):
     """Run one valuation; ``overrides`` contains scenario/Greek bumps only."""
     from .payscript.engine import run_mc
 
@@ -281,7 +292,7 @@ def run_valuation(script, context: ValuationContext | dict, *,
             underlying[field_name] = numeric
 
     kwargs = {
-        "script": script,
+        "script": _script_for_payoff_clock(script, ctx),
         "underlyings": scenario_underlyings,
         "corr_matrix": deepcopy(ctx.corr_matrix),
         "r": ctx.r,
@@ -316,6 +327,8 @@ def run_valuation(script, context: ValuationContext | dict, *,
         kwargs['deterministic_payment_discount'] = deterministic_payment_discount
     if mtf_wing_policy is not None:
         kwargs['mtf_wing_policy'] = mtf_wing_policy
+    if mtf_reference_batch_paths is not None:
+        kwargs['mtf_reference_batch_paths'] = mtf_reference_batch_paths
     if ctx.numerical_profile == GRID_PRICING_PROFILE:
         kwargs["legacy_grid_pricing"] = True
     if acquired_cashflows:
