@@ -70,8 +70,17 @@ def hedge_book(tmp_path):
         engine.dispose()
 
 
+def _cash_row(portfolio_id, *, balance=1_000, entries=(), currency="EUR"):
+    return {
+        "portfolio_id": portfolio_id, "currency": currency, "balance": balance,
+        "projected": balance + sum(amount for _, amount in entries),
+        "obligations": [{"portfolio_id": portfolio_id, "currency": currency, "due_date": day, "amount": amount}
+                        for day, amount in entries],
+    }
+
+
 def _publish(book, *, deal_delta=140, direct=True, deal_spot=100, observed=None, partial_scenario=False,
-             legacy_missing=False, provider="SYNTHETIC_SCENARIO", price_type="UNADJUSTED_CLOSE"):
+             legacy_missing=False, provider="SYNTHETIC_SCENARIO", price_type="UNADJUSTED_CLOSE", cash=None):
     first, second = book.pockets
     day = DAY.isoformat()
     cohort = observed or day
@@ -98,7 +107,7 @@ def _publish(book, *, deal_delta=140, direct=True, deal_spot=100, observed=None,
         "as_of": day, "currency": "EUR", "totals": {"nav": 12_000}, "positions": positions,
         "portfolios": [{"id": first, "name": "Spot"}, {"id": second, "name": "Notes"}],
         "portfolio_statuses": [{"portfolio_id": first, "nav": 2_000}, {"portfolio_id": second, "nav": 10_000}],
-        "cash": [{"portfolio_id": first, "currency": "EUR", "balance": 1_000, "projected": 500}],
+        "cash": cash if cash is not None else [_cash_row(first, entries=[("2026-12-22", -500)])],
         "risk_by_factor": [{"factor": TICKER, "measure": "delta", "unit": "+1 % spot", "label": "Sanofi",
                             "net": sum(r["value"] for r in delta_rows), "contributors": delta_rows,
                             "status": "PARTIAL" if legacy_missing else "COMPLETE",
@@ -162,6 +171,63 @@ def test_spot_sale_cannot_exceed_held_shares_and_buy_respects_cash(hedge_book):
     assert sold["delta"]["fund"]["net_after"] == sold["delta"]["fund"]["gross_after"] == 140.5
     assert sold["trade"]["cash_before"] == 1_000 and sold["trade"]["cash_after"] == 2_000
     assert _simulate(hedge_book, path, hedge_type="spot", portfolio_id=hedge_book.pockets[1], units=1).status_code == 422
+
+
+@pytest.mark.parametrize("receipt_date", ["2026-12-21", "2026-12-22"])
+def test_spot_buy_uses_archived_cash_trough_before_receipts_and_initial_fees(hedge_book, receipt_date):
+    spot, notes = hedge_book.pockets
+    cash = [
+        _cash_row(spot, entries=[(receipt_date, 800), ("2026-12-21", -800)]),
+        _cash_row(notes, entries=[("2026-12-21", -50_000)]),
+        _cash_row(spot, currency="USD", entries=[("2026-12-21", -50_000)]),
+    ]
+    path = _publish(hedge_book, deal_delta=-140, provider="MARKET_FEED", cash=cash)
+    proposal = next(item for item in hedge_book.client.get(path).json()["candidates"]
+                    if item["portfolio_id"] == spot and item["hedge_type"] == "spot")
+    assert (proposal["side"], proposal["default_units"], proposal["max_units"]) == ("BUY", 2, 2)
+    assert proposal["cash_capacity"] == {
+        "currency": "EUR", "settlement_date": "2026-12-18",
+        "minimum_balance": 200, "minimum_date": "2026-12-21",
+    }
+
+    over = _simulate(hedge_book, path, hedge_type="spot", side="BUY", units=3)
+    assert over.status_code == 422 and "21/12/2026" in over.json()["detail"]
+    with_fee = _simulate(hedge_book, path, hedge_type="spot", side="BUY", units=2, fee_bps=1)
+    assert with_fee.status_code == 422 and "1 titre" in with_fee.json()["detail"]
+
+    accepted = _simulate(hedge_book, path, hedge_type="spot", side="BUY", units=2).json()["trade"]
+    assert (accepted["cash_before"], accepted["cash_after"]) == (1_000, 800)
+    assert accepted["cash_capacity"]["minimum_balance_after"] == 0
+    accepted_with_fee = _simulate(hedge_book, path, hedge_type="spot", side="BUY", units=1, fee_bps=100).json()["trade"]
+    assert accepted_with_fee["cash_after"] == 899
+    assert accepted_with_fee["cash_capacity"]["minimum_balance_after"] == 99
+
+
+def test_unknown_or_due_receipts_are_excluded_and_due_debits_are_reserved(hedge_book):
+    cash = [_cash_row(hedge_book.pockets[0], entries=[
+        ("2026-12-17", 500), ("2026-12-18", 500), (None, 500),
+        ("2026-12-17", -200), ("2026-12-18", -100), (None, -200),
+        ("2026-12-21", 800), ("2026-12-22", -700),
+    ])]
+    path = _publish(hedge_book, deal_delta=-140, provider="MARKET_FEED", cash=cash)
+    result = _simulate(hedge_book, path, hedge_type="spot", side="BUY", units=5)
+    assert result.status_code == 200 and result.json()["trade"]["cash_capacity"] == {
+        "currency": "EUR", "settlement_date": "2026-12-18",
+        "minimum_balance": 500, "minimum_date": "2026-12-18", "minimum_balance_after": 0,
+    }
+    assert _simulate(hedge_book, path, hedge_type="spot", side="BUY", units=6).status_code == 422
+
+
+def test_an_old_aggregate_cash_row_cannot_finance_a_new_spot_purchase(hedge_book):
+    spot = hedge_book.pockets[0]
+    cash = [{"portfolio_id": spot, "currency": "EUR", "balance": 1_000, "projected": 500}]
+    path = _publish(hedge_book, deal_delta=-140, provider="MARKET_FEED", cash=cash)
+    proposal = next(item for item in hedge_book.client.get(path).json()["candidates"]
+                    if item["portfolio_id"] == spot and item["hedge_type"] == "spot")
+    assert (proposal["status"], proposal["max_units"]) == ("UNAVAILABLE", 0)
+    assert proposal["cash_capacity"]["minimum_balance"] is None
+    assert _simulate(hedge_book, path, hedge_type="spot", side="BUY", units=1).status_code == 422
+    assert _simulate(hedge_book, path, hedge_type="spot", side="SELL", units=1).status_code == 200
 
 
 @pytest.mark.parametrize("provider,eligible", [("SYNTHETIC_SCENARIO", True), ("MARKET_FEED", False)])

@@ -27,7 +27,9 @@ import threading
 import time
 import traceback
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import wraps
 from importlib import import_module
 from multiprocessing.connection import wait as wait_for_connections
 from typing import Any, Callable
@@ -88,10 +90,41 @@ POOL_ANALYSES = {
     "mtf_compare": ("api.pricing", "mtf_comparison_endpoint"),
 }
 POOL_CONCURRENCY = 1
+# One MtF request can use the full MtF memory budget. A comparison already
+# admits the combined cost of its two legs. The server owns this reservation
+# for both HTTP calls and jobs, including those it sends to other processes.
+MTF_KINDS = frozenset({"mtf", "mtf_drilldown", "mtf_compare"})
+_mtf_slot = threading.Lock()
+_mtf_reserved_by_runner = ContextVar("structura_mtf_reserved_by_runner", default=False)
 # A backtest over years of history, a candidate comparison, a solver or a
 # grid can legitimately run longer than a price: their deadline is longer.
 LONG_RUNNING = frozenset({"backtest", "backtest_compare", "solve", "grid", "mtf", "mtf_compare", "mtf_drilldown", "scenarios"})
 LONG_TIMEOUT_SECONDS = 1800.0
+
+
+def with_mtf_reservation(endpoint):
+    """Reserve the per-service MtF slot for a synchronous call."""
+    @wraps(endpoint)
+    def reserved(*args, **kwargs):
+        if _mtf_reserved_by_runner.get():
+            return endpoint(*args, **kwargs)
+        if not _mtf_slot.acquire(blocking=False):
+            from fastapi import HTTPException
+            raise HTTPException(429, "Un Mark to Future est déjà en cours. Relancez le calcul à sa fin.")
+        try:
+            return endpoint(*args, **kwargs)
+        finally:
+            _mtf_slot.release()
+    return reserved
+
+
+def _run_dispatched(target, kind, request):
+    """The supervisor retains ownership while this job runs its route."""
+    token = _mtf_reserved_by_runner.set(kind in MTF_KINDS)
+    try:
+        return target(kind, request)
+    finally:
+        _mtf_reserved_by_runner.reset(token)
 
 
 def execute(kind: str, request: Any) -> dict:
@@ -142,7 +175,7 @@ def _worker_main(connection, target, warm_modules) -> None:
         job_id, kind, request = message
         token = progress_sink.set(lambda phase: connection.send(("progress", job_id, phase)))
         try:
-            outcome = target(kind, request)
+            outcome = _run_dispatched(target, kind, request)
         except BaseException as error:       # noqa: BLE001 — must answer
             outcome = dict(ok=False, status_code=500,
                            detail=f"Erreur interne du calcul ({type(error).__name__}).",
@@ -174,6 +207,18 @@ class Job:
     cancel_event: threading.Event | None = None      # pool analyses, run in a thread
     continue_in_background: bool = False
     scenario_progress: dict | None = None
+    mtf_reserved: bool = False
+
+    def reserve_mtf(self) -> bool:
+        if self.mtf_reserved or self.kind not in MTF_KINDS:
+            return True
+        self.mtf_reserved = _mtf_slot.acquire(blocking=False)
+        return self.mtf_reserved
+
+    def release_mtf(self) -> None:
+        if self.mtf_reserved:
+            self.mtf_reserved = False
+            _mtf_slot.release()
 
     def snapshot(self, position: int | None = None) -> dict:
         now = time.monotonic()
@@ -296,10 +341,12 @@ class InteractiveRunner:
                     status_code=503, detail="Serveur arrêté pendant le calcul."))
             self._queue.clear()
         for slot in slots:
-            if slot.job is not None:
+            if slot.job is not None and slot.job.status == "running":
                 self._finish(slot.job, "cancelled", dict(status_code=503,
                                                          detail="Serveur arrêté pendant le calcul."))
             slot.stop(kill=slot.job is not None or not slot.ready)
+            if slot.job is not None and not slot.process.is_alive():
+                slot.job.release_mtf()
         with self._lock:
             for job in self._threads.values():
                 job.cancel_event.set()           # run_batch stops its pool
@@ -388,7 +435,7 @@ class InteractiveRunner:
                 except OSError:
                     logger.exception("Impossible de démarrer un processus de pricing")
                     break
-            connections = [slot.connection for slot in self._slots]
+            connections = [slot.connection for slot in self._slots if not slot.connection.closed]
         if connections:
             ready = wait_for_connections(connections, timeout=0.1)
         else:
@@ -419,6 +466,10 @@ class InteractiveRunner:
             slot.stop(kill=slot.process.is_alive())
         elif slot.process.is_alive():
             slot.stop(kill=True)
+        if slot.process.is_alive():
+            return True              # Retain any reservation until the process exits.
+        if slot.job is not None:
+            slot.job.release_mtf()
         return False
 
     def _receive(self, slot: _Slot) -> None:
@@ -437,6 +488,7 @@ class InteractiveRunner:
             job.phase = outcome
             return
         slot.job = None
+        job.release_mtf()
         if outcome.get("ok"):
             self._finish(job, "done", outcome)
             return
@@ -454,10 +506,9 @@ class InteractiveRunner:
                 self._finish(job, *stop)
         for slot in self._slots:
             job = slot.job
-            stop = self._deadline(job, now) if job is not None else None
+            stop = self._deadline(job, now) if job is not None and job.status == "running" else None
             if stop is None:
                 continue
-            slot.job = None
             self._finish(job, *stop)
             slot.stop(kill=True)               # replaced on the next tick
 
@@ -492,18 +543,20 @@ class InteractiveRunner:
                     status_code=499, detail="Calcul arrêté : plus aucun écran ne le suivait."))
                 continue
             if job.kind in self._pool_kinds:
-                if len(self._threads) < POOL_CONCURRENCY:
+                if len(self._threads) < POOL_CONCURRENCY and job.reserve_mtf():
                     self._start_thread(job)
                     continue
-            elif idle:
+            elif idle and job.reserve_mtf():
                 slot = idle.pop()
+                slot.job = job
                 try:
                     slot.connection.send((job.id, job.kind, job.request))
-                except (OSError, ValueError) as error:
+                except Exception as error:
                     self._finish(job, "failed", dict(status_code=500, detail=(
                         f"Envoi du calcul impossible ({type(error).__name__}).")))
+                    slot.connection.close()   # _alive() reaps the slot before releasing the job.
                     continue
-                job.status, job.started, slot.job = "running", time.monotonic(), job
+                job.status, job.started = "running", time.monotonic()
                 continue
             if job.kind not in self._pool_kinds and not ready and now - job.created > 2 * self.startup_timeout:
                 self._finish(job, "failed", dict(status_code=503, detail=(
@@ -517,8 +570,14 @@ class InteractiveRunner:
         job.cancel_event = threading.Event()
         job.status, job.started = "running", time.monotonic()
         self._threads[job.id] = job
-        threading.Thread(target=self._run_in_thread, args=(job,), name="structura-pricing-pool",
-                         daemon=True).start()
+        try:
+            threading.Thread(target=self._run_in_thread, args=(job,), name="structura-pricing-pool",
+                             daemon=True).start()
+        except RuntimeError as error:
+            self._threads.pop(job.id)
+            job.release_mtf()
+            self._finish(job, "failed", dict(status_code=500, detail=(
+                f"Démarrage du calcul impossible ({type(error).__name__}).")))
 
     def _run_in_thread(self, job: Job) -> None:
         from .executor import ambient_cancel
@@ -537,7 +596,7 @@ class InteractiveRunner:
         scenario_token = scenario_progress_sink.set(report if job.kind == "scenarios" else None)
         phase_token = progress_sink.set(report_phase if job.kind == "mtf_compare" else None)
         try:
-            outcome = self._pool_target(job.kind, job.request)
+            outcome = _run_dispatched(self._pool_target, job.kind, job.request)
         except BaseException as error:                             # noqa: BLE001 — must answer
             outcome = dict(ok=False, status_code=500,
                            detail=f"Erreur interne du calcul ({type(error).__name__}).",
@@ -549,6 +608,7 @@ class InteractiveRunner:
         with self._lock:
             # The slot frees only once the pool is really stopped.
             self._threads.pop(job.id, None)
+            job.release_mtf()
             if job.status != "running":          # cancelled, timed out or abandoned meanwhile
                 return
             if outcome.get("ok"):

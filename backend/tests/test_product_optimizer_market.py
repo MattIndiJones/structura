@@ -1,5 +1,6 @@
 """Desk market traceability and the issuer/investor budget distinction."""
 import json
+import math
 
 import pytest
 from pydantic import ValidationError
@@ -37,8 +38,14 @@ def test_market_contract_refuses_ambiguous_or_invalid_terms(patch):
     with pytest.raises(ValidationError): OptimizationRequest.model_validate(data)
 
 
-@pytest.mark.parametrize('curve', [[[1,.03]],[[2,.02]],[[1,.02],[2,.03]],[[1,.02],[2,.6]]])
-def test_dividend_curve_requires_matching_first_year_and_declining_buckets(curve):
+@pytest.mark.parametrize("curve", [
+    [[1, .03]],
+    [[1, .02], [1, .03]],
+    [[1, .02], [.5, .03]],
+    [[1, .02], [2, -.01]],
+    [[1, .02], [2, .60]],
+])
+def test_dividend_curve_checks_initial_yield_maturities_and_rate_bounds(curve):
     data=payload();data['market']['underlyings'][0]['dividend_curve']=curve
     with pytest.raises(ValidationError): OptimizationRequest.model_validate(data)
 
@@ -88,6 +95,24 @@ def fixed_price(req, coupon=.02):
     script,inputs=service.build_candidate(req,candidate)
     return run_mc(script,inputs['underlyings'],inputs['corr_matrix'],inputs['r'],inputs['T'],1000,'constant',42,
                   user_params={**inputs['user_params'],'COUPON':coupon},per_path_flows=True,**market_engine_kwargs(inputs))
+
+
+@pytest.mark.parametrize("curve", [[[2, .02]], [[.5, .02], [2, .03]]])
+def test_forward_dividend_buckets_reach_optimizer_repricing(curve):
+    data = payload()
+    data["market"]["underlyings"][0]["dividend_curve"] = curve
+    req = OptimizationRequest.model_validate(data)
+    req.ranges.maturity_months.minimum = req.ranges.maturity_months.maximum = 36
+    req.ranges.observation_months = [12]
+    req.ranges.protection_barrier.minimum = req.ranges.protection_barrier.maximum = 1.
+    req.ranges.autocall_trigger.minimum = req.ranges.autocall_trigger.maximum = 1.2
+    req.market.rate = 0.
+    req.market.underlyings[0].sigma = 0.
+    priced = fixed_price(req, coupon=0.)
+    horizon = priced["time_axis"]["grid_times"][-1]
+    first_end, first_yield = curve[0]
+    expected = math.exp(-first_end * first_yield - (horizon - first_end) * curve[-1][1])
+    assert priced["price"] == round(expected, 6)
 
 
 def test_funding_changes_pv_without_changing_diffusion_or_cash_flows():

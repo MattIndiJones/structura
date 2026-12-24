@@ -302,8 +302,9 @@ def test_chaque_analytique_bascule_sur_la_vie_restante(nom, appel):
                    maturity_date=dt.date(2027, 6, 14))
     if nom == "mark_to_future":
         from fastapi import HTTPException
-        with pytest.raises(HTTPException,match='value date'):
-            appel(commun,{})
+        with pytest.raises(HTTPException, match="recalcul du prix de référence") as error:
+            appel(commun, {})
+        assert error.value.status_code == 422
         commun['value_date'] = commun['strike_date']
         # Settlement lags remain present in both inception and in-life requests.
     em = appel(commun, {})

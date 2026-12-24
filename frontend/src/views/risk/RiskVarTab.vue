@@ -84,6 +84,20 @@
           — univers fixe après exclusion de {{ varExcludedDeals.length }} deal(s) dans tous les scénarios.
         </span>
       </div>
+      <p v-if="varPublishedScope" class="text-xs text-slate-400">
+        {{ varFxCoverage ? 'Le change de conversion est choqué conjointement avec les cours. Les taux d’intérêt restent figés.'
+          : pf.varStudy.params?.fx_model === 'eur-only' ? 'Périmètre en EUR. Les taux d’intérêt restent figés.'
+            : pf.varStudy.params?.fx_model ? 'Le périmètre calculable ne comporte pas de devise étrangère.'
+              : 'Archive à change de conversion et taux figés.' }}
+      </p>
+      <div v-if="varFxCoverage" class="flex flex-wrap gap-3 text-xs text-slate-400" aria-label="Couverture des dates de change">
+        <span>Change {{ varFxCoverage.currencies.map(currency => currency + '/EUR').join(', ') }}</span>
+        <span v-if="pf.varStudy.params.method !== 'parametric'">Historique {{ varFxCoverage.historical_joint }}/{{ varFxCoverage.historical_expected }} horizons appariés</span>
+        <span v-if="pf.varStudy.params.method !== 'historical'">Calibration paramétrique {{ varFxCoverage.parametric_joint }}/{{ varFxCoverage.parametric_expected }} horizons appariés</span>
+        <template v-for="(quote, currency) in pf.varStudy.params.fx_inputs" :key="currency">
+          <span v-if="quote.rate != null">Référence {{ currency }}/EUR <SensitiveValue>{{ quote.effective_date }}</SensitiveValue></span>
+        </template>
+      </div>
 
       <div v-if="pf.varStudy.params?.market_data"
         class="text-[10px] text-slate-500 font-mono">
@@ -180,7 +194,7 @@
         <div v-for="deal in varExcludedDeals" :key="`${deal.phase}-${deal.deal_id}`">
           <DealReferenceLink :deal-id="deal.deal_id" :reference="deal.reference"
                              class="font-mono text-blue-400" />
-          — {{ deal.reason }}
+          — <SensitiveValue>{{ typeof deal.reason === 'string' ? deal.reason : deal.reason?.message ?? 'Valorisation indisponible.' }}</SensitiveValue>
         </div>
       </div>
     </template>
@@ -229,6 +243,7 @@ const {
 } = useRiskContext()
 
 const openScenario = ref(null)
+const varFxCoverage = computed(() => pf.varStudy?.params?.fx_coverage)
 const worstScenarios = computed(() => {
   const result = varPublishedScope.value
   return ['historical', 'parametric'].flatMap(method => result?.[method]?.worst_scenarios

@@ -14,7 +14,10 @@ const loading = ref(false)
 const submitting = ref(false)
 const confirmed = ref(false)
 const nettingSetId = ref('')
-const isOtc = computed(() => review.value?.legal_context?.transaction_format?.toUpperCase() === 'OTC')
+const isOtc = computed(() => review.value?.legal_context?.transaction_format?.trim().toUpperCase() === 'OTC')
+const eligibleSets = computed(() => (review.value?.netting_sets ?? []).filter(set => !set.reason))
+const rejectedSets = computed(() => (review.value?.netting_sets ?? []).filter(set => set.reason))
+const canBook = computed(() => !isOtc.value || eligibleSets.value.some(set => String(set.id) === nettingSetId.value))
 
 async function load() {
   loading.value = true
@@ -31,7 +34,7 @@ async function load() {
 }
 
 async function book() {
-  if (submitting.value || !confirmed.value || !review.value) return
+  if (submitting.value || !confirmed.value || !review.value || !canBook.value) return
   submitting.value = true
   error.value = ''
   try {
@@ -77,13 +80,24 @@ watch(() => route.params.rfqId, load, { immediate: true })
       <p>{{ review.terms.underlyings.map(u => `${u.name} (${u.ticker})`).join(', ') }}</p>
       <details><summary>Contrat PayScript et paramètres</summary><SensitiveValue mode="blur"><pre>{{ review.terms.script }}</pre><pre>{{ review.terms.parameters }}</pre><pre>{{ review.terms.resolved_events }}</pre></SensitiveValue></details>
       <form @submit.prevent="book">
-        <label v-if="isOtc">Netting set OTC — accord effectif requis
-          <input v-model="nettingSetId" type="number" min="1" step="1" class="input" required :disabled="submitting" />
-        </label>
-        <p v-if="isOtc">L’accord doit être actif à la date de traitement, couvrir ce produit et cette devise, et porter le CSA requis par la relation bilatérale.</p>
+        <template v-if="isOtc">
+          <label>Accord OTC et ensemble de compensation
+            <select v-model="nettingSetId" class="input" required :disabled="submitting || !eligibleSets.length">
+              <option value="">Sélectionner un ensemble admissible</option>
+              <option v-for="set in eligibleSets" :key="set.id" :value="String(set.id)">
+                {{ [set.name, set.agreement, set.currency].filter(Boolean).join(' · ') }}
+              </option>
+            </select>
+          </label>
+          <p v-if="!eligibleSets.length" role="status">Aucun ensemble admissible pour cette contrepartie, ce produit et cette date.</p>
+          <details v-if="rejectedSets.length">
+            <summary>Ensembles non admissibles ({{ rejectedSets.length }})</summary>
+            <ul><li v-for="set in rejectedSets" :key="set.id">{{ set.name }} · {{ set.reason }}</li></ul>
+          </details>
+        </template>
         <label class="confirmation"><input v-model="confirmed" type="checkbox" :disabled="submitting" />J’ai vérifié le contrat, la réponse retenue et la preuve de calcul conservée.</label>
         <p>Le booking applique les contrôles de contrat, de cotation, de crédit et d’unicité. Si le dossier change, rechargez cette revue.</p>
-        <button class="btn-primary" :disabled="!confirmed || submitting || !review.counterparty">{{ submitting ? 'Booking en cours…' : 'Confirmer le booking' }}</button>
+        <button class="btn-primary" :disabled="!confirmed || submitting || !review.counterparty || !canBook">{{ submitting ? 'Booking en cours…' : 'Confirmer le booking' }}</button>
       </form>
     </template>
   </div>
@@ -96,7 +110,7 @@ dt { color: var(--text-muted, #64748b); } dd { margin: 0; }
 .fingerprint { overflow-wrap: anywhere; font-family: monospace; }
 pre { overflow: auto; max-height: 260px; white-space: pre-wrap; }
 form { margin-top: 20px; } label { display: block; margin: 12px 0; }
-.input { max-width: 160px; margin-left: 12px; }
+.input { display: block; width: min(100%, 28rem); margin-top: 4px; }
 .confirmation { display: flex; gap: 8px; align-items: center; }
 .review-error { color: #b91c1c; }
 @media (max-width: 600px) { dl { grid-template-columns: 1fr; } dd { margin-bottom: 8px; } }

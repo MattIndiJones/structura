@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from datetime import date, datetime
+from hashlib import sha256
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,7 +20,7 @@ from backend.app.core.valuation_context import (
 from backend.app.db.database import get_session
 from backend.app.db.product_migrations import migrate_product_links
 from backend.app.db.models import (
-    Counterparty, Deal, ProductCalculationRun, ProductRecord,
+    AuditEvent, Counterparty, Deal, DealEvent, Document, OfficialFixingVersion, ProductCalculationRun, ProductRecord,
     ProductTermsVersion, RfqRequest, User,
 )
 from backend.app.services.product_receipts import signed_receipt
@@ -631,6 +633,161 @@ def test_document_product_est_telechargeable_et_historique(product_client):
 
     refreshed = product_client.get(f"/api/products/{product['product_id']}").json()
     assert refreshed["documents"][-1]["kind"] == "DOCUMENT"
+
+
+def _book_for_final_terms(client, *, level=4162.5):
+    pricing_input = _pricing_input()
+    receipt = signed_receipt(build_pricing_receipt(PricingRequest.model_validate(pricing_input), 0.9825),
+                             secret=receipt_signing_secret(), result={"price": 0.9825})
+    response = client.post("/api/deals", json={
+        "sens": "vente", "contrepartie": "Banque Test", "counterparty_id": 1, "devise": "EUR",
+        "nominal": 1_000_000, "fair_value": 98.25, "price_traded": 98.20,
+        "trade_date": "2026-09-14", "strike_date": "2026-09-14", "value_date": "2026-09-16",
+        "maturity_date": "2027-09-14", "payment_date": "2027-09-16", "T": 1.0,
+        "underlyings": [{"name": "SX5E", "ticker": "^STOXX50E", "ccy": "EUR", "s0_abs": level}],
+        "observation_times": [1.0], "script_snapshot": pricing_input["script"],
+        "market_snapshot": {}, "pricing_receipt": receipt,
+        "transaction_format": "EMTN", "instrument_family": "NOTE",
+    })
+    assert response.status_code == 201, response.text
+    deal = response.json()
+    return deal, {"deal_id": deal["id"], "expected_contract_version": deal["contract_version"],
+                  "expected_product_terms_version": deal["product_terms_version"]}
+
+
+def test_final_terms_pins_booking_pdf_and_versions(product_client, monkeypatch):
+    from reportlab import rl_config
+    from backend.app.api import deals
+    from backend.tests.test_economic_amendments import approved, DECISION
+
+    monkeypatch.setattr(rl_config, "pageCompression", 0)
+    deal, request = _book_for_final_terms(product_client)
+    endpoint = "/api/documents/final-terms"
+    response = product_client.post(endpoint, json=request)
+    assert response.status_code == 200, response.text
+    v1 = response.json()
+    url = f"/api/documents/{v1['id']}/download"
+    assert v1["doc_type"] == "termsheet_final" and v1["product_id"] == deal["product_id"]
+    assert v1["metadata"]["contract_version"] == 1
+    assert v1["product_terms_version"] == request["expected_product_terms_version"]
+    assert product_client.post(endpoint, json=request).json()["id"] == v1["id"]
+    assert product_client.get("/api/documents?asset=equity").json() == [v1]
+    pdf1 = product_client.get(url)
+    assert pdf1.headers["content-type"] == "application/pdf"
+    assert pdf1.content.startswith(b"%PDF-")
+    assert sha256(pdf1.content).hexdigest() == v1["metadata"]["pdf_sha256"]
+    for text_pdf in (b"Banque Test", b"4 162,5", b"98,2 %", b"14/09/2027", b"PAY 1"):
+        assert text_pdf in pdf1.content
+    assert b"98,25" not in pdf1.content  # The internal fair value is not a term.
+    assert product_client.delete(f"/api/documents/{v1['id']}").status_code == 409
+
+    session = product_client.session
+    user = product_client.current["user"]
+    user.role = "admin"
+    session.add(user)
+    session.commit()
+    booked = session.get(Deal, deal["id"])
+    request_id = approved(session, booked, user)
+    amended = deals.apply_amendment(booked.id, request_id, DECISION, user, session)["deal"]
+    assert amended["contract_version"] == 2
+    assert product_client.post(endpoint, json=request).status_code == 409
+    request.update(expected_contract_version=2, expected_product_terms_version=amended["product_terms_version"])
+    latest = product_client.post(endpoint, json=request)
+    assert latest.status_code == 200, latest.text
+    v2 = latest.json()
+    assert v2["id"] != v1["id"] and "Deal v2" in v2["title"]
+    assert product_client.get(url).content == pdf1.content
+    assert b"1 400 000" in product_client.get(f"/api/documents/{v2['id']}/download").content
+    audits = session.exec(select(AuditEvent).where(AuditEvent.action == "PRODUCT_FINAL_TERMS_RETAINED")).all()
+    assert len(audits) == 2
+
+
+def test_final_terms_checks_access_and_refuses_tampered_archive(product_client, tmp_path):
+    deal, request = _book_for_final_terms(product_client)
+    endpoint = "/api/documents/final-terms"
+    assert product_client.post(endpoint, json={**request, "expected_product_terms_version": 9}).status_code == 409
+    response = product_client.post(endpoint, json=request)
+    assert response.status_code == 200, response.text
+    document_id = response.json()["id"]
+    url = f"/api/documents/{document_id}/download"
+
+    product_client.current["user"] = product_client.users["bob"]
+    assert product_client.post(endpoint, json=request).status_code == 404
+    assert product_client.get(url).status_code == 404
+    assert product_client.get("/api/documents", params={"deal_id": deal["id"]}).json() == []
+
+    alice = product_client.users["alice"]
+    alice.role = "checker"
+    product_client.current["user"] = alice
+    assert product_client.post(endpoint, json=request).status_code == 403
+    assert product_client.get(url).status_code == 200
+
+    stored = product_client.session.get(Document, document_id)
+    (tmp_path / "documents" / stored.file_path).write_bytes(b"%PDF-tampered")
+    assert product_client.get(url).status_code == 409
+
+
+def test_final_terms_with_missing_initial_level_keeps_library_empty(product_client):
+    _, request = _book_for_final_terms(product_client, level=None)
+    response = product_client.post("/api/documents/final-terms", json=request)
+    assert response.status_code == 422, response.text
+    assert "niveau initial" in response.json()["detail"]
+    assert product_client.get("/api/documents").json() == []
+
+
+def test_final_terms_fixes_only_the_governed_strike_and_keeps_old_pdf(product_client, monkeypatch):
+    from backend.app.api import documents
+    from reportlab import rl_config
+
+    monkeypatch.setattr(documents, "business_today", lambda: date(2026, 9, 20))
+    monkeypatch.setattr(rl_config, "pageCompression", 0)
+    deal, request = _book_for_final_terms(product_client, level=None)
+    session = product_client.session
+    event = session.exec(select(DealEvent).where(DealEvent.deal_id == deal["id"], DealEvent.t_years == 0)).one()
+
+    def official_version(version, level, status, previous=None):
+        value = json.dumps({"SX5E": level})
+        proof = str(version) * 64
+        row = OfficialFixingVersion(
+            deal_id=deal["id"], deal_event_id=event.id, version=version, status=status,
+            supersedes_id=previous, spots_json=value, provider="TEST", source_type="EXCHANGE",
+            external_reference=f"OFFICIAL-{version}", observed_at=datetime(2026, 9, 14, 17),
+            venue="Exchange", calendar="XPAR", timezone="Europe/Paris", evidence_sha256="e" * 64,
+            record_sha256=proof, capture_reason="Cours officiel de recette", entered_by=1,
+        )
+        session.add(row)
+        session.flush()
+        event.status = "observé"
+        event.fixing_status = status
+        event.spots_json = value
+        event.current_fixing_version_id = row.id
+        event.fixing_record_sha256 = proof
+        session.add(event)
+        session.commit()
+        return row.id
+
+    endpoint = "/api/documents/final-terms"
+    pending = official_version(1, 4150, "RECEIVED")
+    assert product_client.post(endpoint, json=request).status_code == 409
+    assert product_client.get("/api/documents").json() == []
+
+    fixed = official_version(2, 4162.5, "VALIDATED", pending)
+    initial = product_client.post(endpoint, json=request)
+    assert initial.status_code == 200, initial.text
+    v2 = initial.json()
+    proof = v2["metadata"]["initial_fixing"]
+    assert (proof["version_id"], proof["version"], proof["event_date"]) == (fixed, 2, "2026-09-14")
+    old_url = f"/api/documents/{v2['id']}/download"
+    pdf2 = product_client.get(old_url).content
+    assert b"4 162,5" in pdf2 and b"Fixing officiel du 14/09/2026" in pdf2
+
+    official_version(3, 4172, "APPLIED", fixed)
+    updated = product_client.post(endpoint, json=request)
+    assert updated.status_code == 200, updated.text
+    v3 = updated.json()
+    assert v3["id"] != v2["id"] and "Fixing v3" in v3["title"]
+    assert b"4 172" in product_client.get(f"/api/documents/{v3['id']}/download").content
+    assert product_client.get(old_url).content == pdf2
 
 
 def test_migration_pose_une_protection_sql_sur_les_versions(product_client):

@@ -1,5 +1,6 @@
 """Operational booking from retained evidence; private inputs stay server-side."""
 import json
+from types import SimpleNamespace
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -91,23 +92,50 @@ def _context(session, rfq_id, user):
     from .legal_identity import active_counterparty
     legal = (active_counterparty(session, json.loads(agreement.snapshot_json)["counterparty_id"]) if agreement
              else _counterparty(session, rfq, quote))
-    counterparty = legal.name
     token = json_transport_fingerprint({"rfq": rfq.model_dump(mode="json"),
         "quote": quote.model_dump(mode="json"), "evidence": evidence.receipt_json,
         "agreement": agreement.model_dump(mode="json") if agreement else None,
-        "counterparty": counterparty, "trade_date": business_today().isoformat()})
-    return rfq, evidence, receipt, quote, agreement, counterparty, token
+        "counterparty": {"id": legal.id, "name": legal.name}, "trade_date": business_today().isoformat()})
+    return rfq, evidence, receipt, quote, agreement, legal, token
+
+
+def _review_otc_sets(session, user, rfq, legal, currency, as_of):
+    from ..core.ccr.service import enforce_otc_documentation, records
+
+    configuration = records(session, user, legal.id)
+    agreements = {row["id"]: row["data"] for row in configuration["agreements"]}
+    candidates = []
+    for row in configuration["netting-sets"]:
+        data = row["data"]
+        terms = SimpleNamespace(transaction_format=rfq.transaction_format, instrument_family=rfq.instrument_family,
+                                documentation_reference=rfq.documentation_reference, counterparty_id=legal.id,
+                                ccr_netting_set_id=row["id"], devise=currency, product_type=rfq.template_type)
+        candidate = {"id": row["id"], "name": data["netting_set_id"], "currency": data["currency"],
+                     "agreement": agreements.get(data["master_agreement_id"], {}).get("agreement_id"),
+                     "reason": None}
+        try:
+            enforce_otc_documentation(session, user, terms, as_of)
+        except HTTPException as exc:
+            if exc.status_code != 422:
+                raise
+            candidate["reason"] = exc.detail
+        candidates.append(candidate)
+    return sorted(candidates, key=lambda row: (row["reason"] is not None, row["name"], row["id"]))
 
 
 def review(session, rfq_id, user):
-    rfq, evidence, receipt, quote, agreement, counterparty, token = _context(session, rfq_id, user)
+    rfq, evidence, receipt, quote, agreement, legal, token = _context(session, rfq_id, user)
     product = load_product(session, rfq.product_id, terms_version=rfq.product_terms_version)
+    params = json.loads(rfq.params_json)
+    trade_date = business_today()
+    otc = (rfq.transaction_format or "").strip().upper() == "OTC"
     return {"rfq_id": rfq.id, "reference": rfq.reference, "name": rfq.name,
             "terms": product.terms.model_dump(mode="json"), "terms_version": rfq.product_terms_version,
-            "nominal": json.loads(rfq.params_json).get("notional"),
+            "nominal": params.get("notional"),
             "side": "vente" if rfq.sens == "achat" else "achat",
-            "counterparty": counterparty, "counterparty_id": (json.loads(agreement.snapshot_json)["counterparty_id"] if agreement else quote.counterparty_id), "price_traded": quote.price,
-            "trade_date": business_today().isoformat(), "review_token": token,
+            "counterparty": legal.name, "counterparty_id": legal.id, "price_traded": quote.price,
+            "trade_date": trade_date.isoformat(), "review_token": token,
+            "netting_sets": _review_otc_sets(session, user, rfq, legal, params["currency"], trade_date) if otc else [],
             "legal_context": {key: getattr(rfq, key) for key in
                 ("transaction_format", "instrument_family", "documentation_reference")},
             "calculation": {"calculated_at": receipt["calculated_at"], "input_hash": evidence.input_hash,
@@ -123,20 +151,20 @@ def book(session, rfq_id, user, command, *, book_deal):
     lock_rfq_organization(session, rfq_id, user, "book")
     session.execute(update(RfqRequest).where(RfqRequest.id == rfq_id).values(id=rfq_id))
     session.expire_all()
-    rfq, evidence, receipt, quote, agreement, counterparty, token = _context(session, rfq_id, user)
+    rfq, evidence, receipt, quote, agreement, legal, token = _context(session, rfq_id, user)
     if token != command.review_token:
         raise HTTPException(409, "Le dossier a changé depuis la revue. Rechargez-le avant de booker.")
-    if not counterparty:
+    if not legal.name:
         raise HTTPException(422, "La réponse retenue doit désigner une contrepartie éligible.")
     from ..core.booking_contract import DealCreate
     priced = receipt["pricing_input"]
     params = json.loads(rfq.params_json)
     body = DealCreate(
-        counterparty_id=(json.loads(agreement.snapshot_json)["counterparty_id"] if agreement else quote.counterparty_id),
+        counterparty_id=legal.id,
         product_id=rfq.product_id, product_terms_version=rfq.product_terms_version,
         rfq_id=rfq.id, execution_agreement_id=agreement.id if agreement else None,
         ccr_netting_set_id=command.ccr_netting_set_id,
-        sens="vente" if rfq.sens == "achat" else "achat", contrepartie=counterparty,
+        sens="vente" if rfq.sens == "achat" else "achat", contrepartie=legal.name,
         devise=params["currency"], product_type=rfq.template_type, nominal=params["notional"],
         fair_value=receipt["price_pct"], price_traded=quote.price,
         trade_date=business_today().isoformat(), strike_date=priced["strike_date"],

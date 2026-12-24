@@ -17,7 +17,7 @@ from ...core.payscript.engine import derniere_fenetre, eval_script_on_history
 from ...core.inlife_valuation import _engine_underlyings
 from ...core.simulation_grid import snapshot_grid
 from ...core.market_snapshot import snapshot_rate
-from ...core.schemas import ReinvestScanRequest, ReinvestProposalRequest
+from ...core.schemas import REINVEST_PROPOSAL_MIN_PATHS, ReinvestScanRequest, ReinvestProposalRequest
 from ...core.valuation_context import ValuationContext, funding_from_market_snapshot
 from ...services.business_access import can_read_deal as _can_access_deal
 from ._router import router
@@ -448,19 +448,30 @@ def reinvest_proposal_endpoint(
         raise HTTPException(404, "Deal introuvable")
     from ...services import archived_documents as archives
     study = None
-    if req.study_preview:
+    if req.study_preview is not None:
         study = archives.verify_preview(req.study_preview, deal, current, purpose="STUDY")
-        if req.ticker not in [row["ticker"] for row in study["data"]["results"]]:
+        _require_proposal_paths(study)
+        candidate = next((row for row in study["data"]["results"] if row["ticker"] == req.ticker), None)
+        if candidate is None:
             raise HTTPException(422, "Le candidat ne figure pas parmi les alternatives retenues de cette étude.")
         material = ("param_name", "target_price", "lo", "hi", "T", "N", "model", "vol_period", "param_overrides")
         request_values = req.model_dump(mode="json")
-        if any(request_values.get(key) != study["request"].get(key) for key in material):
+        signed_request = study["request"]
+        if any(key not in signed_request or (key in req.model_fields_set and request_values[key] != signed_request[key])
+               for key in material):
             raise HTTPException(409, "Les hypothèses ont changé depuis le scan ; relancez l'étude.")
+        req = req.model_copy(update={**{key: signed_request[key] for key in material}, "name": candidate["name"]})
     data = _reinvest_proposal_data(deal, req)
     data["study"] = study or {"data": {"results": [data["candidate"]], "excluded": []},
                               "scope": "SINGLE_CANDIDATE"}
     data["parent_archive_id"] = req.parent_archive_id
     return {**data, "preview": archives.sign_preview(data, req.model_dump(mode="json"), deal, current)}
+
+
+def _require_proposal_paths(claims: dict) -> None:
+    paths = (claims.get("request") or {}).get("N")
+    if not isinstance(paths, int) or paths < REINVEST_PROPOSAL_MIN_PATHS:
+        raise HTTPException(409, "Relancez le scan avec au moins 8 000 trajectoires pour générer une proposition.")
 
 
 @router.post("/{deal_id}/reinvest/proposal/freeze")
@@ -482,6 +493,7 @@ def freeze_reinvest_proposal(
             ArchivedDocument.kind == "REINVEST")).all():
         if json.loads(existing.data_json).get("preview_signature") == body.preview["signature"]:
             return {"archive_id": existing.id, "data": json.loads(existing.data_json)["proposal"]}
+    _require_proposal_paths(claims)
     proof = {"proposal": claims["data"], "calculation_identity": claims["calculation_identity"],
              "preview_signature": body.preview["signature"], "calculated_at": claims["created_at"],
              "product_id": claims["product_id"], "product_terms_version": claims["product_terms_version"]}

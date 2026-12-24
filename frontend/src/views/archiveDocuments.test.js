@@ -26,6 +26,20 @@ async function mount(Component){
   for(let i=0;i<20;i++)await nextTick()
 }
 
+async function prepareReinvestScan(paths = 8000) {
+  state.deal.value = { id: 1, reference: 'A', terms: [{ name: 'Coupon', kind: 'scalar', value: 0.05, is_pct: true }] }
+  Object.assign(state.form, { param_name: 'Coupon', T_years: 2, lo_display: 0, hi_display: 10 })
+  state.selectedTickers.value = ['TK1']
+  state.scanPathsRequested.value = paths
+  const candidate = { ticker: 'TK1', name: 'Titre de recette' }
+  fetch.mockImplementationOnce(async (_url, options) => reply({
+    results: [candidate], excluded: [],
+    study_preview: { claims: { request: JSON.parse(options.body) }, signature: 'study-proof' },
+  }))
+  await state.launchScan()
+  return candidate
+}
+
 it('Booking exporte le résultat sélectionné malgré une modification des dates et du mode',async()=>{
   await mount(BookingView)
   state.explainResults[1]={archive_id:'saved-explain'}
@@ -39,7 +53,7 @@ it('Booking exporte le résultat sélectionné malgré une modification des date
 
 it('une proposition est gelée avec sa preuve affichée puis exportée par identifiant',async()=>{
   await mount(ReinvestView)
-  state.deal.value={id:1,reference:'A'}
+  await prepareReinvestScan()
   const preview={claims:{data:{candidate:{solved_param:.141602}}},signature:'proof'}
   state.proposalData.value={preview}
   fetch.mockClear();fetch.mockImplementation(async url=>String(url).endsWith('/freeze')?reply({archive_id:'frozen-1'}):reply([]))
@@ -52,13 +66,36 @@ it('une proposition est gelée avec sa preuve affichée puis exportée par ident
 })
 
 it('un gel tardif ne remplace pas une autre proposition affichée',async()=>{
-  await mount(ReinvestView);state.deal.value={id:1,reference:'A'}
+  await mount(ReinvestView)
+  await prepareReinvestScan()
   state.proposalData.value={preview:{signature:'A'}}
   let resolve;fetch.mockImplementationOnce(()=>new Promise(r=>{resolve=r}))
   const pending=state.freezeProposal()
   state.proposalData.value={preview:{signature:'B'}}
   resolve(reply({archive_id:'archive-A'}));await pending
   expect(state.proposalArchiveId.value).toBe(null)
+})
+
+it('restreint les propositions aux hypothèses signées d’un scan à 8 000 trajectoires', async () => {
+  await mount(ReinvestView)
+  let candidate = await prepareReinvestScan(6000)
+  expect(state.proposalEligible.value).toBe(false)
+  fetch.mockClear()
+  await state.fetchProposal(candidate)
+  expect(fetch).not.toHaveBeenCalled()
+
+  candidate = await prepareReinvestScan(8000)
+  expect(state.proposalEligible.value).toBe(true)
+  fetch.mockClear()
+  fetch.mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ detail: 'Relancez le scan.' }) })
+  await state.fetchProposal(candidate)
+  const request = JSON.parse(fetch.mock.calls[0][1].body)
+  expect(request.N).toBe(8000)
+  expect(request.study_preview.claims.request.N).toBe(8000)
+  expect(state.proposalEligible.value).toBe(false)
+  expect(state.proposalError.value).toBe('Relancez le scan.')
+  state.form.target_price_pct = 99
+  expect(state.scanChanged.value).toBe(true)
 })
 
 it('réouvrir une archive restitue ses chiffres sans demander de pricing',async()=>{

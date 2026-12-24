@@ -196,9 +196,11 @@ symétrique, de diagonale unité et définie positive ; aucune réparation impli
 
 Depuis le lot marché du 08/10, `market` accepte `yield_curve`, `funding_curve`,
 `funding_spread` et `underlyings[].dividend_curve`. Les courbes sont des couples
-`[années, taux en fraction]`, avec au plus 30 nœuds. Les dividendes sont des buckets
-annuels consécutifs dégressifs, dont le premier rendement égale `q` ; le dernier
-bucket est prolongé. Un funding plat non nul et une courbe de funding sont exclusifs.
+`[années, taux en fraction]`, avec au plus 30 nœuds. Pour les dividendes, chaque
+maturité strictement positive et croissante marque la fin d'une tranche de rendement
+forward constant. Le premier rendement égale `q`, les valeurs sont comprises entre
+0 et 50 % et la dernière tranche est prolongée. La génération de courbes par dégressivité
+reste une convention de saisie. Un funding plat non nul et sa courbe sont exclusifs.
 Les taux plats servent de repli en l’absence de courbe.
 
 `economics` contient `upfront_fees` et `structuring_margin`, chacun nul par défaut

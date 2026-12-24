@@ -180,7 +180,7 @@ def test_scheduler_un_seul_passage_par_creneau(monkeypatch):
 
 
 def test_reconstruction_schema_en_mode_validation_ne_touche_pas_la_source(tmp_path):
-    source = tmp_path / "legacy.db"
+    source = tmp_path / "legacy # v1.db"
     engine = _engine(f"sqlite:///{source}")
     with Session(engine) as session:
         _user(session)

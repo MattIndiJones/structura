@@ -26,6 +26,7 @@ from ..core.payscript.engine import (
     run_mark_to_future, run_mtf_drilldown, MTF_MAX_BATCH, mtf_date_grid, mtf_simulation_axis,
 )
 from ..services.market_data import load_hist_prices
+from ..core.compute.interactive import with_mtf_reservation
 from ..core.compute.pricing_progress import report_pricing_progress
 from ..core.calendars import UnsupportedCurrency
 from ..core.compute_budget import (
@@ -805,6 +806,7 @@ def prepare_mtf_comparison_history(request: MtfComparisonRequest, current: User 
 
 
 @router.post('/mtf/compare')
+@with_mtf_reservation
 def mtf_comparison_endpoint(request: MtfComparisonRequest,
                             current: Annotated[User | None, Depends(get_current_pricer)] = None):
     from ..core.compute.executor import run_batch
@@ -843,6 +845,7 @@ def mtf_comparison_endpoint(request: MtfComparisonRequest,
 
 
 @router.post("/mtf")
+@with_mtf_reservation
 @with_request_grid
 def mtf_endpoint(req: MtfRequest, current: Annotated[User | None, Depends(get_current_pricer)] = None):
     """Mark-to-Future — nested Monte Carlo: distribution of future mark-to-model
@@ -1143,6 +1146,7 @@ def script_transcribe_endpoint(audio: UploadFile = File(...)):
 
 
 @router.post("/mtf/drilldown")
+@with_mtf_reservation
 @with_request_grid
 def mtf_drilldown_endpoint(req: MtfDrilldownRequest,
                            current: Annotated[User | None, Depends(get_current_pricer)] = None):

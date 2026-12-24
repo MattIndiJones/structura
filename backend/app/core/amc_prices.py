@@ -284,6 +284,29 @@ def get_fx_series(from_ccy: str, to_ccy: str, start: str | None = None, end: str
 
 
 @market_storage.consistent_read
+def cached_fx_history(from_ccy: str, to_ccy: str, start: str, end: str) -> tuple[pd.Series, dict]:
+    """Read positive dated quotes from one committed pair, without refreshing it."""
+    src, dst = from_ccy.strip().upper(), to_ccy.strip().upper()
+    if not all(re.fullmatch(r"[A-Z]{3}", currency) for currency in (src, dst)):
+        raise ValueError("Paire de devises invalide.")
+    quotes, evidence = pd.Series(dtype=float), {"source": "FX_LOCAL_CACHE"}
+    for pair, inverse in ((src + dst, False), (dst + src, True)):
+        path = market_storage.current_path(_FX_STORE / f"{pair}.parquet")
+        try:
+            frame = market_storage.validate_frame(pd.read_parquet(path), ("rate",))
+        except (OSError, ValueError, KeyError):
+            continue
+        series = frame.loc[start:end, "rate"]
+        if not series.empty and (quotes.empty or series.index[-1] > quotes.index[-1]):
+            quotes = 1.0 / series if inverse else series
+            evidence = {
+                "provider": frame.attrs.get("provider") or "YAHOO_FINANCE",
+                "source": "FX_LOCAL_CACHE", "cached_pair": pair, "inverse": inverse,
+            }
+    return quotes, evidence
+
+
+@market_storage.consistent_read
 def _stored_fx_series(from_ccy, to_ccy, start, end):
     from_ccy = from_ccy.upper().strip()
     to_ccy   = to_ccy.upper().strip()

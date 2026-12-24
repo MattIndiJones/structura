@@ -1,5 +1,5 @@
 """Reconcile economic positions, cash, risk and immutable publications."""
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 
 from fastapi import HTTPException
@@ -9,12 +9,15 @@ from sqlmodel import Session
 
 from backend.app.api.fund_contracts import SettlementEntry
 from backend.app.api.fund_movements import post_settlement
+from backend.app.core import amc_prices
 from backend.app.core.lifecycle_controls import official_input_hash
 from backend.app.db.fund_models import (
     Fund, FundCashMovement, FundDealAllocation, FundEquityTrade, FundExternalMark, FundPortfolioLink,
 )
-from backend.app.db.models import Deal, DealEvent, Entity, LifecycleProposal, OfficialFixingVersion, Portfolio, User
-from backend.app.services import fund_calculations, fund_marks
+from backend.app.db.models import (
+    Deal, DealEvent, Entity, LifecycleProposal, OfficialFixingVersion, Portfolio, User, ValuationRun,
+)
+from backend.app.services import fund_calculations, fund_marks, market_data
 from backend.app.services.fund_calculations import publish_fund_run, run_fund_process
 from backend.app.services.fund_marks import json_dict
 from backend.app.services.fund_terminal import recover_terminal_settlements
@@ -144,7 +147,7 @@ def test_publication_requires_a_snapshot_after_fund_cutoff(book, monkeypatch):
 
 def test_missing_equity_mark_blocks_internal_nav_even_with_external_mark(book, monkeypatch):
     monkeypatch.setattr(fund_marks, "local_history", lambda *_: (None, {}))
-    monkeypatch.setattr(fund_marks, "load_hist_prices", lambda *_, **__: {"prices": {}})
+    monkeypatch.setattr(market_data, "load_hist_prices", lambda *_, **__: pytest.fail("Téléchargement implicite"))
     session, fund, stock, _, actor_id = book
     session.add(FundEquityTrade(fund_id=fund.id, portfolio_id=stock.id, ticker="ABC.PA",
                                 instrument_name="Primary", currency="EUR", side="BUY", quantity=1,
@@ -163,6 +166,97 @@ def test_missing_equity_mark_blocks_internal_nav_even_with_external_mark(book, m
     assert result["scenarios"][0]["status"] == "UNAVAILABLE"
     with pytest.raises(ValueError, match="bloquants"):
         _publish(book, run)
+
+
+def test_equity_cutoff_and_revision_preserve_publication(book, monkeypatch):
+    session, fund, stock, _, actor_id = book
+    before_day = DAY - timedelta(days=1)
+    series = pd.Series([50.0, 60.0], index=pd.DatetimeIndex([before_day, DAY]))
+    source = {"currency": "EUR", "provider": "FIXTURE", "snapshot": "fixture-v1"}
+    monkeypatch.setattr(fund_marks, "local_history", lambda *_: (series, source))
+    session.add(FundEquityTrade(fund_id=fund.id, portfolio_id=stock.id, ticker="ABC.PA",
+                                instrument_name="Primary", currency="EUR", side="BUY", quantity=2,
+                                unit_price=50, trade_date=DAY, settlement_date=NEXT, broker="Fixture",
+                                external_reference="cutoff-equity", request_key="cutoff-equity", created_by=actor_id))
+    session.commit()
+    monkeypatch.setattr(fund_calculations, "business_now", lambda: datetime(2026, 2, 24, 16, tzinfo=timezone.utc))
+    preview = _process(book)
+    position = json_dict(preview.result_json)["positions"][0]
+    assert position["mtm"] == 100
+    assert position["internal_evidence"]["observation_date"] == before_day.isoformat()
+
+    monkeypatch.setattr(fund_calculations, "business_now", lambda: datetime(2026, 2, 25, 16, tzinfo=timezone.utc))
+    source["published_at"] = "2026-02-24T17:15:00Z"
+    late = _process(book)
+    position = json_dict(late.result_json)["positions"][0]
+    assert position["mtm"] == 100
+    assert position["internal_evidence"]["rejected_at_cutoff"][DAY.isoformat()]["observed_at"] == (
+        "2026-02-24T17:15:00+00:00")
+    source["published_at"] = "2026-02-24T16:45:00Z"
+    first = _process(book)
+    frozen = first.result_json
+    assert json_dict(frozen)["positions"][0]["mtm"] == 120
+    assert _publish(book, first).version == 1
+
+    series.loc[pd.Timestamp(DAY)] = 62
+    source["snapshot"] = "fixture-v2"
+    changed = _process(book)
+    assert changed.context_hash != first.context_hash
+    assert json_dict(changed.result_json)["positions"][0]["mtm"] == 124
+    assert first.result_json == frozen
+    assert _publish(book, first).version == 1
+    assert _publish(book, changed).version == 2
+
+
+def test_daily_fx_is_pinned_before_cutoff_without_download(book, monkeypatch, tmp_path):
+    session, fund, stock, _, actor_id = book
+    monkeypatch.setattr(amc_prices, "_FX_STORE", tmp_path)
+    monkeypatch.setattr(amc_prices, "get_fx_series", lambda *_a, **_kw: pytest.fail("Téléchargement implicite"))
+    session.add(FundCashMovement(fund_id=fund.id, portfolio_id=stock.id, currency="USD", amount=100,
+                                 kind="DEPOSIT", effective_date=DAY, reference="USD",
+                                 request_key="fx-cutoff", created_by=actor_id))
+    session.commit()
+    rates = pd.DataFrame({"rate": [0.9, 1.2]}, index=pd.DatetimeIndex([DAY - timedelta(days=1), DAY]))
+    rates.to_parquet(tmp_path / "USDEUR.parquet")
+    first = _process(book)
+    snapshot = json_dict(first.result_json)
+    assert snapshot["totals"]["nav"] == pytest.approx(2090)
+    assert snapshot["fx"]["USD"]["cutoff_basis"] == "UTC_DAY_END"
+    assert json_dict(first.context_json)["market_inputs"]["fx"]["USD"] == snapshot["fx"]["USD"]
+    _publish(book, first)
+
+    rates.loc[rates.index[0], "rate"] = 0.95
+    rates.to_parquet(tmp_path / "USDEUR.parquet")
+    changed = _process(book)
+    assert changed.id != first.id
+    assert json_dict(changed.result_json)["totals"]["nav"] == pytest.approx(2095)
+    rates.iloc[1:].to_parquet(tmp_path / "USDEUR.parquet")
+    missing = _process(book)
+    assert json_dict(missing.result_json)["totals"]["nav"] is None
+
+
+def test_archive_uses_observation_time_instead_of_calculation_time(book):
+    session, fund, _, _, actor_id = book
+    deal = Deal(reference="Time evidence", user_id=actor_id, entity_id=fund.entity_id)
+    session.add(deal)
+    session.flush()
+    previous_id = None
+    for calculation_day, stamp in ((26, "16:45"), (27, "17:15")):
+        payload = {"valuation_date": DAY.isoformat(), "mtm": 0.99, "market_used": {"data": {
+            "contractual_history": {"effective_dates": {"ABC.PA": DAY.isoformat()},
+                                    "observed_at": f"2026-02-24T{stamp}:00Z"},
+        }}}
+        run = ValuationRun(deal_id=deal.id, user_id=actor_id, run_type="MTM", contract_version=deal.contract_version,
+                           context_hash=f"archive-{calculation_day}", created_at=datetime(2026, 2, calculation_day),
+                           result_json=json.dumps(payload))
+        session.add(run)
+        session.flush()
+        if previous_id is None:
+            previous_id = run.id
+    close = fund_marks.FundMarks(session, fund.id, "EUR", DAY, fund_calculations.fund_cutoff(fund, DAY),
+                                  {deal.id}, set())
+    matched, _ = close.matching_run(deal, "MTM")
+    assert matched.id == previous_id
 
 
 def test_recalled_unpaid_note_leaves_risk_and_retains_issuer_receivable(book):

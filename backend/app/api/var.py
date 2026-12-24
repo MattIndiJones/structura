@@ -18,19 +18,23 @@ from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
+import numpy as np
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 from ..db.database import get_session
-from ..runtime import consultation_mode
+from ..runtime import business_today, consultation_mode
 from ..core.risk_scope import HistoryDataScope, archived_data_scope
 from ..db.models import Deal, Portfolio, ComputeBatch, ComputeJob, User, position_sign
 from .auth import get_current_user
 from ..services.market_data import load_hist_prices
-from ..core.amc_prices import fx_rate_to
+from ..core.amc_prices import cached_fx_history
+from ..core.market_policy import freshness
+from ..core.market_storage import read_view
 from ..core.compute.batch_worker import VAR_JOB_KIND
 from ..core.compute.queue_store import enqueue_batch
 from ..core.var_engine import (
-    PARAMETRIC_VOL_MODEL, MarketScenario, build_deal_scenario_base, apply_scenario_to_deal_base,
+    FX_SCENARIO_MODEL, PARAMETRIC_VOL_MODEL, VAR_VOL_WINDOW, MarketScenario,
+    build_deal_scenario_base, apply_scenario_to_deal_base, fx_horizon_returns, parametric_return_window,
     generate_historical_scenarios, generate_parametric_scenarios, aggregate_var, average_var_tail, var_tail_weights,
 )
 from ..core.compute_budget import estimate_var_portfolio
@@ -43,7 +47,7 @@ XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.s
 class VarRequest(BaseModel):
     data_scope: Literal["PRODUCTION", "UAT"] = "PRODUCTION"
     method: Literal["historical", "parametric", "both"] = "both"
-    confidence: float = 0.95
+    confidence: float = Field(default=0.95, gt=0, lt=1)
     horizon_days: int = Field(default=1, ge=1, le=20)
     lookback_years: float = Field(default=5.0, ge=0.5, le=10.0)
     n_parametric: int = Field(default=2000, ge=100, le=5000)
@@ -143,6 +147,7 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict, *, tail_deal_ids: 
     included_by_id = {item.get("deal_id"): item for item in included
                       if item.get("deal_id") is not None}
     records = {}
+    fx_impacts = {}
     priced_jobs = {}
     failures_by_deal: dict[int, list[dict]] = {}
     unattributed_errors = []
@@ -177,9 +182,19 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict, *, tail_deal_ids: 
             continue
         try:
             result = json.loads(job.result_json or "{}")
-            delta_pts = float(result["price"]) - float(meta["mtm_before"])
-            delta_eur = (delta_pts * float(meta["nominal"]) * float(meta["fx_rate"])
-                         * float(meta.get("position_sign", 1.0)))
+            price, before = float(result["price"]), float(meta["mtm_before"])
+            nominal, rate = float(meta["nominal"]), float(meta["fx_rate"])
+            direction = float(meta.get("position_sign", 1.0))
+            if params.get("fx_model") == FX_SCENARIO_MODEL:
+                shocked_rate = float(meta["fx_rate_shocked"])
+                if not (math.isfinite(shocked_rate) and shocked_rate > 0):
+                    raise ValueError("Taux de change sous choc invalide.")
+                # Translate local P&L at initial FX, then translate the shocked
+                # local position at the FX difference (includes the cross term).
+                fx_impacts[pair] = price * nominal * (shocked_rate - rate) * direction
+            delta_eur = ((price - before) * nominal * rate * direction) + fx_impacts.get(pair, 0)
+            if not math.isfinite(delta_eur) or not math.isfinite(rate) or rate <= 0:
+                raise ValueError("P&L ou taux de change initial invalide.")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             fail(deal_id, scenario_key, f"Résultat de job VaR inexploitable : {exc}", job)
             records[pair] = None
@@ -220,6 +235,7 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict, *, tail_deal_ids: 
                 "scenario_key": key,
                 "method": scenario.get("method"),
                 "delta_eur": sum(values),
+                **{field: scenario[field] for field in ("fx_pct", "start_date", "end_date") if field in scenario},
             })
         references = {deal_id: included_by_id[deal_id].get("reference") or str(deal_id)
                       for deal_id in deal_ids}
@@ -244,11 +260,16 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict, *, tail_deal_ids: 
                     key = bucket["scenario_key"]
                     for deal_id, tail in tails.items():
                         loss = -records[(key, deal_id)]
+                        currency = included_by_id[deal_id].get("currency")
+                        fx_shock = bucket.get("fx_pct", {}).get(currency)
                         tail.append({
                             "scenario_key": key, "rank": rank, "weight": weight,
                             "portfolio_loss_eur": -bucket["delta_eur"], "deal_loss_eur": loss,
                             "gap_impact_eur": weight * loss * sign,
                             "shocks": _scenario_shocks([priced_jobs[(key, deal_id)]]),
+                            **({"fx_pct": {currency: fx_shock} if fx_shock is not None else {},
+                                "fx_delta_eur": fx_impacts[(key, deal_id)]}
+                               if (key, deal_id) in fx_impacts else {}),
                         })
                 summary["es_tails"] = tails
             summary["worst_scenarios"] = []
@@ -258,7 +279,9 @@ def _aggregate_var_jobs(jobs: list[ComputeJob], params: dict, *, tail_deal_ids: 
                     **bucket, "delta_eur": round(bucket["delta_eur"], 2),
                     "deal_impacts": [
                         {"deal_id": deal_id, "reference": references[deal_id],
-                         "delta_eur": round(records[(key, deal_id)], 2)}
+                         "delta_eur": round(records[(key, deal_id)], 2),
+                         **({"fx_delta_eur": round(fx_impacts[(key, deal_id)], 2)}
+                            if (key, deal_id) in fx_impacts else {})}
                         for deal_id in deal_ids
                     ],
                     "shocks": _scenario_shocks([priced_jobs[(key, deal_id)] for deal_id in deal_ids]),
@@ -338,6 +361,21 @@ def _same_var_measures(before: dict, after: dict) -> bool:
     return all(before.get(key) == after.get(key) for key in ("var_eur", "es_eur", "n_scenarios"))
 
 
+def _var_fx_input(currency: str, start: str, as_of: date) -> tuple[dict[str, float], dict]:
+    try:
+        rates, source = cached_fx_history(currency, "EUR", start, as_of.isoformat())
+    except ValueError:
+        return {}, {"rate": None, "status": "INVALID_CURRENCY_PAIR"}
+    observations = {stamp.date().isoformat(): float(value) for stamp, value in rates.items()}
+    effective = next(reversed(observations), None)
+    quality = freshness(effective, as_of, "reporting_fx")
+    return observations, {
+        **source, **quality,
+        "rate": observations[effective] if quality["qualified"] else None,
+        "series_hash": canonical_fingerprint(observations) if observations else None,
+    }
+
+
 def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
                        label: str, body: VarRequest, *,
                        scope: str = "global", portfolio_id: int | None = None) -> dict:
@@ -348,23 +386,36 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
     bases = []
     skipped = []
     tickers: set[str] = set()
+    as_of = business_today()
+    end = as_of.isoformat()
+    start = (as_of - timedelta(days=round(body.lookback_years * 365.25) + 60)).isoformat()
+    currencies = {(deal.devise or "").strip().upper() for deal in deals} - {"EUR"}
+    # Pin all FX pairs to one cache revision for the study.
+    with read_view():
+        fx_inputs = {currency: _var_fx_input(currency, start, as_of) for currency in sorted(currencies)}
     for d in deals:
         base = build_deal_scenario_base(d, session, body.n_paths_per_scenario)
         if base.get("skipped"):
             skipped.append({**_deal_descriptor(d), "reason": base["reason"]})
             continue
-        fx_rate = fx_rate_to(d.devise, "EUR")
+        currency = (d.devise or "").strip().upper()
+        fx_rate = 1.0 if currency == "EUR" else fx_inputs[currency][1]["rate"]
         if fx_rate is None:
             # A VaR is a loss expressed in euros. Converting at parity because
             # the rate was missing understates the tail by whatever the real
             # rate happens to be — silently, and precisely on the figure a
             # limit is checked against. Skipped and named, like any other
             # deal this run cannot value.
-            skipped.append({**_deal_descriptor(d),
-                            "reason": f"Taux de change {d.devise}/EUR indisponible."})
+            evidence = fx_inputs[currency][1]
+            skipped.append({
+                **_deal_descriptor(d),
+                "reason": {"code": "VAR_FX_RATE_UNAVAILABLE",
+                           "message": f"Taux de change {(currency or 'devise non renseignée')}/EUR indisponible dans le cache.",
+                           "fx_status": evidence["status"], "effective_date": evidence.get("effective_date")},
+            })
             continue
         base["fx_rate"] = fx_rate
-        base["currency"] = d.devise
+        base["currency"] = currency
         # Carried into each job's _meta so the aggregation, which runs long
         # after the deal rows are out of scope, still knows which way the
         # position points. A book of offsetting longs and shorts otherwise
@@ -386,6 +437,8 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
         "requested_deals": requested_deals,
         "included_deals": included_deals,
         "preflight_exclusions": skipped,
+        "fx_model": FX_SCENARIO_MODEL if fx_inputs else "eur-only",
+        "fx_inputs": {currency: evidence for currency, (_, evidence) in fx_inputs.items()},
         "data_providers": sorted({
             base.get("data_provider") for base in bases
             if base.get("data_provider")
@@ -413,14 +466,11 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
         }
 
     ticker_list = sorted(tickers)
-    # Buffer past the requested lookback for the rolling vol/corr window
-    # (generate_historical_scenarios/calibrate_comovement need ~1 month of
-    # history before the window they actually use starts).
-    start = (date.today() - timedelta(days=round(body.lookback_years * 365.25) + 60)).isoformat()
+    fx_prices = {currency: fx_inputs[currency][0]
+                 for currency in sorted({base["currency"] for base in bases} - {"EUR"})}
     scenarios = []
     if ticker_list:
-        px_data = load_hist_prices(
-            ticker_list, start, date.today().isoformat(), adjusted=True)
+        px_data = load_hist_prices(ticker_list, start, end, adjusted=True)
         if "error" in px_data:
             raise HTTPException(422, px_data["error"])
         dates_list, prices = px_data["dates"], px_data["prices"]
@@ -431,21 +481,55 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
                 "age_sessions", "warnings", "fetched_at",
             ) if key in px_data
         }
+    else:
+        prices = {}
+        first = date.fromisoformat(start)
+        dates_list = [
+            day.isoformat() for offset in range((as_of - first).days + 1)
+            if (day := first + timedelta(days=offset)).weekday() < 5
+        ] if fx_prices else []
+
+    fx_returns = fx_horizon_returns(fx_prices, dates_list, body.horizon_days)
+    if fx_returns:
+        valid = np.isfinite(np.stack(list(fx_returns.values()))).all(axis=0)
+        history_start = max(VAR_VOL_WINDOW - 1 if ticker_list else 0,
+                            len(valid) - round(body.lookback_years * 252))
+        history = valid[history_start:]
+        parametric_sample = valid[-parametric_return_window(body.lookback_years):]
+        common_params["fx_coverage"] = {
+            "currencies": sorted(fx_returns),
+            "historical_expected": len(history),
+            "historical_joint": int(history.sum()),
+            "parametric_expected": len(parametric_sample),
+            "parametric_joint": int(parametric_sample.sum()),
+        }
+    if ticker_list or fx_returns:
         if body.method in ("historical", "both"):
-            scenarios += generate_historical_scenarios(
+            historical = generate_historical_scenarios(
                 prices, dates_list, ticker_list, lookback_years=body.lookback_years,
-                horizon_days=body.horizon_days)
+                horizon_days=body.horizon_days, fx_returns=fx_returns)
+            if not historical:
+                raise HTTPException(422, detail={
+                    "code": "VAR_FACTOR_COVERAGE_INCOMPLETE",
+                    "message": "Historique insuffisant pour les scénarios historiques de VaR.",
+                    "fx_coverage": common_params.get("fx_coverage"),
+                })
+            scenarios += historical
         if body.method in ("parametric", "both"):
             parametric = generate_parametric_scenarios(
                 prices, dates_list, ticker_list, n_scenarios=body.n_parametric,
-                horizon_days=body.horizon_days, lookback_years=body.lookback_years)
+                horizon_days=body.horizon_days, lookback_years=body.lookback_years, fx_returns=fx_returns)
             if not parametric:
-                raise HTTPException(422, "Historique de prix insuffisant pour calibrer les chocs "
-                                         "de volatilité de la VaR paramétrique.")
+                raise HTTPException(422, detail={
+                    "code": "VAR_FACTOR_COVERAGE_INCOMPLETE",
+                    "message": "Historique insuffisant pour calibrer la VaR paramétrique.",
+                    "fx_coverage": common_params.get("fx_coverage"),
+                })
             scenarios += parametric
-            common_params["parametric_vol_model"] = PARAMETRIC_VOL_MODEL
+            if ticker_list:
+                common_params["parametric_vol_model"] = PARAMETRIC_VOL_MODEL
     else:
-        # A book made only of fixed receivables has exactly zero market VaR.
+        # A book of fixed EUR receivables has zero risk in the factors modeled.
         # Materialize one scenario per requested method so the usual complete
         # aggregation path publishes that zero with full coverage.
         if body.method in ("historical", "both"):
@@ -456,19 +540,18 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
             scenarios.append(MarketScenario(
                 key="fixed-parametric", label="Créances à régler",
                 method="parametric"))
-    if not scenarios:
-        raise HTTPException(422, "Historique de prix insuffisant pour générer des scénarios "
-                                 f"(lookback demandé : {body.lookback_years} an(s))")
-
     # Reject the requested universe before allocating any jobs or requesting
     # a compute confirmation. An absent factor must never become a zero shock.
     missing = sorted({tk for s in scenarios for tk in ticker_list
                       if tk not in s.spot_pct or tk not in s.vol_pts
                       or not math.isfinite(s.spot_pct[tk]) or not math.isfinite(s.vol_pts[tk])})
+    missing += [f"{currency}/EUR" for currency in fx_prices if any(
+        currency not in scenario.fx_pct or not math.isfinite(scenario.fx_pct[currency])
+        or scenario.fx_pct[currency] <= -100 for scenario in scenarios)]
     if missing:
         raise HTTPException(422, detail={"code": "VAR_FACTOR_COVERAGE_INCOMPLETE",
             "message": "VaR refusée : facteurs de marché incomplets.",
-            "missing_factors": missing, "requested_factors": ticker_list})
+            "missing_factors": missing, "requested_factors": ticker_list + [f"{currency}/EUR" for currency in fx_prices]})
 
     estimate = estimate_var_portfolio(bases, len(scenarios), body.max_workers)
     confirmation_payload = {
@@ -478,6 +561,7 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
         "n_parametric": body.n_parametric,
         "n_paths_per_scenario": body.n_paths_per_scenario,
         "max_workers": body.max_workers, "estimate": estimate,
+        "fx_inputs": common_params["fx_inputs"],
     }
     confirmation_token = canonical_fingerprint(confirmation_payload)
     if estimate["hard_refusal"]:
@@ -499,12 +583,14 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
     for scenario in scenarios:
         for base in bases:
             payload = apply_scenario_to_deal_base(base, scenario)
+            currency = base["currency"]
+            multiplier = 1.0 if currency == "EUR" else 1.0 + scenario.fx_pct[currency] / 100.0
             payload["_meta"] = {
                 "scenario_key": scenario.key, "method": scenario.method,
                 "deal_id": base["deal_id"], "reference": base["reference"],
                 "mtm_before": base["mtm_before"],
                 "nominal": base["nominal"], "fx_rate": base["fx_rate"],
-                "currency": base.get("currency"),
+                "currency": currency, "fx_rate_shocked": base["fx_rate"] * multiplier,
                 "position_sign": base["position_sign"],
             }
             job_payloads.append(payload)
@@ -520,7 +606,9 @@ def _launch_var_study(deals: list[Deal], session: Session, user_id: int,
             "n_scenarios_historical": sum(1 for s in scenarios if s.method == "historical"),
             "n_scenarios_parametric": sum(1 for s in scenarios if s.method == "parametric"),
             "scenarios": [
-                {"key": s.key, "method": s.method, "label": s.label}
+                {"key": s.key, "method": s.method, "label": s.label,
+                 **({"fx_pct": s.fx_pct} if s.fx_pct else {}),
+                 **({"start_date": s.start_date, "end_date": s.end_date} if s.start_date else {})}
                 for s in scenarios
             ],
         },

@@ -181,6 +181,11 @@ class _Snapshot:
             (None, None),
         )
         if terminals:
+            if deal.id in self.marks.late_fixings:
+                self.issue("FIXING_AFTER_FUND_CUTOFF",
+                           f"Une constatation contractuelle de {deal.reference} est postérieure à la coupure du fonds.",
+                           portfolio_id, key, blocking=True)
+                return
             if len(terminals) != 1 or not terminal_event_matches_contract(deal, terminals[0]):
                 self.issue("REDEMPTION_AMOUNT_MISSING",
                            f"La constatation terminale contractuelle de {deal.reference} reste à confirmer.",
@@ -381,6 +386,7 @@ class _Snapshot:
             })
         return {
             "as_of": self.as_of.isoformat(), "fund_id": self.fund.id, "fund_name": self.fund.name,
+            "market_cutoff": self.marks.market_cutoff.isoformat(),
             "portfolio_id": self.portfolio_id,
             "currency": self.fund.currency, "portfolios": [
                 {"id": p.id, "name": p.name, "effective_date": link.effective_date.isoformat()} for link, p in scope],
@@ -418,7 +424,8 @@ def _equity_lots(trades: Iterable[FundEquityTrade]) -> tuple[float, float]:
 
 def build_fund_snapshot(session: Session, fund: Fund, actor_id: int, as_of: date,
                         portfolio_id: int | None = None, mode: str = "close",
-                        *, refresh: bool = False) -> dict:
+                        *, refresh: bool = False, market_cutoff: datetime | None = None,
+                        market_inputs: dict | None = None, deal_bars: dict | None = None) -> dict:
     if as_of > business_today():
         raise ValueError("La date de l’arrêté ne peut pas être future.")
     scope = _scope(session, fund, as_of, portfolio_id)
@@ -428,9 +435,9 @@ def build_fund_snapshot(session: Session, fund: Fund, actor_id: int, as_of: date
         FundDealAllocation.effective_date <= as_of).order_by(FundDealAllocation.id)).all()
     deal_ids = {deal.id for _, deal in pairs}
     load_market = mode in {"close", "valuation"}
-    market_cutoff = min(fund_cutoff(fund, as_of), utc(business_now()))
+    market_cutoff = market_cutoff or min(fund_cutoff(fund, as_of), utc(business_now()))
     marks = FundMarks(session, fund.id, fund.currency, as_of, market_cutoff, deal_ids, pocket_ids,
-                      load_market=load_market, refresh=refresh and load_market)
+                      refresh=refresh and load_market, market_inputs=market_inputs, deal_bars=deal_bars)
     snapshot = _Snapshot(fund, as_of, portfolio_id, marks)
     confirmed_equity = defaultdict(float)
     confirmed_deal = defaultdict(float)

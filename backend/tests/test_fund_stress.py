@@ -74,7 +74,7 @@ def desk(tmp_path, monkeypatch):
 
 
 def _close(desk, *, archive_base=1, native=False, sole_pocket=False, direction=1, initial_fixing=False,
-           risk_factors=None):
+           risk_factors=None, prepare_snapshot=None):
     basket, stock = desk.pockets
     underlyings = [{"ticker": TICKER, "name": name, "ccy": "EUR", "asset_class": "equity", "spot": spot}
                    for TICKER, name, spot in [("SAN.PA", "Sanofi", 100), ("AIR.PA", "Airbus", 125)]]
@@ -103,6 +103,8 @@ def _close(desk, *, archive_base=1, native=False, sole_pocket=False, direction=1
         snapshot = {"as_of": DAY.isoformat(), "currency": "EUR", "positions": positions, "portfolios": portfolios,
                     "portfolio_statuses": pocket_status, "totals": {"nav": sum(row["nav"] for row in pocket_status)},
                     "risk_by_factor": risk_factors or []}
+        if prepare_snapshot:
+            prepare_snapshot(snapshot)
         run = FundRun(fund_id=desk.fund, portfolio_id=basket if sole_pocket else None, as_of_date=DAY,
                       scope_key=DAY.isoformat(), status="COMPLETE", context_hash="archive-stress-fixture",
                       context_json="{}", result_json=canonical_json(snapshot), created_by=desk.user)
@@ -144,6 +146,68 @@ def test_joint_repricing_and_independent_mono_shocks_include_interaction(desk):
             assert session.exec(select(func.count()).select_from(model)).one() == 0
         for model in (FundRun, FundPublication, ValuationRun):
             assert session.exec(select(func.count()).select_from(model)).one() == 1
+
+
+def test_fx_stress_values_foreign_equity_claim_and_cash_in_eur(desk):
+    pocket = desk.pockets[1]
+
+    def multicurrency_snapshot(snapshot):
+        usd = snapshot["positions"][1]
+        usd.update(currency="USD")
+        structure = snapshot["positions"][0]
+        snapshot["positions"].append({
+            "position_key": "claim:USD", "kind": "DEAL", "currency": "USD",
+            "portfolio_id": pocket, "mtm": 80, "reference": "Créance USD",
+        })
+        snapshot["cash"] = [
+            {"portfolio_id": pocket, "currency": "USD", "nav_amount": 40},
+            {"portfolio_id": pocket, "currency": "CHF", "nav_amount": -120},
+            {"portfolio_id": structure["portfolio_id"], "currency": "EUR", "nav_amount": 2000},
+        ]
+        snapshot["fx"] = {code: {"qualified": True, "from_ccy": code, "to_ccy": "EUR",
+                                 "rate": rate, "requested_asof": DAY.isoformat()}
+                          for code, rate in [("USD", .8), ("CHF", 1.2)]}
+
+    path = _close(desk, prepare_snapshot=multicurrency_snapshot)
+    assert desk.client.get(path).json()["fx_currencies"] == [
+        {"currency": "CHF", "rate": 1.2}, {"currency": "USD", "rate": .8}]
+    result = _simulate(desk, path, fx_shocks={"USD": 10, "CHF": -5})
+    assert result["totals"]["base_nav"] == pytest.approx(3200)
+    assert result["totals"]["pnl"] == result["fx_pnl"] == pytest.approx(38)
+    assert result["totals"]["stressed_nav"] == pytest.approx(3238)
+    assert [row["pnl"] for row in result["positions"]] == pytest.approx([0, 20, 8])
+    assert [row["pnl"] for row in result["cash_fx"]] == pytest.approx([4, 6])
+    assert result["explain"]["residual_pnl"] == pytest.approx(0)
+    assert result["totals"]["positions_count"] == 3 and result["totals"]["cash_count"] == 2
+    assert sum(row["pnl"] for row in result["portfolios"]) == pytest.approx(38)
+    assert desk.client.post(path, json={"fx_shocks": {"EUR": 10}}).status_code == 422
+    assert desk.client.post(path, json={"fx_shocks": {"CHF": -100}}).status_code == 422
+
+    greek = _simulate(desk, path + "/position-greeks", fx_shocks={"USD": 10},
+                      portfolio_id=pocket, position_key="equity:SAN.PA")
+    delta = next(x for x in greek["underlyings"][0]["measures"] if x["measure"] == "delta")
+    assert delta["base"] == pytest.approx(2)
+    assert delta["stressed"] == pytest.approx(2.2)
+
+
+def test_fx_stress_applies_conversion_after_local_price_change(desk):
+    def dollar_equity(snapshot):
+        equity = snapshot["positions"][1]
+        equity.update(currency="USD")
+        snapshot.update(positions=[equity], cash=[], totals={"nav": 200})
+        snapshot["portfolio_statuses"][0]["nav"] = 0
+        snapshot["fx"] = {"USD": {"qualified": True, "from_ccy": "USD", "to_ccy": "EUR",
+                                  "rate": .8, "requested_asof": DAY.isoformat()}}
+
+    path = _close(desk, prepare_snapshot=dollar_equity)
+    result = _simulate(desk, path, spot_pct=10, fx_shocks={"USD": 10})
+    row, = result["positions"]
+    assert row["pnl_before_fx"] == pytest.approx(20)
+    assert row["fx_pnl"] == pytest.approx(22)
+    assert row["explain"]["delta_pnl"] == pytest.approx(20)
+    assert result["totals"]["stressed_nav"] == pytest.approx(242)
+    assert result["totals"]["pnl"] == pytest.approx(42)
+    assert result["explain"]["residual_pnl"] == pytest.approx(0)
 
 
 def test_individual_override_replaces_global_and_keeps_signed_notional_for_pocket_draft(desk):

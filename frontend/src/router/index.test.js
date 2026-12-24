@@ -80,6 +80,22 @@ describe('accès aux routes de pricing', () => {
 
 describe('routes voisines et profils autorisés', () => {
   it.each([
+    '/fonds?statut=actif',
+    '/fonds/23?onglet=risques&date=2026-12-22#chocs',
+    '/pricing/equity/spot?portfolio=4&ticker=AI.PA',
+  ])('conserve le lien %s pour le lanceur React, même sans session', async fullPath => {
+    useAuthStore().token = null
+    await router.push(fullPath)
+    expect(router.currentRoute.value.fullPath).toBe(fullPath)
+    expect(router.currentRoute.value.meta.public).toBe(true)
+  })
+
+  it('conserve le repli historique pour les chemins inconnus', async () => {
+    await router.push('/fonds/inconnu?state=1#detail')
+    expect(router.currentRoute.value.fullPath).toBe('/?state=1#detail')
+  })
+
+  it.each([
     '/scripts', '/product-models', '/products', '/documentation', '/rfq', '/rfq/recues',
     '/rfq/analyse', '/rfq/9/booking', '/booking', '/booking/9/valuations',
     '/valo-explain', '/risk', '/risk/ccr', '/reinvest', '/trading', '/amc', '/fifo',

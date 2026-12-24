@@ -92,6 +92,11 @@ def _run_fifo(folder: str, qty_mode: str, recon_mode: str, prod_ccy: str,
             "open_position_count": len(result.open_positions),
             "round_trip_count": len(result.round_trips),
             "synthetic_count": len(result.synthetic_report),
+            "injected_count": sum(row.injected for row in result.synthetic_report),
+            "unmatched_position_count": sum(
+                any(lot.qty < 0 for lot in position.lots) for position in result.open_positions
+            ),
+            "unpriced_position_count": sum(position.unreal_pnl_prod is None for position in result.open_positions),
         },
         "open_positions": _serial(result.open_positions),
         "round_trips": _serial(result.round_trips),
@@ -141,30 +146,37 @@ def fifo_detect(
 ):
     """Scan a folder and return detected order files + suggested mode.
 
-    Body: {"folder": "<path>"}
+    Body: {"folder": "<path>", "prod_ccy": "USD"}
     """
     folder = payload.get("folder", "")
     if not folder or not os.path.isdir(folder):
         raise HTTPException(422, "Dossier introuvable")
 
     folder = study_folder(folder, current)
+    currency = payload.get("prod_ccy", "USD")
+    if not isinstance(currency, str) or len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+        raise HTTPException(422, "Devise du produit invalide.")
+    currency = currency.upper()
     files = detect_order_files(folder)
     if not files:
         return {"files": [], "suggested_mode": "shares", "order_count": 0}
 
     try:
-        orders = load_orders(files)
+        orders = load_orders(files, currency)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    mode = "shares"
+    try:
         # Quick pass to estimate mode
-        result_p1 = reconstruct(orders, {}, orders[-1].date, "USD",
-                                recon_mode="strict", t0_date=orders[0].date,
-                                t0_prices_prod={})
-        t0_prices = fetch_t0_prices_from_lots(result_p1.open_positions, "USD")
-        factors = compute_scaling_factors_from_positions(result_p1.open_positions, t0_prices)
-        mode = _detect_qty_mode(factors)
+        if orders:
+            result_p1 = reconstruct(orders, {}, orders[-1].date, currency,
+                                    recon_mode="strict", t0_date=orders[0].date,
+                                    t0_prices_prod={})
+            t0_prices = fetch_t0_prices_from_lots(result_p1.open_positions, currency)
+            factors = compute_scaling_factors_from_positions(result_p1.open_positions, t0_prices)
+            mode = _detect_qty_mode(factors)
     except Exception:
         logger.warning("FIFO : détection du mode de quantité en échec, actions retenues", exc_info=True)
-        mode = "shares"
-        orders = []
 
     return {
         "files": [os.path.basename(f) for f in files],

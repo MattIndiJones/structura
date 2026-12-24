@@ -186,7 +186,7 @@ def test_archived_market_price_respects_rights_and_current_position_and_keeps_ol
     def no_synthetic_market(*args, **kwargs):
         pytest.fail("Archived context pricing must use its stored market")
 
-    monkeypatch.setattr("backend.app.api.rates_pricer._synthetic_context", no_synthetic_market)
+    monkeypatch.setattr("backend.app.services.native_rates_calculation._synthetic_context", no_synthetic_market)
     price_request = {
         "product_id": product_id, "context_id": prepared["context_id"],
         "expected_revision": initial["revision"], "expected_terms_version": initial["terms_version"],
@@ -292,7 +292,7 @@ def test_edited_rates_script_is_sealed_exactly_and_remains_readable_after_anothe
     def no_repricing(*args, **kwargs):
         pytest.fail("Reopening a retained calculation must use its stored result")
 
-    monkeypatch.setattr("backend.app.api.rates_pricer.price_rates", no_repricing)
+    monkeypatch.setattr("backend.app.services.native_rates_calculation.price_rates", no_repricing)
     client.restore_archive()
     reopened = _json(client.get(f"{archive_url}/{archived['calculation_id']}"))
     assert reopened["receipt"]["terms"]["rates_script"]["source"] == source

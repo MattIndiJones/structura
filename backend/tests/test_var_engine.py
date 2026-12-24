@@ -36,6 +36,12 @@ def test_var_request_refuse_un_nombre_de_paths_inferieur_au_plancher_moteur():
     assert var_api.VarRequest(n_paths_per_scenario=1000).n_paths_per_scenario == 1000
 
 
+@pytest.mark.parametrize("confidence", [-.01, 0, 1, 1.5, float("nan")])
+def test_var_request_rejects_confidence_outside_the_open_unit_interval(confidence):
+    with pytest.raises(ValidationError):
+        var_api.VarRequest(confidence=confidence)
+
+
 # ── Synthetic market data ─────────────────────────────────────────────
 
 def _synthetic_two_ticker_history(n_calm=250, n_crisis=20, n_calm_after=30, seed=7):

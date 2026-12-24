@@ -25,6 +25,7 @@
 
       <!-- Main content -->
       <main class="flex-1 overflow-y-auto p-6">
+        <p v-if="documentError" role="alert" class="mb-4 text-sm text-red-600">{{ documentError }}</p>
 
         <!-- ── BIBLIOTHÈQUE ─────────────────────────────────── -->
         <div v-if="activeSection === 'library'">
@@ -78,10 +79,11 @@
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 <button type="button" class="btn-secondary text-xs px-2.5 py-1"
-                  @click="downloadDocument(doc)">
+                  @click="openStoredDocument(doc)">
                   ↓ Télécharger
                 </button>
-                <button class="text-slate-600 hover:text-red-400 transition-colors text-xs px-2 py-1"
+                <button v-if="doc.metadata?.generator !== 'structura-booking'"
+                  class="text-slate-600 hover:text-red-400 transition-colors text-xs px-2 py-1"
                   @click="deleteDoc(doc.id)">✕</button>
               </div>
             </div>
@@ -142,24 +144,30 @@
                 <div class="w-12 h-12 rounded-xl bg-emerald-900/50 flex items-center justify-center text-2xl">✅</div>
                 <div>
                   <div class="font-bold text-slate-100">Term Sheet Final</div>
-                  <div class="text-xs text-slate-500">Post-booking · Référence deal requise</div>
+                  <div class="text-xs text-slate-500">Booking PayScript</div>
                 </div>
               </div>
               <p class="text-xs text-slate-600">
-                Version définitive avec référence deal, contrepartie, dates exactes, spots S₀.
-                Requiert un deal booké dans l'onglet Events.
+                PDF avec les termes figés, l’échéancier et les cours initiaux.
+                Chaque version reste accessible dans la bibliothèque.
               </p>
-              <div class="flex items-center gap-2">
-                <select v-model="selectedDealForTs" class="select text-xs py-1.5 flex-1">
+              <div class="flex flex-wrap items-end gap-2">
+                <select v-model="selectedDealForTs" class="select text-xs h-9 min-w-40 flex-1" @change="documentError = ''"
+                  aria-label="Deal pour le Term Sheet final">
                   <option :value="null">— Sélectionner un deal —</option>
                   <option v-for="d in deals" :key="d.id" :value="d.id">{{ d.reference }}</option>
                 </select>
-                <button class="btn-primary text-xs px-3 py-2"
-                  :disabled="!selectedDealForTs"
-                  @click="openTermSheetFinal">
-                  Générer →
+                <button type="button" class="btn-primary text-xs px-3 h-9"
+                  :disabled="!finalTermsAvailable || generating" @click="generateFinalTerms">
+                  {{ generating ? 'Génération…' : 'Archiver et télécharger' }}
                 </button>
               </div>
+              <p v-if="finalTermsAvailable" class="text-xs text-slate-600">
+                Deal v{{ finalTermsDeal.contract_version }} · Termes v{{ finalTermsDeal.product_terms_version }}
+              </p>
+              <p v-else-if="finalTermsDeal" class="text-xs text-slate-600">
+                Un booking PayScript avec des termes versionnés est requis.
+              </p>
             </div>
 
             <!-- Confirmation de trade -->
@@ -202,7 +210,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { RouterLink } from 'vue-router'
-import { apiFetch } from '../utils/api.js'
+import { apiErrorMessage, apiFetch } from '../utils/api.js'
 import BackLink from '../components/ui/BackLink.vue'
 import { useDealsStore } from '../stores/deals.js'
 import { formatDate } from '../utils/format.js'
@@ -220,8 +228,14 @@ const docs = ref([])
 const loadingDocs = ref(false)
 const filterType = ref('')
 const selectedDealForTs = ref(null)
+const generating = ref(false)
+const documentError = ref('')
 
 const deals = computed(() => dealsStore.deals)
+const finalTermsDeal = computed(() => deals.value.find(deal => deal.id === selectedDealForTs.value))
+const nativePayoffs = new Set(['FRN', 'IRS', 'CDS', 'CLN', 'EXOTIC_RATES', 'EXOTIC_CREDIT'])
+const finalTermsAvailable = computed(() => Boolean(finalTermsDeal.value?.contract_version
+  && finalTermsDeal.value.product_terms_version && !nativePayoffs.has(finalTermsDeal.value.payoff_family)))
 
 const filteredDocs = computed(() => {
   if (!filterType.value) return docs.value
@@ -251,7 +265,7 @@ async function deleteDoc(id) {
 
 async function downloadDocument(doc) {
   const res = await apiFetch(`/api/documents/${doc.id}/download`)
-  if (!res.ok) return
+  if (!res.ok) throw Error(apiErrorMessage(await res.json().catch(() => null), 'Le document est indisponible.'))
   const url = URL.createObjectURL(await res.blob())
   const link = document.createElement('a')
   link.href = url
@@ -262,9 +276,41 @@ async function downloadDocument(doc) {
   URL.revokeObjectURL(url)
 }
 
-function openTermSheetFinal() {
-  if (!selectedDealForTs.value) return
-  window.open(`#/documentation/termsheet/${selectedDealForTs.value}`, '_blank')
+async function openStoredDocument(doc) {
+  documentError.value = ''
+  try {
+    await downloadDocument(doc)
+  } catch (error) {
+    documentError.value = error.message || 'Le document est indisponible.'
+  }
+}
+
+async function generateFinalTerms() {
+  const deal = finalTermsDeal.value
+  if (!deal || !finalTermsAvailable.value || generating.value) return
+  documentError.value = ''
+  generating.value = true
+  try {
+    const response = await apiFetch('/api/documents/final-terms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deal_id: deal.id,
+        expected_contract_version: deal.contract_version,
+        expected_product_terms_version: deal.product_terms_version,
+      }),
+    })
+    if (!response.ok) throw Error(apiErrorMessage(await response.json().catch(() => null), 'Génération du Term Sheet impossible.'))
+    const document = await response.json()
+    docs.value = [document, ...docs.value.filter(item => item.id !== document.id)]
+    filterType.value = 'termsheet_final'
+    activeSection.value = 'library'
+    await openStoredDocument(document)
+  } catch (error) {
+    documentError.value = error.message || 'Le Term Sheet est indisponible.'
+  } finally {
+    generating.value = false
+  }
 }
 
 const fmtDate = formatDate

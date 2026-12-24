@@ -9,6 +9,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.workbook.properties import CalcProperties
 
 from .risk_scope import archived_data_scope
+from .var_engine import FX_SCENARIO_MODEL
 
 
 METHODS = {"historical": "Historique", "parametric": "Paramétrique"}
@@ -88,6 +89,11 @@ def build_var_es_workbook(label: str, batch_id: int, params: dict, details: dict
         asof_label = "Date de marché indisponible"
     confidence = f"{100 * params.get('confidence', .95):g}".replace(".", ",")
     caption = f"{label} | Étude n° {batch_id} | {scope}"
+    fx_scenarios = params.get("fx_model") == FX_SCENARIO_MODEL and bool(params.get("fx_coverage"))
+    if fx_scenarios:
+        caption += " | Change choqué"
+    elif not params.get("fx_model"):
+        caption += " | Conversion à change figé"
     comparison = _table(workbook, "Comparatif ES", "Comparaison des contributions à l’Expected Shortfall", caption,
                         f"{asof_label} | Confiance {confidence} % | Horizon {params.get('horizon_days', 1)} j",
                         ("Deal", "Historique (EUR)", "Paramétrique (EUR)", "Écart (EUR)", "Part de l’écart (%)"),
@@ -114,6 +120,7 @@ def build_var_es_workbook(label: str, batch_id: int, params: dict, details: dict
     tails = [details[method]["es_tails"] for method in METHODS]
     n_scenarios = sum(len(rows) for tail in tails for rows in tail.values())
     n_shocks = sum(len(row["shocks"] or []) for tail in tails for rows in tail.values() for row in rows)
+    n_fx = sum(len(row.get("fx_pct", {})) for tail in tails for rows in tail.values() for row in rows)
     scenarios = _table(workbook, "Scénarios ES", "Scénarios qui expliquent l’écart d’ES par deal", caption,
                        "Effet sur l’écart = perte × poids ES. Le paramétrique est ajouté et l’historique est soustrait.",
                        ("Deal", "Méthode", "Scénario", "Rang portefeuille", "Poids dans l’ES (%)", "Perte portefeuille (EUR)",
@@ -123,6 +130,10 @@ def build_var_es_workbook(label: str, batch_id: int, params: dict, details: dict
                     "Les colonnes Deal, Méthode et Scénario identifient la ligne de la feuille Scénarios ES.",
                     ("Deal", "Méthode", "Scénario", "Sous-jacent", "Ticker", "Choc spot (%)", "Choc vol (pts)"),
                     (58, 19, 23, 30, 16, 20, 20), n_shocks, freeze="C8")
+    fx = _table(workbook, "Chocs de change", "Effet de change par deal et scénario", caption,
+                "L’effet de change utilise la valeur sous choc dans la devise du deal.",
+                ("Deal", "Méthode", "Scénario", "Paire", "Choc (%)", "Effet change sur le P&L (EUR)"),
+                (58, 19, 23, 22, 18, 30), n_fx, freeze="C8") if fx_scenarios else None
 
     for deal in deals:
         deal_id = deal["deal_id"]
@@ -130,13 +141,17 @@ def build_var_es_workbook(label: str, batch_id: int, params: dict, details: dict
             for row in details[method]["es_tails"][deal_id]:
                 key = (deal["reference"], method_label, row["scenario_key"])
                 factors = row["shocks"]
-                status = "Indisponibles" if factors is None else "Disponibles" if factors else "Aucun choc"
+                status = "Indisponibles" if factors is None else "Disponibles" if factors or row.get("fx_pct") else "Aucun choc"
                 _append(scenarios, (*key, row["rank"], row["weight"], row["portfolio_loss_eur"],
                                     row["deal_loss_eur"], row["gap_impact_eur"], status),
                         formats=(None, None, None, "0", PERCENT, EUR, EUR, EUR))
                 for shock in factors or ():
                     _append(shocks, (*key, shock["name"], shock["ticker"], shock["spot_pct"] / 100, shock["vol_pts"]),
                             formats=(None, None, None, None, None, PERCENT, POINTS))
+                if fx is not None:
+                    for currency, pct in row.get("fx_pct", {}).items():
+                        _append(fx, (*key, f"{currency}/EUR", pct / 100, row["fx_delta_eur"]),
+                                formats=(None, None, None, None, PERCENT, EUR))
 
     output = BytesIO()
     workbook.save(output)
