@@ -77,11 +77,12 @@ def _mtf_step(t0: float) -> int:
 
 
 def _shift_events_for_mtf(events: list[CompiledEvent], t0: float,
-                          passe_jusqu_a: float | None = None, *, exact=False) -> list[CompiledEvent]:
+                          passe_jusqu_a: float | None = None, *, exact=False,
+                          maturity_t: float | None = None) -> list[CompiledEvent]:
     """Re-anchor a script's events at t0 for residual pricing: AT event dates already
     resolved by the outer scenario are dropped; remaining dates are shifted by -t0.
-    AT_MATURITY is left untouched — it always fires at the end of the residual
-    horizon, whatever that horizon is.
+    AT_MATURITY still fires at the end of the residual horizon. PayScript reads
+    the original observation time, regardless of how often the grid is rebased.
 
     The past/future split is made on the SNAPPED WEEKLY STEP, not on the raw date.
     The outer replay resolves every event whose step is <= step_k; testing `d > t0`
@@ -113,7 +114,9 @@ def _shift_events_for_mtf(events: list[CompiledEvent], t0: float,
     shifted = []
     for ev in events:
         if ev.type != "AT":
-            shifted.append(ev)
+            shifted.append(replace(ev, contract_times=[maturity_t])
+                           if ev.type == "AT_MATURITY" and ev.contract_times is None and maturity_t is not None
+                           else ev)
             continue
         keep = [i for i, d in enumerate(ev.dates) if _a_venir(d)]
         future_dates = [(ev.dates[i] - t0 if exact else round(ev.dates[i] - t0, 6)) for i in keep]
@@ -140,11 +143,11 @@ def _shift_events_for_mtf(events: list[CompiledEvent], t0: float,
                     a_venir = [d for d in wins[i] if _a_venir(d)]
                     fenetres.append([(d - t0 if exact else round(d - t0, 6)) for d in a_venir])
                     passes.append((deja[i] if deja else 0) + len(wins[i]) - len(a_venir))
+            contract_times = ev.contract_times if ev.contract_times is not None else ev.dates
             shifted.append(CompiledEvent(
                 type=ev.type, dates=future_dates, fn=ev.fn,
-                # Le calendrier nomme la fenêtre, avec le rang : c'est la clé de
-                # sa part réalisée.
                 constat_ref=ev.constat_ref,
+                contract_times=[contract_times[i] for i in keep],
                 payment_dates=([(pays[i] - t0 if exact else round(pays[i] - t0, 6)) for i in keep]
                                if pays and len(pays) == len(ev.dates) else None),
                 window_dates=fenetres,
@@ -174,7 +177,7 @@ def _mtf_residual_script(script: CompiledScript, t0: float, T_max: float) -> tup
     """Residual contract seen from the mark date: (script, step_map, mat_events,
     ts_eff). Shared by the fan and the drill-down — the panel that explains a
     mark must reprice the very same residual product the fan marked."""
-    residual_events = _shift_events_for_mtf(script.events, t0)
+    residual_events = _shift_events_for_mtf(script.events, t0, maturity_t=T_max)
     step_k = _mtf_step(t0)
     residual_fix = [round(d - t0, 6) for d in (script.strike_fix_dates or [])
                     if max(1, round(d * grid_frequency())) > step_k]
@@ -189,7 +192,7 @@ def _mtf_residual_script(script: CompiledScript, t0: float, T_max: float) -> tup
 
 
 def _exact_mtf_residual(script, t0, horizon, intervals=None):
-    residual = replace(script, events=_shift_events_for_mtf(script.events, t0, exact=True),
+    residual = replace(script, events=_shift_events_for_mtf(script.events, t0, exact=True, maturity_t=horizon),
                        strike_fix_dates=[d-t0 for d in (script.strike_fix_dates or []) if d > t0+1e-12] or None)
     ts, dt = (_simulation_axis(horizon-t0, residual) if intervals is None
               else (len(intervals), intervals))

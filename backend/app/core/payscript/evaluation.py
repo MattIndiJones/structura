@@ -447,6 +447,15 @@ def _path_references(values, levels, path):
     return references.tolist()
 
 
+def _execute_event(event, context, state):
+    observation_time = context["t"]
+    context["t"] = event.payoff_time(observation_time)
+    try:
+        event.fn(context, state)
+    finally:
+        context["t"] = observation_time
+
+
 def _eval_paths_generic(script: CompiledScript, S: np.ndarray, ts: int, n: int, N: int,
                 dt: float, r_eff: float, user_params: dict,
                 step_map: dict, mat_events: list, flux_map: dict,
@@ -650,7 +659,7 @@ def _eval_paths_generic(script: CompiledScript, S: np.ndarray, ts: int, n: int, 
                     ctx["index"] = _rg
                 st: dict = {"flows": [], "done": False}
                 try:
-                    ev.fn(ctx, st)
+                    _execute_event(ev, ctx, st)
                 except Exception as e:
                     raise ValueError(
                         f"Erreur d'exécution du script (événement {ev.type}, t={ctx['t']:.4f}) : {e}"
@@ -709,7 +718,7 @@ def _eval_paths_generic(script: CompiledScript, S: np.ndarray, ts: int, n: int, 
                     break
                 st = {"flows": [], "done": False}
                 try:
-                    ev.fn(ctx, st)
+                    _execute_event(ev, ctx, st)
                 except Exception as e:
                     raise ValueError(
                         f"Erreur d'exécution du script (événement {ev.type}, t={ctx['t']:.4f}) : {e}"
@@ -826,14 +835,14 @@ def _batch_payoffs(args, *, array_payoffs=False):
                 payment = pay_map[step][i] if pay_map and step in pay_map else None
                 level = levels[step][i] if levels and step in levels else None
                 rank = ranks[step][i] if ranks and step in ranks else None
-                yield (programs[ev.fn], when, True, previous_time != when, rank, S[step] if level is None else level,
-                       (discount if payment is None else pay_df[payment]) * pv_rebase)
+                yield (programs[ev.fn], ev.payoff_time(when), True, previous_time != when, rank,
+                       S[step] if level is None else level, (discount if payment is None else pay_df[payment]) * pv_rebase)
                 previous_time = when
         if maturity:
             factor = args.get("mat_pay_df")
             discount = (default_discount(ts) if factor is None else factor) * pv_rebase
             for ev in maturity:
-                yield programs[ev.fn], float(axis[ts]), False, False, None, S[ts], discount
+                yield programs[ev.fn], ev.payoff_time(float(axis[ts])), False, False, None, S[ts], discount
 
     params = effective_parameters(script.params, args["user_params"])
     with np.errstate(over="raise", divide="raise", invalid="raise"):
@@ -1005,7 +1014,7 @@ def _eval_paths_detailed(script: CompiledScript, S: np.ndarray, ts: int, n: int,
                     ctx["index"] = _rg
                 st = {"flows": [], "done": False}
                 try:
-                    ev.fn(ctx, st)
+                    _execute_event(ev, ctx, st)
                 except Exception as e:
                     raise ValueError(
                         f"Erreur d'exécution du script (événement {ev.type}, t={ctx['t']:.4f}) : {e}"
@@ -1041,7 +1050,7 @@ def _eval_paths_detailed(script: CompiledScript, S: np.ndarray, ts: int, n: int,
                     break
                 st = {"flows": [], "done": False}
                 try:
-                    ev.fn(ctx, st)
+                    _execute_event(ev, ctx, st)
                 except Exception as e:
                     raise ValueError(
                         f"Erreur d'exécution du script (événement {ev.type}, t={ctx['t']:.4f}) : {e}"

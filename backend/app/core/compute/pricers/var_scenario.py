@@ -37,6 +37,7 @@ Payload shape (produced by var_engine.apply_scenario_to_deal_base):
     corr_shocked: list[list[float]] | None  — pre-shifted corr matrix (see var_engine._shock_corr_scalar)
 """
 from __future__ import annotations
+from dataclasses import replace
 from datetime import date
 from ...valuation_context import run_valuation
 
@@ -66,7 +67,13 @@ def residual_script_from_payload(payload: dict):
     # Le passé a été rejoué sur l'historique jusqu'à `passe_jusqu_a` : le
     # calendrier se coupe là, comme dans le MtM que ce scénario choque.
     passe = payload.get("passe_jusqu_a")
-    residual_events = _shift_events_for_mtf(compiled.events, T_elapsed, passe_jusqu_a=passe)
+    contractual_clock = (payload.get("valuation_context") or {}).get("contractual_payoff_time", False)
+    residual_events = _shift_events_for_mtf(
+        compiled.events, T_elapsed, passe_jusqu_a=passe,
+        exact=T_elapsed < 0 and contractual_clock, maturity_t=payload.get("contractual_maturity_t"),
+    )
+    if not contractual_clock:
+        residual_events = [replace(event, contract_times=None) for event in residual_events]
     residual_fix = [round(d - T_elapsed, 6) for d in (compiled.strike_fix_dates or [])
                     if (d > passe + 1e-6 if passe is not None else d > T_elapsed + 1e-9)]
     residual_script = CompiledScript(

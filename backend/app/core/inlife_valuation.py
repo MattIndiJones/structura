@@ -24,7 +24,7 @@ from typing import Optional
 
 from .market_snapshot import snapshot_rate
 from .payscript.engine import cle_de_fenetre, eval_script_on_history, _shift_events_for_mtf
-from .payscript.parser import CompiledScript, parse_script, resolve_constats
+from .payscript.parser import CompiledScript, effective_T_max, parse_script, resolve_constats
 
 
 class ValuationError(ValueError):
@@ -546,7 +546,8 @@ def _assembler_residuel(p: InLifeProduct, market: dict, underlyings_json: list,
     # strike, rien n'a été rejoué et tout reste à simuler.
     passe = None if pre_strike else replay.get("passe_jusqu_a")
     # Before fixing, retain coincident fixing and observation times on one node.
-    residual_events = _shift_events_for_mtf(pricing.events, T_elapsed, passe_jusqu_a=passe, exact=pre_strike)
+    residual_events = _shift_events_for_mtf(pricing.events, T_elapsed, passe_jusqu_a=passe, exact=pre_strike,
+                                          maturity_t=effective_T_max(pricing, p.tenor))
     if not residual_events:
         raise ValuationError("Aucun événement résiduel — vérifier le calendrier du deal")
     # STRIKE_FIX window split at the same cut: past dates were replayed on real

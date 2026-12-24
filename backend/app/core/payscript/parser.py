@@ -31,6 +31,7 @@ Grammar:
   STOP
 """
 from __future__ import annotations
+import ast
 import re
 import math
 import hashlib
@@ -350,6 +351,20 @@ class CompiledEvent:
     # `window_dates`, et leur réduction voyage dans
     # `CompiledScript.releves_realises`. None hors d'une fenêtre à cheval.
     releves_passes: list[int] | None = None
+    # Original strike-anchored year fractions after rebasing the pricing axis.
+    # Aligned with dates for AT, or one value for AT_MATURITY.
+    contract_times: list[float] | None = None
+
+    def payoff_time(self, observation_time: float) -> float:
+        return self.contract_times[0] if self.contract_times else observation_time
+
+    @property
+    def reads_payoff_time(self) -> bool:
+        return any(isinstance(node, ast.Subscript)
+                   and isinstance(node.value, ast.Name) and node.value.id == "_c"
+                   and isinstance(node.slice, ast.Constant) and node.slice.value == "t"
+                   for statement in getattr(self.fn, "payoff_ast", ())
+                   for node in ast.walk(statement))
 
 
 # ── Expression transpiler ─────────────────────────────────────────

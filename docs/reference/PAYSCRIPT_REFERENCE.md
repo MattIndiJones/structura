@@ -108,7 +108,7 @@ autres scripts, la fiche de l'assistant présente des indicateurs structurels.
 | Nom | Sens |
 |---|---|
 | `INDEX` | **Rang de la date dans l'échéancier que le bloc nomme**, base 1 — voir §4.3. Refusé dans `AT MATURITY`, qui ne nomme aucun échéancier |
-| `T` | Temps écoulé depuis l'origine, en années |
+| `T` | Temps contractuel en années entre le strike et l'observation du bloc, ou la maturité pour `AT MATURITY`. Le montant lu au même événement reste identique lors d'une valorisation en cours de vie ou d'un Mark-to-Future. Le règlement et l'actualisation suivent leurs propres dates. |
 | `N` | Nombre de sous-jacents |
 | `ACCUM` | Accumulateur alimenté par `ACCRUE` |
 | `REALVOL` | Volatilité réalisée annualisée du worst-of depuis l'origine |

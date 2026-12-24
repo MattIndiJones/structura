@@ -8,6 +8,7 @@ from ...payscript.mc_axis import aligned_pricing_knots, equity_simulation_axis
 from ...payscript.parser import CompiledEvent, parse_script
 from ...payscript.rates import build_payment_discount
 from ...payscript.exact_event_gbm import event_axis
+from ...payscript.mtf_execution import estimate_legacy_reference
 from ...payscript.mtf_modes import LEGACY, EventScalarFallbackBudget, estimate_event_fan, select_mtf_mode
 from ...payscript.time_grid import times
 from ...p0_reconciliation import compare_observed_pricer, pricing_provenance
@@ -97,6 +98,8 @@ def price_mtf_job(payload):
     frozen = payload['script']
     events = [CompiledEvent(fn=script.events[row['block']].fn, **row['values']) for row in frozen['events']]
     script = replace(script, **{**frozen, 'events': events})
+    if not ctx.contractual_payoff_time and any(event.reads_payoff_time for event in events):
+        raise ValueError("Le payoff utilise T. Relancez le Mark to Future pour appliquer l’horloge contractuelle.")
     settings = payload['settings']
     flows, terminated = settings['initial_flows'], settings['initial_terminated']
     mode = payload.get('grid_mode')
@@ -113,6 +116,10 @@ def price_mtf_job(payload):
             sigma_r=ctx.sigma_r, gbm_atm_curve=ctx.gbm_atm_curve, strike_set_t=ctx.strike_set_t,
             maturity_payment_t=ctx.maturity_payment_t, inner_rng=settings.get('inner_rng', 'legacy_chunk_v1'))
         sparse = actual_mode != LEGACY
+        if not sparse:
+            additional_dates = () if independent else (*marks, *diffusion_knots)
+            estimate, batch_paths = estimate_legacy_reference(script, ctx, additional_dates)
+            ensure_budget(estimate, memory_limit_bytes=WORKER_MEMORY_LIMIT_BYTES, work_limit=ABSOLUTE_WORK_LIMIT)
     wing_policy = 'edge' if ctx.model == 'localvol' else None
     # The reference sample is independent of the outer sample. Both models
     # in a comparison still share the reference seed and spot shocks.
@@ -148,9 +155,10 @@ def price_mtf_job(payload):
         reference_leverage = leverage
         if independent and leverage is not None:
             reference_leverage = prepare_mtf_leverage(script, ctx, (), qualify=True)
-        reference_options = dict(additional_grid_dates=() if independent else (*marks, *diffusion_knots),
+        reference_options = dict(additional_grid_dates=additional_dates,
                                  lsv_leverage=reference_leverage,
-                                 acquired_cashflows=flows, mtf_wing_policy=wing_policy)
+                                 acquired_cashflows=flows, mtf_wing_policy=wing_policy,
+                                 mtf_reference_batch_paths=batch_paths)
         reference = run_valuation(script, replace(ctx, seed=reference_seed, value_date_t=0.), **reference_options)
         price, ci = reference['price'], reference['ic95']
     reference_ms = (perf_counter() - reference_started) * 1000
@@ -181,6 +189,9 @@ def price_mtf_job(payload):
                reference_paths=ctx.N, reference_seed=reference_seed)
     if sparse:
         fan['execution'].update(reference_ms=reference_ms, reference_normals=reference['normals'])
+    elif not terminated:
+        fan['execution'].update(reference_ms=reference_ms, reference_batch_paths=batch_paths,
+                                reference_estimated_peak_bytes=estimate.estimated_peak_bytes)
     settlement_df = at_origin(ctx.value_date_t)
     reference_steps = reference.get('time_axis', {}).get('steps', 0)
     ordinary_steps = 0
