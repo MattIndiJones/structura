@@ -17,7 +17,7 @@ from .time_grid import durations as _durations, metadata as _axis_metadata, step
 from .diffusion import _atm_step_vols, _bridge_extrema, _local_vol_at_spot, _simulate_gbm, _simulate_heston, _simulate_lsv, _simulate_lv, _simulate_sabr, cholesky, validate_model
 from .fx_overlay import FX_MODES, apply_compo, attach_ccy_curves, compo_indices, fx_mode, validate_fx_terms
 from .evaluation import _basket_references, _constater, _eval_paths, _fixer_le_strike_sur_les_trajectoires, _rangs_observation, _strike_fix_steps, _window_steps
-from .local_vol import _build_lv_grid
+from .local_vol import _build_dividend_step_matrix, _build_lv_grid
 from .mc_axis import SY, TIME_AXIS_POLICY, _event_schedule, equity_simulation_axis
 from .rates import _build_rate_term, _df_at_time, _forward_rate_arr, _funding_df_arr, _rate_coupled_factor, _stochastic_rate_paths, _validate_short_rate_parameters, build_payment_discount
 
@@ -128,7 +128,8 @@ def run_mc(script: CompiledScript,
            # model's diffusion — the PRIIPs historical bootstrap
            # (core/priips_bootstrap.py). The payoff is evaluated as usual.
            path_simulator=None, deterministic_payment_discount=None,
-           mtf_wing_policy=None, acquired_cashflows=(), _price_evaluator=None):
+           mtf_wing_policy=None, acquired_cashflows=(), _price_evaluator=None,
+           legacy_grid_pricing=False):
 
     t0 = time.perf_counter()
     # Internal receipt-only projections reuse the exact same draws, calendar,
@@ -247,6 +248,7 @@ def run_mc(script: CompiledScript,
     lsv_calibration = None
     local_vol_wings = []
     lsv_limits = []
+    dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt, legacy_grid_pricing=legacy_grid_pricing)
     if use_lsv:
         from .lsv_leverage import (frozen_leverage, supports_frozen_lsv, CONTROL_SEEDS,
                                    RESIDUAL_CONTROL_SEEDS, RESIDUAL_TRAINING_PATHS, TRAINING_PATHS)
@@ -254,7 +256,7 @@ def run_mc(script: CompiledScript,
             underlyings, yield_curve=yield_curve, sigma_r=sigma_r,
             barrier_monitoring=barrier_monitoring, strike_set_t=strike_set_t,
             residual=(spot_base is not None or fix_state_init is not None) and local_vol_anchor is None,
-            allow_deterministic_curves=True)
+            allow_deterministic_curves=not legacy_grid_pricing)
     else:
         frozen_lsv = False
     # LSV with a quanto or compo asset: the leverage is fitted on the asset's
@@ -272,14 +274,13 @@ def run_mc(script: CompiledScript,
     if use_lsv and local_vol_anchor is not None and not frozen_lsv:
         raise ValueError('LSV résiduel : surface SSVI, taux déterministes, panier sans quanto et monitoring sur grille MC requis.')
     if use_lv or use_lsv:
-        wing_policy = mtf_wing_policy or ('edge' if use_lv and not sigma_r else None)
+        wing_policy = mtf_wing_policy or ('edge' if use_lv and not sigma_r and not legacy_grid_pricing else None)
         lv_data = _build_lv_grid(underlyings, rates, ts, dt, allow_ssvi_wings=use_lv or frozen_lsv,
                                  **({'wing_policy': wing_policy} if wing_policy else {}),
-                                 wing_diagnostics=local_vol_wings)
+                                 wing_diagnostics=local_vol_wings, dividend_steps=dividend_steps)
     if frozen_lsv:
-        from .local_vol import _build_dividend_step_matrix
         leverage_rates = r_eff if rates.step_fwd is None else rates.step_fwd
-        leverage_dividends = _build_dividend_step_matrix(underlyings, ts, dt)
+        leverage_dividends = dividend_steps
         leverage_intervals = _durations(dt, ts)
         residual_leverage = local_vol_anchor is not None
         training_paths = RESIDUAL_TRAINING_PATHS if residual_leverage else TRAINING_PATHS
@@ -437,26 +438,27 @@ def run_mc(script: CompiledScript,
     elif use_heston:
         S_base = _simulate_heston(ts, n, N_pairs, dt, sq_dt, underlyings,
                                    r_eff, L, Z, Zv, _sim_spot_mult, vol_add, r_path_base, Z_r,
-                                   vol_out=vol_base, vol_factor=vol_factor)
+                                   vol_out=vol_base, vol_factor=vol_factor, dividend_steps=dividend_steps)
     elif use_lsv:
         lv_grids, nK, lkm, lkx = lv_data
         S_base = _simulate_lsv(ts, n, N_pairs, dt, sq_dt, underlyings,
                                 r_eff, L, Z, Zv, lv_grids, nK, lkm, lkx, _sim_spot_mult, vol_add,
                                 r_path_base, Z_r, vol_out=vol_base, leverage_grids=lsv_leverage, local_vol_anchor=local_vol_anchor,
-                                vol_factor=vol_factor)
+                                vol_factor=vol_factor, dividend_steps=dividend_steps)
     elif use_lv:
         lv_grids, nK, lkm, lkx = lv_data
         S_base = _simulate_lv(ts, n, N_pairs, dt, sq_dt, underlyings,
                                r_eff, L, Z, lv_grids, nK, lkm, lkx, _sim_spot_mult, vol_add,
-                               r_path_base, Z_r, vol_out=vol_base, local_vol_anchor=local_vol_anchor)
+                               r_path_base, Z_r, vol_out=vol_base, local_vol_anchor=local_vol_anchor,
+                               dividend_steps=dividend_steps)
     elif use_sabr:
         S_base = _simulate_sabr(ts, n, N_pairs, dt, sq_dt, underlyings,
                                  r_eff, L, Z, Za, _sim_spot_mult, vol_add, r_path_base, Z_r,
-                                 vol_out=vol_base, vol_factor=vol_factor)
+                                 vol_out=vol_base, vol_factor=vol_factor, dividend_steps=dividend_steps)
     else:
         S_base = _simulate_gbm(ts, n, N_pairs, dt, sq_dt, underlyings,
                                 r_eff, L, Z, _sim_spot_mult, vol_add, r_path_base, Z_r,
-                                vol_out=vol_base, step_vols=step_vols)
+                                vol_out=vol_base, step_vols=step_vols, dividend_steps=dividend_steps)
     if W_fx is not None:
         S_base = apply_compo(S_base, Z, L, W_fx, underlyings, dt, ts, r_eff,
                              r_path_base, Z_r, vol_out=vol_base)
@@ -488,7 +490,7 @@ def run_mc(script: CompiledScript,
     # Exact payoff dates are separate from diffusion/observation grid nodes.
     # Keep path discount interpolation only for simulated stochastic rates.
     exact_payment_discount = deterministic_payment_discount
-    if not use_stoch_rate and exact_payment_discount is None:
+    if not use_stoch_rate and exact_payment_discount is None and not legacy_grid_pricing:
         exact_payment_discount = build_payment_discount(
             r, yield_curve, dr=dr, funding_curve=funding_curve, funding_spread=funding_spread, ds=ds)
     # Le prix coté est le montant échangé à la value date, pas la PV au
@@ -569,24 +571,25 @@ def run_mc(script: CompiledScript,
         if use_heston:
             S_anti = _simulate_heston(ts, n, N_pairs, dt, sq_dt, underlyings,
                                        r_eff, L, Z, Zv, _sim_spot_mult, vol_add, r_path_anti, Z_r_anti,
-                                       vol_out=vol_anti, vol_factor=vol_factor)
+                                       vol_out=vol_anti, vol_factor=vol_factor, dividend_steps=dividend_steps)
         elif use_lsv:
             S_anti = _simulate_lsv(ts, n, N_pairs, dt, sq_dt, underlyings,
                                     r_eff, L, Z, Zv, lv_grids, nK, lkm, lkx, _sim_spot_mult, vol_add,
                                     r_path_anti, Z_r_anti, vol_out=vol_anti, leverage_grids=lsv_leverage, local_vol_anchor=local_vol_anchor,
-                                    vol_factor=vol_factor)
+                                    vol_factor=vol_factor, dividend_steps=dividend_steps)
         elif use_lv:
             S_anti = _simulate_lv(ts, n, N_pairs, dt, sq_dt, underlyings,
                                    r_eff, L, Z, lv_grids, nK, lkm, lkx, _sim_spot_mult, vol_add,
-                                   r_path_anti, Z_r_anti, vol_out=vol_anti, local_vol_anchor=local_vol_anchor)
+                                   r_path_anti, Z_r_anti, vol_out=vol_anti, local_vol_anchor=local_vol_anchor,
+                                   dividend_steps=dividend_steps)
         elif use_sabr:
             S_anti = _simulate_sabr(ts, n, N_pairs, dt, sq_dt, underlyings,
                                      r_eff, L, Z, Za, _sim_spot_mult, vol_add, r_path_anti, Z_r_anti,
-                                     vol_out=vol_anti, vol_factor=vol_factor)
+                                     vol_out=vol_anti, vol_factor=vol_factor, dividend_steps=dividend_steps)
         else:
             S_anti = _simulate_gbm(ts, n, N_pairs, dt, sq_dt, underlyings,
                                     r_eff, L, Z, _sim_spot_mult, vol_add, r_path_anti, Z_r_anti,
-                                    vol_out=vol_anti, step_vols=step_vols)
+                                    vol_out=vol_anti, step_vols=step_vols, dividend_steps=dividend_steps)
         if W_fx is not None:
             S_anti = apply_compo(S_anti, Z, L, W_fx, underlyings, dt, ts, r_eff,
                                  r_path_anti, Z_r_anti, vol_out=vol_anti)

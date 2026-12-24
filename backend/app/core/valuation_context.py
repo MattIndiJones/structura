@@ -26,6 +26,8 @@ from typing import Any
 
 
 SCHEMA_VERSION = 1
+GRID_PRICING_PROFILE = "grid_discount_capped_wings_v1"
+EXACT_PRICING_PROFILE = "exact_discount_edge_wings_v2"
 
 
 def canonical_json(value: Any) -> str:
@@ -96,9 +98,12 @@ class ValuationContext:
     steps_per_year: int = field(default_factory=grid_frequency)
     curve_conventions: dict | None = None
     schema_version: int = SCHEMA_VERSION
+    numerical_profile: str = EXACT_PRICING_PROFILE
 
     def __post_init__(self):
         self.steps_per_year = grid_frequency(self.steps_per_year)
+        if self.numerical_profile not in (GRID_PRICING_PROFILE, EXACT_PRICING_PROFILE):
+            raise ValueError("Convention numérique de valorisation inconnue.")
         if self.local_vol_anchor is not None:
             if (len(self.local_vol_anchor) != len(self.underlyings)
                     or any(not math.isfinite(x) or x <= 0 for x in self.local_vol_anchor)):
@@ -119,7 +124,9 @@ class ValuationContext:
 
 
 def valuation_context_from_dict(payload: dict) -> ValuationContext:
-    payload = {"steps_per_year": 52, **payload}
+    # Unversioned equity marks predate exact payments, integrated dividend
+    # buckets and edge wings. Read them with their original pricing rules.
+    payload = {"steps_per_year": 52, "numerical_profile": GRID_PRICING_PROFILE, **payload}
     known = {name for name in ValuationContext.__dataclass_fields__}
     return ValuationContext(**{key: deepcopy(value) for key, value in payload.items()
                                if key in known})
@@ -309,6 +316,8 @@ def run_valuation(script, context: ValuationContext | dict, *,
         kwargs['deterministic_payment_discount'] = deterministic_payment_discount
     if mtf_wing_policy is not None:
         kwargs['mtf_wing_policy'] = mtf_wing_policy
+    if ctx.numerical_profile == GRID_PRICING_PROFILE:
+        kwargs["legacy_grid_pricing"] = True
     if acquired_cashflows:
         kwargs['acquired_cashflows'] = acquired_cashflows
     if path_simulator is not None:

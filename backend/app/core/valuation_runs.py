@@ -54,7 +54,7 @@ def calculation_identity() -> dict:
     version, fingerprint = engine_identity()
     return {"schema_version": 1, "engine_version": version,
             "engine_fingerprint": fingerprint, "compiler": "payscript",
-            "conventions_version": "valuation-context-v1/calendar-v2/act365.25",
+            "conventions_version": "valuation-context-v1/calendar-v2/act365.25/numerical-profile-v2",
             "python": platform.python_version(), "numpy": numpy.__version__,
             "scipy": scipy.__version__}
 

@@ -440,7 +440,7 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
                    Z: np.ndarray, Za: np.ndarray,
                    spot_mult=None, vol_add=None, r_path=None, Z_r=None,
                    vol_out=None, *, factor_init=None, factor_out=None,
-                   vol_factor=None) -> np.ndarray:
+                   vol_factor=None, dividend_steps=None) -> np.ndarray:
     """Vectorized SABR SDE simulation (Euler-Maruyama) — step-major, every
     path advanced together per step via numpy array ops, same structure as
     _simulate_heston above. Formulas UNCHANGED from the original per-path
@@ -471,7 +471,8 @@ def _simulate_sabr(ts: int, n: int, N: int, dt: float, sq_dt: float,
         alpha = list(factor_init)
     if factor_out is not None:
         factor_out[0] = alpha
-    dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
+    if dividend_steps is None:
+        dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
 
     lengths = _durations(dt, ts)
     for step in range(ts):

@@ -7,9 +7,10 @@ import pytest
 
 from backend.app.core.compute.pricers.mtf import freeze_mtf_script, price_mtf_job
 from backend.app.core.payscript.greeks import compute_greeks
+from backend.app.core.payscript.local_vol import _build_dividend_step_matrix
 from backend.app.core.payscript.monte_carlo import run_mc
 from backend.app.core.payscript.parser import parse_script
-from backend.app.core.valuation_context import ValuationContext, run_valuation
+from backend.app.core.valuation_context import ValuationContext, run_valuation, valuation_context_from_dict
 from backend.tests.test_mtf_curves import DIVIDEND_CURVE, MATURITY, PAYMENT, YIELD_CURVE, discount_at_origin
 
 
@@ -36,6 +37,27 @@ def test_forward_off_grid_phase_one_divergence_is_removed_in_pricer_and_mtf():
     assert fan['main_price'] == 100 * quote['price'] == 94.45
     assert fan['pricing_reconciliation']['discount_convention'] == 'EXACT_ZERO_PILLARS'
     assert fan['pricing_reconciliation']['reference_steps'] > fan['pricing_reconciliation']['ordinary_grid_steps']
+
+
+def test_archived_context_without_numerical_profile_replays_the_old_payment_convention():
+    source = 'AT MATURITY:\n  PAY WOF'
+    script = parse_script(source)
+    assets = [dict(name='Test', sigma=0., q=.08, dividend_curve=DIVIDEND_CURVE)]
+    new = ValuationContext(assets, [[1.]], .02, MATURITY, 16, 'constant',
+                           yield_curve=YIELD_CURVE, maturity_payment_t=PAYMENT, script_text=source)
+    archived = new.to_dict()
+    archived.pop('numerical_profile')
+    replay = valuation_context_from_dict(archived)
+    assert run_valuation(script, replay)['price'] == 0.945176
+    assert run_valuation(script, valuation_context_from_dict(replay.to_dict()))['price'] == 0.945176
+    assert run_valuation(script, valuation_context_from_dict(new.to_dict()))['price'] == 0.944500
+
+
+def test_archived_dividend_bucket_uses_the_literal_end_of_the_grid_step():
+    assets = [dict(q=.04, dividend_curve=[[.25, .04], [1., .02]])]
+    dt = .25 + 4e-13
+    assert _build_dividend_step_matrix(assets, 2, dt, legacy_grid_pricing=True).ravel().tolist() == [.02, .02]
+    assert _build_dividend_step_matrix(assets, 2, dt).ravel().tolist() == [.04, .02]
 
 
 @pytest.mark.parametrize('curve', [

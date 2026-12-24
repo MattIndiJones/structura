@@ -124,7 +124,7 @@ def _validate_dividend_curve(curve: list, q_at_origin: float | None = None) -> l
     return normalized
 
 
-def _build_dividend_step_matrix(underlyings, ts: int, dt: float) -> np.ndarray | None:
+def _build_dividend_step_matrix(underlyings, ts: int, dt: float, *, legacy_grid_pricing=False) -> np.ndarray | None:
     """Piecewise-constant q applied to each simulation step and underlying.
 
     Nodes are bucket END dates: [1, q1] means q1 on (0, 1Y], [2, q2]
@@ -147,6 +147,11 @@ def _build_dividend_step_matrix(underlyings, ts: int, dt: float) -> np.ndarray |
         curve = _validate_dividend_curve(raw_curve, q_flat)
         ends = np.asarray([node[0] for node in curve], dtype=np.float64)
         rates = np.asarray([node[1] for node in curve], dtype=np.float64)
+        if legacy_grid_pricing:
+            # Frozen v1 marks selected the bucket at the literal grid end.
+            bucket_index = np.searchsorted(ends, ends_of_steps, side="left")
+            q_steps[:, asset_index] = rates[np.minimum(bucket_index, len(rates) - 1)]
+            continue
         bucket_index = np.searchsorted(ends, ends_of_steps - 1e-12, side="left")
         step_yields = rates[np.minimum(bucket_index, len(rates) - 1)]
         # Grid construction normally inserts every breakpoint. Other callers
@@ -193,7 +198,7 @@ def _extend_ssvi_local_vol_wings(row, log_forward, *, wing_policy="cap", details
 
 
 def _build_lv_grid(underlyings, rates: "_RateTerm", ts: int, dt: float, nK: int = 50,
-                   *, allow_ssvi_wings=False, wing_diagnostics=None, wing_policy=None):
+                   *, allow_ssvi_wings=False, wing_diagnostics=None, wing_policy=None, dividend_steps=None):
     """Precompute local vol grid (ts, nK) for each underlying asset.
 
     Takes the run's rate term rather than a scalar so the Black-Scholes prices
@@ -217,7 +222,8 @@ def _build_lv_grid(underlyings, rates: "_RateTerm", ts: int, dt: float, nK: int 
     Ks = [math.exp(logKmin + i/(nK-1)*(logKmax-logKmin)) for i in range(nK)]
     log_spots = np.log(Ks)
     grids = []
-    dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
+    if dividend_steps is None:
+        dividend_steps = _build_dividend_step_matrix(underlyings, ts, dt)
     for asset_index, u in enumerate(underlyings):
         # A quanto or compo asset is quoted in its own currency: its surface is
         # read on its own forward, carried at r_ccy (+ ccyh, as in the drift).
