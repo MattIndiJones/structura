@@ -19,7 +19,7 @@ from ...services.archived_documents import DocumentSelection
 from ...core.calibration import realized_market
 from ...core.simulation_grid import GridFrequency, snapshot_grid, grid_frequency
 from ...core.payoff_terms import classify_param_barrier
-from ...core.valuation_context import ValuationContext, run_valuation
+from ...core.valuation_context import ValuationContext, run_valuation as run_valuation
 from ...core.deal_valuation import DealGreeksRequest, MtmRequest, standard_mtm_request, mtm_core as _deal_mtm_core
 from ...core.valuation_runs import stage_valuation_run, replay_valuation_run
 from ...services.business_access import can_read_deal as _can_access_deal
@@ -414,9 +414,10 @@ def _run_explain_step(cal: dict, spot: dict, uls: list, corr, model: str,
             "fix_state_init": st["fix_state"],
         },
     steps_per_year=common.get("steps_per_year", 52), local_vol_anchor=spot.get("local_vol_anchor", common.get("local_vol_anchor")))
-    from ...core.valuation_context import unsettled_cashflows_pv
-    return run_valuation(cal["residual_script"], context)["price"] + unsettled_cashflows_pv({
-        **common, "unsettled_cash_flows": cal.get("unsettled_cash_flows", [])})
+    from ...core.valuation_attribution import reprice_with_receivables
+    return reprice_with_receivables(cal["residual_script"], context, {
+        "unsettled_cash_flows": cal.get("unsettled_cash_flows", []),
+    })
 
 
 def _greeks_state(ctx: dict) -> dict:

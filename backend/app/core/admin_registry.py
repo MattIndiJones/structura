@@ -20,6 +20,7 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
+from ..db.fund_models import FundDealAllocation
 from ..db.models import (
     Script, Folder, Deal, DealEvent, Document, AmcStudy, Indicative,
     KidRecord, EmtRecord, RfqRequest, RfqQuote, User, Entity, AdminAuditLog,
@@ -96,6 +97,7 @@ REGISTRY: dict[str, dict] = {
             "nominal", "status", "user_id", "entity_id", "created_at",
         ],
         "prepare": _prepare_deal_delete,
+        "blockers": [(FundDealAllocation, "deal_id")],
         # ORDER MATTERS and is enforced by a flush between each entry, because
         # SQLAlchemy's own ordering cannot be trusted here (see the cycle in
         # _break_deal_fixing_cycle). Everything that points at deal_events must
@@ -221,6 +223,12 @@ def get_row(table_key: str, row_id: int, session: Session) -> dict:
 
 def delete_row(table_key: str, row_id: int, session: Session) -> None:
     cfg = _get_config(table_key)
+    if table_key == "deals":
+        # Serialize the reference check with allocation before irreversible
+        # document cleanup can start.
+        connection = session.connection()
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
     row = session.get(cfg["model"], row_id)
     if not row:
         raise HTTPException(404, "Enregistrement introuvable")

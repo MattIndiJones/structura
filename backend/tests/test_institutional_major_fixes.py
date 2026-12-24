@@ -96,7 +96,9 @@ def test_mtf_cut_between_two_dates_does_not_replay_tomorrows_fixing():
     options = dict(r=.03, T_max=1., main_price=200., n_outer=4, n_inner=4, mtm_dates=[mark])
     fan = engine.run_mark_to_future(script, UL, [[1.]], **options)
     row = fan['results'][0]
-    assert row['realized_flows'][0] == pytest.approx([(early, math.exp(.03*early))])
+    realized_flows = row['realized_flows'][0]
+    assert len(realized_flows) == 1
+    assert realized_flows[0] == pytest.approx((early, math.exp(.03*early)))
     assert row['pvs'] == pytest.approx([100*math.exp(.03*mark)]*4, abs=5.1e-5)
     panel = engine.run_mtf_drilldown(script, UL, [[1.]], t0=mark, scenario_ids=[0], **options)
     scenario = panel['scenarios'][0]

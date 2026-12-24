@@ -25,6 +25,13 @@ _PATH_OBSERVABLE = re.compile(
 _KI_STATE = re.compile(r"(?:^|_)(?:KI|KNOCK_?IN|BREACH(?:ED)?)(?:$|_)", re.IGNORECASE)
 
 
+def terminal_cash_fraction(outcome: str, result: dict) -> float | None:
+    """Return the terminal cash leg, excluding any earlier paid coupons."""
+    field = {"callé": "settlement_amount", "final": "maturity_payout", "ki": "maturity_payout"}.get(outcome)
+    amount = result.get(field) if field else None
+    return float(amount) if type(amount) in (int, float) and math.isfinite(amount) else None
+
+
 def official_input_hash(deal, events: list) -> str:
     """Hash every contractual and official input used by the replay."""
     market = json.loads(deal.market_snapshot_json or "{}")

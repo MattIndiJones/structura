@@ -218,8 +218,9 @@ def portfolio_deals(session, user, request):
             DealEvent.deal_id == deal.id,
             DealEvent.status.in_(["callé", "ki", "final"]),
             DealEvent.event_date != "").order_by(DealEvent.event_date)).first()
+        payment_date = deal.settlement_date or deal.payment_date
         if terminal and terminal <= as_of and not (
-                deal.settlement_amount is not None and deal.payment_date and as_of < deal.payment_date):
+                deal.settlement_amount is not None and payment_date and as_of < payment_date):
             continue
         selected.append(deal)
     return selected

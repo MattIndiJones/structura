@@ -3,9 +3,20 @@ from copy import deepcopy
 from datetime import date
 import math
 
+from .valuation_context import ValuationContext, run_valuation, unsettled_cashflows_pv
+
 ATTRIBUTION_VERSION = 'pnl-payment-v2'
 CASH_BASIS = 'CONTRACTUAL_PAYMENT_DATE'
 DIVIDEND_FIELDS = ('q', 'dividend_curve', 'dividend_decay')
+
+
+def reprice_with_receivables(script, context: ValuationContext, lifecycle: dict) -> float:
+    """Booking waterfall mark, including detached cash at its payment time."""
+    price = run_valuation(script, context)["price"]
+    return price + unsettled_cashflows_pv({
+        **lifecycle, "r_frac": context.r, "yc": context.yield_curve,
+        "funding_curve": context.funding_curve, "funding_spread": context.funding_spread,
+    })
 
 
 def with_dividend_inputs(base: list[dict], target: list[dict]) -> list[dict]:

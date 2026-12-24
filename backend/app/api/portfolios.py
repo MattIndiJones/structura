@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import Session, select
 from ..db.database import get_session
+from ..db.fund_models import FundPortfolioLink
 from ..db.models import (
     Portfolio, Deal, DealPortfolioMembership, ShockRun, User, Entity,
     Counterparty, ValuationRun, position_sign,
@@ -213,9 +214,12 @@ def delete_portfolio(
     current: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_session)],
 ):
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     p = session.get(Portfolio, portfolio_id)
     if not p or (not _is_admin(current) and p.user_id != current.id):
         raise HTTPException(404, "Portefeuille introuvable")
+    if session.exec(select(FundPortfolioLink.id).where(FundPortfolioLink.portfolio_id == portfolio_id)).first():
+        raise HTTPException(409, "Ce portefeuille appartient à l'historique d'un fonds.")
     # A portfolio is a view. Deleting it detaches its memberships only; deals
     # and valuation history remain intact. Historical shock runs are kept but
     # detached so their JSON snapshot remains available without blocking the

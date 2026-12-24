@@ -148,8 +148,10 @@ def test_historical_scope_excludes_paid_early_call_despite_original_payment_date
     session = client.app.dependency_overrides[get_session]()
     called = deals[2]
     called.status = "callé"
-    called.settlement_amount = None
     call_date = date.today() - timedelta(days=3)
+    payment_date = call_date + timedelta(days=1)
+    called.settlement_date = str(payment_date)
+    called.settlement_amount = 1.02
     session.add(called)
     session.add(DealEvent(deal_id=called.id, event_index=1,
                           event_date=str(call_date), status="callé"))
@@ -159,6 +161,9 @@ def test_historical_scope_excludes_paid_early_call_despite_original_payment_date
     recent = client.post("/api/ccr/diagnostic", json={"counterparty_id": cpty,
         "data_scope": "UAT", "as_of_date": str(date.today() - timedelta(days=1))}).json()
     assert recent["selected_count"] == 1
+    pending = client.post("/api/ccr/diagnostic", json={"counterparty_id": cpty,
+        "data_scope": "UAT", "as_of_date": str(call_date)}).json()
+    assert pending["selected_count"] == 2
     older = client.post("/api/ccr/diagnostic", json={"counterparty_id": cpty,
         "data_scope": "UAT", "as_of_date": str(call_date - timedelta(days=1))}).json()
     assert older["selected_count"] == 2

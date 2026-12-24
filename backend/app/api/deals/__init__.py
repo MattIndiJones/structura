@@ -241,7 +241,6 @@ from .lifecycle import (  # noqa: F401
 from .auto_fixings import (  # noqa: F401
     AutoFixingExceptionResolutionRequest,
     _AUTO_YAHOO_MAX_DAILY_MOVE,
-    _AUTO_YAHOO_MAX_FALLBACK_DAYS,
     _auto_apply_lifecycle,
     _auto_exception_manual_evidence,
     _auto_review_proposal,

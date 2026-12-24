@@ -18,6 +18,7 @@ from sqlalchemy import text
 from sqlmodel import SQLModel, Session, create_engine, select
 
 from backend.app.api import deals as deals_api, rfq as rfq_api
+from backend.app.api.deals import auto_fixings
 from backend.app.core.rfq_controls import booking_gate_failures, pricing_input_hash
 from backend.app.core.product.inputs import terms_from_input
 from backend.app.core.workflow import (
@@ -713,6 +714,7 @@ def test_auto_yahoo_officializes_fixings_and_applies_terminal_lifecycle(monkeypa
     assert result["proposal"]["status"] == "APPLIED"
     assert refreshed.status == "échu"
     assert refreshed.realized_payout == 1.0
+    assert refreshed.settlement_amount == 1.0
     assert all(event.fixing_status == "APPLIED" for event in events)
     assert all(version.provider == "YAHOO_FINANCE" for version in versions)
     assert all(version.capture_actor_type == "PROCESS" for version in versions)
@@ -846,7 +848,8 @@ def test_auto_exception_owner_can_confirm_pending_human_value():
         AuditEvent.action == "AUTO_FIXING_EXCEPTION_CONFIRM_CURRENT")).first()
 
 
-def test_auto_exception_owner_can_explicitly_adopt_yahoo(monkeypatch):
+@pytest.mark.parametrize("exact_close", [True, False])
+def test_auto_exception_owner_can_adopt_yahoo_only_with_contractual_quote(monkeypatch, exact_close):
     session = _session(); deal = _enable_auto_yahoo(session, _deal(session))
     strike, maturity = _events(session, deal)
     maturity.event_date = (date.today() + timedelta(days=30)).isoformat()
@@ -856,7 +859,23 @@ def test_auto_exception_owner_can_explicitly_adopt_yahoo(monkeypatch):
         deal.id, strike.id, _fixing_submission(strike, {"UL1": 99.0}),
         OPS_MAKER, session)
     strike = session.get(DealEvent, strike.id)
-    patch_deals(monkeypatch, "load_yahoo_reference_closes", lambda *args: _yahoo_closes(deal, maturity_close=None))
+    reference = _yahoo_closes(deal, maturity_close=None)
+    if not exact_close:
+        from backend.app.core.fixing_finality import session_calendar
+
+        previous = date.fromisoformat(strike.event_date) - timedelta(days=1)
+        while not session_calendar("XPAR", previous.year).is_session(previous.isoformat()):
+            previous -= timedelta(days=1)
+        reference["series"]["TK1"] = {previous.isoformat(): 98.0}
+    patch_deals(monkeypatch, "load_yahoo_reference_closes", lambda *args: reference)
+
+    if not exact_close:
+        original_id = strike.current_fixing_version_id
+        with pytest.raises(HTTPException) as rejection:
+            _resolve_auto_exception(session, deal, strike, action="USE_YAHOO")
+        assert "YAHOO_CLOSE_STALE" in {failure["code"] for failure in rejection.value.detail["failures"]}
+        assert strike.current_fixing_version_id == original_id
+        return
 
     _resolve_auto_exception(session, deal, strike, action="USE_YAHOO")
 
@@ -866,6 +885,64 @@ def test_auto_exception_owner_can_explicitly_adopt_yahoo(monkeypatch):
     assert version.provider == "YAHOO_FINANCE"
     assert version.capture_actor_type == "USER"
     assert version.validation_reason.startswith("Décision utilisateur")
+
+
+@pytest.mark.parametrize("case, error_code", [
+    ("exact", None),
+    ("carried", "AUTO_TEST_STRIKE_EXACT_CLOSE_REQUIRED"),
+    ("nonlocal", "AUTO_TEST_STRIKE_NOT_ELIGIBLE"),
+    ("ordinary", "AUTO_TEST_STRIKE_NOT_ELIGIBLE"),
+])
+def test_admin_workbench_can_revise_only_a_seeded_initial_fixing(monkeypatch, case, error_code):
+    session = _session()
+    deal = _enable_auto_yahoo(session, _deal(session))
+    strike, maturity = _events(session, deal)
+    maturity.event_date = (date.today() + timedelta(days=30)).isoformat()
+    deal.maturity_date = maturity.event_date
+    strike.fixing_status = FixingStatus.MISSING.value
+    session.add_all((deal, strike, maturity))
+    session.commit()
+    source = "Source ordinaire" if case == "ordinary" else "SYNTHETIC_SCENARIO fixture-contractuelle.json"
+    _resolve_auto_exception(session, deal, strike, action="REPLACE_MANUAL", spots={"UL1": 99.0},
+                            source_reference=source)
+    original_id = strike.current_fixing_version_id
+    observed = _yahoo_closes(deal, maturity_close=None)
+    observed["sources"]["TK1"].update(provider="YAHOO_FINANCE", price_type="UNADJUSTED_CLOSE")
+    observed["currencies"] = {"TK1": "EUR"}
+    if case == "carried":
+        from backend.app.core.fixing_finality import session_calendar
+        session_day = date.fromisoformat(strike.event_date) - timedelta(days=1)
+        calendar = session_calendar("XPAR", session_day.year)
+        while not calendar.is_session(session_day.isoformat()):
+            session_day -= timedelta(days=1)
+        observed["series"]["TK1"] = {session_day.isoformat(): 98.0}
+    monkeypatch.setattr(auto_fixings, "admin_workbench_config", lambda: None if case == "nonlocal" else object())
+    patch_deals(monkeypatch, "load_yahoo_reference_closes", lambda *args: observed)
+    owner = SimpleNamespace(id=USER.id, entity_id=USER.entity_id, role="admin")
+    request = deals_api.AutoFixingExceptionResolutionRequest(
+        action="USE_YAHOO", expected_version_id=original_id, replace_synthetic_strike=True,
+        reason="Reconstitution tracée de l’observation contractuelle du fonds test.",
+    )
+
+    if error_code:
+        with pytest.raises(HTTPException) as rejection:
+            deals_api.resolve_auto_fixing_exception(deal.id, strike.id, request, owner, session)
+        assert error_code in {failure["code"] for failure in rejection.value.detail["failures"]}
+        assert strike.current_fixing_version_id == original_id
+        assert json.loads(strike.spots_json) == {"UL1": 99.0}
+        return
+
+    deals_api.resolve_auto_fixing_exception(deal.id, strike.id, request, owner, session)
+    previous = session.get(OfficialFixingVersion, original_id)
+    current = session.get(OfficialFixingVersion, strike.current_fixing_version_id)
+    assert previous.status == FixingStatus.SUPERSEDED.value
+    assert json.loads(previous.spots_json) == {"UL1": 99.0}
+    assert current.supersedes_id == previous.id
+    assert json.loads(current.spots_json) == {"UL1": 100.0}
+    evidence = json.loads(base64.b64decode(current.evidence_payload_b64))
+    assert evidence["fallback_rule"] == "EXACT_CONTRACTUAL_EVENT_DATE"
+    assert evidence["inputs"][0]["market_date"] == deal.strike_date
+    assert current.entered_by == current.validated_by == USER.id
 
 
 def test_user_confirmed_exception_is_not_reopened_by_the_yahoo_feed(monkeypatch):
@@ -928,6 +1005,7 @@ def test_last_user_exception_replays_and_applies_terminal_lifecycle():
     assert second["remaining_exceptions"] == 0
     assert second["lifecycle_proposal"]["status"] == "APPLIED"
     assert refreshed.status == "échu"
+    assert refreshed.settlement_amount == 1.0
     assert all(event.fixing_status == "APPLIED" for event in _events(session, deal))
 
 

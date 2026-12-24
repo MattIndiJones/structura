@@ -11,7 +11,7 @@ from .models import (
     OfficialFixingVersion, UatGenerationBatch, Underlying,
     ValuationRun, SchedulerRun,
 )
-from . import trading_models  # Register reusable trading tables before create_all.
+from . import fund_models, trading_models  # Register the business tables before create_all.
 
 from ..runtime import data_path, consultation_mode
 from ..hybrid import business as hybrid_business  # Register managed bootstrap before create_all.
@@ -77,9 +77,11 @@ def _ensure_invariants():
     fixed. They run after the migrations, on the final schema."""
     from .archive_integrity import migrate as archive_triggers
     from .audit_integrity import migrate as audit_triggers_and_chain
+    from .migrations.m0005_funds import ensure_integrity as fund_triggers
     with engine.connect() as conn:
         archive_triggers(conn)
         audit_triggers_and_chain(conn)
+        fund_triggers(conn)
         conn.commit()
         for table in ("deals", "indicatives", "rfq_requests"):
             _ensure_unique_reference(conn, table)

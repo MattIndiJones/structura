@@ -7,7 +7,7 @@ from ...runtime import business_today
 from ...db.models import Deal
 from ...core.payscript.parser import parse_script, resolve_constats
 from ...core.payscript.engine import eval_script_on_history
-from ...core.lifecycle_controls import horizon_contractuel, semantic_maturity_outcome
+from ...core.lifecycle_controls import horizon_contractuel, semantic_maturity_outcome, terminal_cash_fraction
 from ...core.market_snapshot import snapshot_rate
 
 def _evaluate_lifecycle(deal: Deal, events: list, dates_list: list, prices: dict,
@@ -123,13 +123,13 @@ def _payout_reconciliation_tolerance(deal: Deal) -> tuple[float, float]:
 def _terminal_deal_state(
     deal: Deal, outcome: str, result: dict, asof: date,
 ) -> tuple[str, Optional[float]]:
-    """Status and outstanding amount after a terminal observation."""
+    """Booking status and contractual amount, independent of cash confirmation."""
+    amount = terminal_cash_fraction(outcome, result)
     if outcome == "callé":
-        payment = date.fromisoformat(result.get('settlement_date') or deal.settlement_date or result.get('event_date') or asof.isoformat())
-        amount = result.get('settlement_amount',result.get('realized_payout'))
-        return ('en_reglement',float(amount)) if payment>asof and amount is not None else ('callé',None)
-    payment = date.fromisoformat(deal.payment_date or deal.maturity_date)
-    outstanding = result.get("maturity_payout")
-    if payment > asof and outstanding is not None:
-        return "en_reglement", float(outstanding)
-    return "échu", None
+        due_date = result.get("settlement_date") or deal.settlement_date or result.get("event_date") or asof.isoformat()
+        terminal_status = "callé"
+    else:
+        due_date = deal.payment_date or deal.maturity_date
+        terminal_status = "échu"
+    status = "en_reglement" if date.fromisoformat(due_date) > asof and amount is not None else terminal_status
+    return status, amount
