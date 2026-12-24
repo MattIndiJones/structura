@@ -13,6 +13,7 @@ from ...db.database import get_session
 from ...runtime import business_today
 from ...core.access import is_organization_superuser
 from ...db.models import Alert, Deal, DealEvent, User, LifecycleProposal, OfficialFixingVersion
+from ...hybrid.admin_workbench import config as admin_workbench_config
 from ..auth import get_current_user
 from ...services.market_data import load_yahoo_reference_closes
 from ...core.audit import record_audit_event
@@ -37,6 +38,7 @@ class AutoFixingExceptionResolutionRequest(BaseModel):
     expected_version_id: Optional[int] = None
     spots: Optional[dict] = None
     source_reference: str = Field(default="", max_length=500)
+    replace_synthetic_strike: bool = False
     # Taking the automatic source is not a deviation, so it carries no written
     # justification: the signature exists to record *departures* from Yahoo,
     # and demanding a motive to accept the default inverted that — an operator
@@ -49,6 +51,8 @@ class AutoFixingExceptionResolutionRequest(BaseModel):
 
     @model_validator(mode="after")
     def _motive_required_when_overriding(self):
+        if self.replace_synthetic_strike and (self.action != "USE_YAHOO" or len(self.reason.strip()) < 10):
+            raise ValueError("La reprise d’un strike de recette exige une clôture Yahoo et un motif documenté.")
         if self.action != "USE_YAHOO" and len(self.reason.strip()) < 10:
             raise ValueError(
                 "Le motif est obligatoire (10 caractères minimum) pour toute "
@@ -56,7 +60,7 @@ class AutoFixingExceptionResolutionRequest(BaseModel):
         return self
 
 
-_AUTO_YAHOO_MAX_FALLBACK_DAYS = 3
+_AUTO_YAHOO_CLOSE_RULE = "CONTRACTUAL_CLOSE_OR_QUALIFIED_PROVIDER_GAP"
 _AUTO_YAHOO_MAX_DAILY_MOVE = 0.50
 
 
@@ -96,9 +100,9 @@ def _auto_yahoo_event_values(
     """Resolve and quality-check one contractual Yahoo close.
 
     Returns ``(spots, used_dates, failures, waiting_for_close)``.  The policy
-    is explicit: exact close for an event dated today; otherwise the last
-    unadjusted close on or before the date, no more than three calendar days
-    old.  Splits and daily moves above 50% are escalated instead of silently
+    is explicit: use the contractual close, even for an observation entered
+    later. A known provider publication gap retains its approved closing rule.
+    Splits and daily moves above 50% are escalated instead of silently
     becoming contractual facts.
     """
     series = reference_data.get("series") or {}
@@ -109,7 +113,6 @@ def _auto_yahoo_event_values(
     failures: list[dict] = []
     waiting_for_close = False
     today = business_today().isoformat()
-    target = date.fromisoformat(event.event_date)
     for underlying in underlyings:
         name = str(underlying.get("name") or "").strip()
         ticker = str(underlying.get("ticker") or "").strip()
@@ -119,7 +122,7 @@ def _auto_yahoo_event_values(
             failures.append(_workflow_failure(
                 "YAHOO_CLOSE_MISSING", f"spots.{name}",
                 "Aucune clôture Yahoo n'est disponible à la date contractuelle.",
-                expected=f"Une clôture non ajustée pour {ticker} au plus tard le {event.event_date}.",
+                expected=f"La clôture non ajustée du {event.event_date} pour {ticker}.",
                 action="Vérifiez le ticker Yahoo ou traitez cette constatation en exception contrôlée.",
                 received=None,
             ))
@@ -164,19 +167,16 @@ def _auto_yahoo_event_values(
                 action="Relancez à la publication de la clôture ou traitez une exception sourcée explicite.",
                 received=finality))
             continue
-        lag_days = (target - date.fromisoformat(used_date)).days
-        # On a known provider gap (^STOXX50E at Yahoo on Swiss holidays) the
-        # previous published close is the fixing, whatever its age; any other
-        # missing session in between still makes it stale.
+        # A known provider gap retains its approved last-published-close rule.
         from ...services.calibration_sessions import previous_close_covers_gap
-        if lag_days > _AUTO_YAHOO_MAX_FALLBACK_DAYS and not previous_close_covers_gap(
+        if used_date != event.event_date and not previous_close_covers_gap(
                 ticker, (reference_data.get("sources") or {}).get(ticker) or {}, used_date, event.event_date):
             failures.append(_workflow_failure(
                 "YAHOO_CLOSE_STALE", f"spots.{name}",
-                "La dernière clôture Yahoo est trop ancienne pour faire foi automatiquement.",
-                expected=f"Un écart de 0 à {_AUTO_YAHOO_MAX_FALLBACK_DAYS} jours calendaires.",
-                action="Vérifiez le calendrier, le ticker et la source avant validation manuelle.",
-                received={"market_date": used_date, "lag_days": lag_days, "close": value},
+                "La clôture de la date contractuelle est absente chez Yahoo.",
+                expected=f"La clôture non ajustée du {event.event_date} pour {ticker}.",
+                action="Relancez la collecte ou saisissez le cours de la date contractuelle avec un justificatif.",
+                received={"market_date": used_date, "close": value},
             ))
         expected_currency = str(underlying.get("ccy") or "").strip().upper()
         provider_currency = str(currencies.get(ticker) or "").strip().upper()
@@ -249,7 +249,7 @@ def _auto_yahoo_evidence(
         "provider": "YAHOO_FINANCE",
         "price_type": "UNADJUSTED_CLOSE",
         "policy": FixingPolicy.AUTO_YAHOO.value,
-        "fallback_rule": f"LAST_CLOSE_ON_OR_BEFORE_MAX_{_AUTO_YAHOO_MAX_FALLBACK_DAYS}D",
+        "fallback_rule": _AUTO_YAHOO_CLOSE_RULE,
         "deal_id": deal.id,
         "contract_version": deal.contract_version,
         "event_id": event.id,
@@ -370,7 +370,7 @@ def resolve_auto_fixing_exception(
         raise
 
 
-def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
+def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session, *, reference_loader=None):
     """Make the authenticated deal user accountable for an AUTO exception.
 
     This is deliberately not the FOUR_EYES endpoint.  It creates a new,
@@ -390,6 +390,11 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
     if not event or event.deal_id != deal.id:
         raise HTTPException(404, "Événement introuvable")
 
+    current_version = (
+        session.get(OfficialFixingVersion, event.current_fixing_version_id)
+        if event.current_fixing_version_id else None
+    )
+    replace_synthetic = body.replace_synthetic_strike
     failures: list[dict] = []
     if deal.fixing_policy != FixingPolicy.AUTO_YAHOO.value:
         failures.append(_workflow_failure(
@@ -406,7 +411,20 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
             expected="Une date atteinte.",
             action="Attendez la date de constatation.", received=event.event_date,
         ))
-    if event.fixing_status not in {
+    if replace_synthetic and not (
+        current.role == "admin" and current.id == deal.user_id and admin_workbench_config()
+        and event.parent_event_id is None and event.t_years == 0 and event.event_date == deal.strike_date
+        and event.fixing_status == FixingStatus.VALIDATED.value and current_version
+        and current_version.status == FixingStatus.VALIDATED.value
+        and current_version.provider == "USER_DECLARED_SOURCE" and current_version.source_type == "USER_DECISION"
+        and (current_version.external_reference or "").startswith("SYNTHETIC_SCENARIO ")
+    ):
+        failures.append(_workflow_failure(
+            "AUTO_TEST_STRIKE_NOT_ELIGIBLE", "fixing_version",
+            "Cette reprise est réservée à l’observation initiale synthétique validée du workspace Admin local.",
+            expected="Un fixing initial sourcé dans un scénario de recette, repris par le propriétaire Admin.",
+        ))
+    if not replace_synthetic and event.fixing_status not in {
         FixingStatus.RECEIVED.value, FixingStatus.PARTIAL.value,
         FixingStatus.MISSING.value, FixingStatus.REJECTED.value,
         FixingStatus.CONTESTED.value, FixingStatus.MANUAL_REVIEW_REQUIRED.value,
@@ -418,10 +436,6 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
             action="Actualisez le deal et consultez son dernier statut.",
             received=event.fixing_status,
         ))
-    current_version = (
-        session.get(OfficialFixingVersion, event.current_fixing_version_id)
-        if event.current_fixing_version_id else None
-    )
     if body.expected_version_id != event.current_fixing_version_id:
         failures.append(_workflow_failure(
             "AUTO_EXCEPTION_VERSION_CONFLICT", "expected_version_id",
@@ -472,8 +486,8 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
                 before=before,
             )
         fetch_start = (date.fromisoformat(event.event_date) - timedelta(days=7)).isoformat()
-        reference_data = load_yahoo_reference_closes(
-            tickers, fetch_start, business_today().isoformat())
+        load_reference = reference_loader or load_yahoo_reference_closes
+        reference_data = load_reference(tickers, fetch_start, event.event_date)
         if "error" in reference_data:
             raise HTTPException(422, {
                 "code": "YAHOO_PROVIDER_ERROR",
@@ -485,10 +499,30 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
         hard_codes = {
             "YAHOO_CLOSE_MISSING", "YAHOO_CLOSE_INVALID",
             "YAHOO_CLOSE_NOT_PUBLISHED", "YAHOO_CURRENCY_MISMATCH",
-            "YAHOO_CLOSE_FINALITY_UNVERIFIED",
+            "YAHOO_CLOSE_FINALITY_UNVERIFIED", "YAHOO_CLOSE_STALE",
         }
         hard_failures = [failure for failure in review_failures
-                         if failure["code"] in hard_codes]
+                         if replace_synthetic or failure["code"] in hard_codes]
+        if replace_synthetic:
+            for name, used_date in used_dates.items():
+                if used_date != event.event_date:
+                    hard_failures.append(_workflow_failure(
+                        "AUTO_TEST_STRIKE_EXACT_CLOSE_REQUIRED", f"spots.{name}",
+                        "Le strike doit reprendre la clôture de la date contractuelle.",
+                        expected=event.event_date, received=used_date,
+                    ))
+            sources = reference_data.get("sources") or {}
+            currencies = reference_data.get("currencies") or {}
+            for underlying in underlyings:
+                ticker = underlying["ticker"]
+                source = sources.get(ticker) or {}
+                if (source.get("provider") != "YAHOO_FINANCE" or source.get("price_type") != "UNADJUSTED_CLOSE"
+                        or not currencies.get(ticker)):
+                    hard_failures.append(_workflow_failure(
+                        "AUTO_TEST_STRIKE_RAW_SOURCE_REQUIRED", f"underlyings.{ticker}",
+                        "La clôture non ajustée, sa devise et sa source doivent être attestées.",
+                        expected="Une clôture Yahoo non ajustée dans la devise contractuelle.",
+                    ))
         spot_failures = _spot_failures(deal, spots)
         if waiting or hard_failures or spot_failures:
             normalized = hard_failures + [
@@ -532,7 +566,12 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
             reference_data.get("currencies") or {},
             reference_data.get("sources") or {},
         )
-        if review_failures:
+        if review_failures or replace_synthetic:
+            if replace_synthetic:
+                evidence["fallback_rule"] = "EXACT_CONTRACTUAL_EVENT_DATE"
+                evidence["supersedes_synthetic_fixing"] = current_version.id
+                evidence["source_reference"] = body.source_reference
+                evidence["provider_sources"] = {ticker: sources[ticker] for ticker in tickers}
             evidence["user_reviewed_failures"] = review_failures
             evidence["user_decision_reason"] = body.reason
             evidence_payload = json.dumps(
@@ -543,7 +582,7 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
         external_reference = (
             f"YAHOO-USER:{event.event_date}:{','.join(used_dates.values())}")
         venue = "Yahoo Finance"
-        calendar = f"LAST_CLOSE_ON_OR_BEFORE_MAX_{_AUTO_YAHOO_MAX_FALLBACK_DAYS}D"
+        calendar = "EXACT_CONTRACTUAL_EVENT_DATE" if replace_synthetic else _AUTO_YAHOO_CLOSE_RULE
         observed_at = datetime.fromisoformat(f"{max(used_dates.values())}T00:00:00")
     else:
         spots = (
@@ -595,9 +634,10 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
         source_type = "USER_DECISION"
         external_reference = source_reference
         venue = current_version.venue if current_version else "User exception decision"
-        calendar = current_version.calendar if current_version else "CONTRACTUAL_EVENT_DATE"
+        confirm_current = body.action == "CONFIRM_CURRENT" and current_version is not None
+        calendar = current_version.calendar if confirm_current else "CONTRACTUAL_EVENT_DATE"
         observed_at = (
-            current_version.observed_at if current_version else
+            current_version.observed_at if confirm_current else
             datetime.fromisoformat(f"{event.event_date}T12:00:00"))
 
     latest = session.exec(
@@ -610,7 +650,8 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
     decided_at = datetime.utcnow()
     evidence_filename = f"user-decision-{deal.reference}-{event.event_date}.json"
     capture_reason = (
-        "Adoption explicite de la clôture Yahoo par l'utilisateur."
+        "Reprise du strike de recette sur la clôture de sa date contractuelle."
+        if replace_synthetic else "Adoption explicite de la clôture Yahoo par l'utilisateur."
         if body.action == "USE_YAHOO" else
         "Confirmation utilisateur de la valeur courante."
         if body.action == "CONFIRM_CURRENT" else
@@ -706,7 +747,7 @@ def _resolve_auto_fixing_exception(deal_id, event_id, body, current, session):
         session.add(alert)
     record_audit_event(
         session,
-        action=f"AUTO_FIXING_EXCEPTION_{body.action}",
+        action="AUTO_SYNTHETIC_STRIKE_REPLACED" if replace_synthetic else f"AUTO_FIXING_EXCEPTION_{body.action}",
         object_type="DEAL_EVENT", object_id=event.id,
         actor_user_id=current.id, actor_type="USER", result="SUCCESS",
         before=before, after=_event_row(event), reason=body.reason,
@@ -908,7 +949,7 @@ def _auto_validate_yahoo_event(
             observed_at=datetime.fromisoformat(f"{observed_date}T00:00:00"),
             received_at=datetime.utcnow(),
             venue="Yahoo Finance",
-            calendar=f"LAST_CLOSE_ON_OR_BEFORE_MAX_{_AUTO_YAHOO_MAX_FALLBACK_DAYS}D",
+            calendar=_AUTO_YAHOO_CLOSE_RULE,
             timezone="MARKET_LOCAL_DATE",
             evidence_sha256=evidence_hash,
             evidence_filename=f"yahoo-{deal.reference}-{event.event_date}.json",
@@ -947,7 +988,7 @@ def _auto_validate_yahoo_event(
         observed_at=datetime.fromisoformat(f"{observed_date}T00:00:00"),
         received_at=validated_at,
         venue="Yahoo Finance",
-        calendar=f"LAST_CLOSE_ON_OR_BEFORE_MAX_{_AUTO_YAHOO_MAX_FALLBACK_DAYS}D",
+        calendar=_AUTO_YAHOO_CLOSE_RULE,
         timezone="MARKET_LOCAL_DATE",
         evidence_sha256=evidence_hash,
         evidence_filename=f"yahoo-{deal.reference}-{event.event_date}.json",

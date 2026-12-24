@@ -77,14 +77,23 @@ def test_intraday_cannot_create_official_version_or_coupon(monkeypatch):
     assert proof["inputs"][0]["finality"]["qualified"]
 
 
-@pytest.mark.parametrize("target,accepted",[("2026-01-08",True),("2026-01-09",False)])
-def test_three_calendar_day_carry_boundary(target,accepted):
+@pytest.mark.parametrize("target", ["2026-01-08", "2026-01-09"])
+def test_a_previous_close_on_an_ordinary_session_requires_a_sourced_exception(target):
     event=DealEvent(deal_id=1,event_date=target)
     data={"series":{"TK1":{"2026-01-05":100.}},"sources":{"TK1":source()}}
     _,_,failures,_=api._auto_yahoo_event_values(event,[{"name":"UL1","ticker":"TK1"}],data)
-    assert (not failures)==accepted
-    if not accepted:
-        assert failures[0]["code"]=="YAHOO_CLOSE_STALE"
+    assert [failure["code"] for failure in failures] == ["YAHOO_CLOSE_STALE"]
+
+
+def test_late_fixing_uses_its_contractual_close_instead_of_the_latest_close(monkeypatch):
+    patch_deals(monkeypatch, "business_today", lambda: date(2026, 1, 9))
+    event = DealEvent(deal_id=1, event_date="2026-01-08")
+    reference = {"series": {"TK1": {"2026-01-07": 100, "2026-01-08": 104, "2026-01-09": 81}},
+                 "sources": {"TK1": source()}}
+    spots, dates, failures, waiting = api._auto_yahoo_event_values(event, [{"name": "UL1", "ticker": "TK1"}], reference)
+    assert not failures and not waiting
+    assert spots == {"UL1": 104.0}
+    assert dates == {"UL1": "2026-01-08"}
 
 
 # Decided by Philippe on 05/12/2026: Yahoo publishes no ^STOXX50E close on the

@@ -108,8 +108,20 @@ def test_called_note_remains_a_receivable_until_its_payment():
     d=Deal(reference='CALL',payment_date='2028-11-17')
     result={'event_date':'2022-02-14','settlement_date':'2022-02-17','settlement_amount':1.02,'realized_payout':1.02}
     assert _terminal_deal_state(d,'callé',result,date(2022,2,14))==('en_reglement',1.02)
-    assert _terminal_deal_state(d,'callé',result,date(2022,2,17))==('callé',None)
+    assert _terminal_deal_state(d,'callé',result,date(2022,2,17))==('callé',1.02)
+    assert _terminal_deal_state(d,'callé',result,date(2022,2,18))==('callé',1.02)
     assert d.payment_date=='2028-11-17'
+
+
+def test_late_terminal_resolution_keeps_zero_and_rejects_lifetime_payout_as_evidence():
+    from backend.app.api.deals import _terminal_deal_state
+    from backend.app.db.models import Deal
+
+    deal = Deal(reference="TERMINAL", payment_date="2028-03-16")
+    late = date(2028, 3, 17)
+    assert _terminal_deal_state(deal, "final", {"maturity_payout": 1.062}, late) == ("échu", 1.062)
+    assert _terminal_deal_state(deal, "ki", {"maturity_payout": 0.0, "realized_payout": 0.04}, late) == ("échu", 0.0)
+    assert _terminal_deal_state(deal, "callé", {"realized_payout": 1.12}, late) == ("callé", None)
 
 
 def test_closed_books_do_not_generate_repetitive_reviews():

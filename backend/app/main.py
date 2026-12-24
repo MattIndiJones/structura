@@ -40,6 +40,12 @@ from .api.variants import router as variants_router
 from .api.deals import router as deals_router
 from .api.valuation_notes import router as valuation_notes_router
 from .api.portfolios import router as portfolios_router
+from .api.funds import router as funds_router
+from .api.fund_closing_calendar import router as fund_closing_calendar_router
+from .api.fund_stress import router as fund_stress_router
+from .api.fund_hedges import router as fund_hedges_router
+from .api.fund_pnl_attribution import router as fund_pnl_attribution_router
+from .api.fund_pnl_explain import router as fund_pnl_explain_router
 from .api.shocks import router as shocks_router
 from .api.indicatives import router as indicatives_router
 from .api.kid import router as kid_router
@@ -225,6 +231,12 @@ app.include_router(variants_router)
 app.include_router(deals_router)
 app.include_router(valuation_notes_router)
 app.include_router(portfolios_router)
+app.include_router(funds_router)
+app.include_router(fund_closing_calendar_router)
+app.include_router(fund_stress_router)
+app.include_router(fund_hedges_router)
+app.include_router(fund_pnl_attribution_router)
+app.include_router(fund_pnl_explain_router)
 app.include_router(shocks_router)
 app.include_router(indicatives_router)
 app.include_router(kid_router)

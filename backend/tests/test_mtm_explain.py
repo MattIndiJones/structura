@@ -193,12 +193,15 @@ def test_payloads_are_json_serializable(monkeypatch):
         assert saved["run_type"] == "MTM"
         assert saved["result"] == mtm
         assert saved["diagnostics"]["request"]["valuation_date"] == TODAY.isoformat()
+        assert saved["context"]
+        _assert_plain_json(saved)
+        summary = {key: value for key, value in saved.items() if key != "context"}
         latest = deals_api.latest_mtm_runs(USER, s, str(deal.id))
-        assert latest == [saved]
+        assert latest == [summary]
         history = deals_api.list_valuation_runs(
             deal.id, USER, s, run_type="mtm", include_payload=True,
         )
-        assert history == [saved]
+        assert history == [summary]
         exp = deals_api.deal_mtm_explain(deal.id, USER, s, n_paths=4000, body=BODY)
         _assert_plain_json(exp)
         json.dumps(exp)
