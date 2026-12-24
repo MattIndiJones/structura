@@ -144,6 +144,7 @@ def test_runs_de_valorisation_sont_append_only_et_rejouables(monkeypatch):
             session, deal, user.id, "MTM", ctx, {"mtm": 1.01, "valuation_date": "2026-07-02"})
         session.commit()
         assert first.id != second.id
+        assert "contractual_maturity_t" not in json.loads(first.context_json)
         assert deal.latest_valuation_run_id == second.id
         assert json.loads(session.get(ValuationRun, first.id).result_json)["mtm"] == 0.98
 
