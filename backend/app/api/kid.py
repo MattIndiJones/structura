@@ -27,6 +27,7 @@ from sqlmodel import Session, select
 from ..core.schemas import PricingRequest
 from ..core.payscript.parser import parse_script, resolve_analysis_constats, resolve_constats, effective_T_max
 from ..core.payscript.engine import run_mark_to_future, compute_irr
+from ..core.payscript.rates import build_payment_discount
 from ..core.valuation_context import (
     ValuationContext, valuation_context_from_request, run_valuation,
     validate_mtf_context,
@@ -54,13 +55,7 @@ def _risk_free_df(t: float, r: float, yield_curve) -> float:
     """Risk-free discount factor from today, on the same zero-rate pillars and
     interpolation as the engine (engine._build_df_arr). Funding never enters:
     Annex II point 16 discounts the VaR at the risk-free rate."""
-    if t <= 0:
-        return 1.0
-    if not yield_curve:
-        return math.exp(-r * t)
-    pillars = sorted(yield_curve, key=lambda p: p[0])
-    times, rates = [p[0] for p in pillars], [p[1] for p in pillars]
-    return math.exp(-float(np.interp(t, times, rates)) * t)
+    return build_payment_discount(r, yield_curve)(max(0.0, t))
 
 
 def _intermediate_grid(compiled, context):

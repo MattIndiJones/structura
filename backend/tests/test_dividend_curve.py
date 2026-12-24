@@ -77,13 +77,39 @@ def test_tous_les_modeles_consument_la_meme_courbe(model):
     assert price == pytest.approx(expected, abs=tolerance), f"{model}: {price:.6f}"
 
 
-def test_schema_refuse_une_courbe_croissante_ou_non_annuelle():
-    with pytest.raises(ValidationError, match="non croissante"):
-        UnderlyingParams(q=0.04, dividend_curve=[[1.0, 0.04], [2.0, 0.05]])
-    with pytest.raises(ValidationError, match="buckets annuels"):
-        UnderlyingParams(q=0.04, dividend_curve=[[0.5, 0.04]])
+def test_schema_accepts_nonmonotone_yields_and_fractional_bucket_ends():
+    curve = [[0.5, 0.04], [2.0, 0.05], [2.5, 0.0], [3.0, 0.03]]
+    assert UnderlyingParams(q=0.04, dividend_curve=curve).dividend_curve == curve
+    with pytest.raises(ValidationError, match="strictement croissantes"):
+        UnderlyingParams(q=0.04, dividend_curve=[[1.0, 0.04], [0.5, 0.05]])
+    with pytest.raises(ValidationError, match="négatif"):
+        UnderlyingParams(q=0.04, dividend_curve=[[0.5, -0.01]])
+    with pytest.raises(ValidationError, match="200 %"):
+        UnderlyingParams(q=0.04, dividend_curve=[[0.5, 2.01]])
     with pytest.raises(ValidationError):
         UnderlyingParams(q=0.04, dividend_decay=1.01)
+
+
+def test_irregular_grid_integrates_every_crossed_dividend_bucket():
+    curve = [[.5, .03], [1., .035], [2., 0.], [3., .037]]
+    steps = _build_dividend_step_matrix([_underlying(curve=curve, q=.03)], 3, [.3, 1.1, 2.])
+    assert steps[:, 0] == pytest.approx([.03, (.2 * .03 + .5 * .035) / 1.1, 1.4 * .037 / 2.], abs=1e-14)
+
+
+def test_nonmonotone_mtf_reprices_the_remaining_third_year_bucket():
+    from backend.app.core.payscript.mark_to_future import run_mark_to_future
+
+    curve = [[1., .03], [2., .035], [3., .028], [4., .037], [5., .032]]
+    underlying = dict(_underlying(curve=curve, q=.03), sigma=0.)
+    first_part = .03 + .035 + .5 * .028
+    remaining = .5 * .028 + .037 + .032
+    r = .02
+    result = run_mark_to_future(parse_script(FORWARD), [underlying], CORR, r, 5.,
+                                100 * math.exp(-first_part - remaining), aligned_grid=True,
+                                allow_deterministic_curves=True, n_outer=2, n_inner=2, mtm_dates=[2.5])
+    spot_at_mark = math.exp(2.5 * r - first_part)
+    assert result["results"][0]["pvs"] == pytest.approx([100 * spot_at_mark * math.exp(-remaining)] * 2,
+                                                      abs=.000051)
 
 
 def test_snapshot_booking_restitue_les_noeuds_exacts_en_unites_moteur():

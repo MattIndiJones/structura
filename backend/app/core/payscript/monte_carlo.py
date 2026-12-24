@@ -18,8 +18,8 @@ from .diffusion import _atm_step_vols, _bridge_extrema, _local_vol_at_spot, _sim
 from .fx_overlay import FX_MODES, apply_compo, attach_ccy_curves, compo_indices, fx_mode, validate_fx_terms
 from .evaluation import _basket_references, _constater, _eval_paths, _fixer_le_strike_sur_les_trajectoires, _rangs_observation, _strike_fix_steps, _window_steps
 from .local_vol import _build_lv_grid
-from .mc_axis import SY, TIME_AXIS_POLICY, _event_schedule, _simulation_axis
-from .rates import _build_rate_term, _df_at_time, _forward_rate_arr, _funding_df_arr, _rate_coupled_factor, _stochastic_rate_paths, _validate_short_rate_parameters
+from .mc_axis import SY, TIME_AXIS_POLICY, _event_schedule, equity_simulation_axis
+from .rates import _build_rate_term, _df_at_time, _forward_rate_arr, _funding_df_arr, _rate_coupled_factor, _stochastic_rate_paths, _validate_short_rate_parameters, build_payment_discount
 
 
 def _reads_wof_max(script) -> bool:
@@ -127,7 +127,8 @@ def run_mc(script: CompiledScript,
            # Callable (ts, dt, n, N, rng) -> S (ts+1, n, N) replacing the
            # model's diffusion — the PRIIPs historical bootstrap
            # (core/priips_bootstrap.py). The payoff is evaluated as usual.
-           path_simulator=None, _price_evaluator=None):
+           path_simulator=None, deterministic_payment_discount=None,
+           mtf_wing_policy=None, acquired_cashflows=(), _price_evaluator=None):
 
     t0 = time.perf_counter()
     # Internal receipt-only projections reuse the exact same draws, calendar,
@@ -139,6 +140,8 @@ def run_mc(script: CompiledScript,
             "Trajectoires fournies : sans variables antithétiques, sans monitoring "
             "continu, sans taux stochastique et sans choc de spot.")
     _validate_short_rate_parameters(sigma_r, a_r)
+    if deterministic_payment_discount is not None and (sigma_r or funding_curve or funding_spread or ds):
+        raise ValueError("L'actualisation déterministe des paiements exige des taux déterministes sans funding.")
     if barrier_monitoring not in ("weekly", "continuous"):
         raise ValueError(
             f"barrier_monitoring invalide: {barrier_monitoring!r} — valeurs admises: "
@@ -160,9 +163,8 @@ def run_mc(script: CompiledScript,
     if use_bridge:
         validate_bridge_domain(underlyings, corr, model, sigma_r > 0)
     refinement = resolve_bridge_substeps(corr, bridge_substeps) if use_bridge and n > 1 else None
-    grid_dates = [strike_set_t, *additional_grid_dates]
-    grid_dates.extend(node[0] for u in underlyings for node in (u.get("dividend_curve") or []))
-    ts, dt = _simulation_axis(T, script, grid_dates)
+    ts, dt = equity_simulation_axis(T, script, underlyings=underlyings, strike_set_t=strike_set_t,
+                                   additional_dates=additional_grid_dates)
     step_vols = _atm_step_vols(underlyings, dt, ts) if gbm_atm_curve else None
     ensure_budget(
         estimate_mc(
@@ -246,11 +248,13 @@ def run_mc(script: CompiledScript,
     local_vol_wings = []
     lsv_limits = []
     if use_lsv:
-        from .lsv_leverage import frozen_leverage, supports_frozen_lsv, RESIDUAL_TRAINING_PATHS, TRAINING_PATHS
+        from .lsv_leverage import (frozen_leverage, supports_frozen_lsv, CONTROL_SEEDS,
+                                   RESIDUAL_CONTROL_SEEDS, RESIDUAL_TRAINING_PATHS, TRAINING_PATHS)
         frozen_lsv = supports_frozen_lsv(
             underlyings, yield_curve=yield_curve, sigma_r=sigma_r,
             barrier_monitoring=barrier_monitoring, strike_set_t=strike_set_t,
-            residual=(spot_base is not None or fix_state_init is not None) and local_vol_anchor is None)
+            residual=(spot_base is not None or fix_state_init is not None) and local_vol_anchor is None,
+            allow_deterministic_curves=True)
     else:
         frozen_lsv = False
     # LSV with a quanto or compo asset: the leverage is fitted on the asset's
@@ -266,13 +270,22 @@ def run_mc(script: CompiledScript,
                 "LSV quanto/compo : disponible à l'émission, sans taux stochastique ni courbe de dividende. "
                 "La valorisation en cours de vie demande encore la vol locale ou Heston.")
     if use_lsv and local_vol_anchor is not None and not frozen_lsv:
-        raise ValueError('LSV résiduel : surface SSVI, taux et dividendes plats, sans quanto, et monitoring sur grille MC requis.')
+        raise ValueError('LSV résiduel : surface SSVI, taux déterministes, panier sans quanto et monitoring sur grille MC requis.')
     if use_lv or use_lsv:
+        wing_policy = mtf_wing_policy or ('edge' if use_lv and not sigma_r else None)
         lv_data = _build_lv_grid(underlyings, rates, ts, dt, allow_ssvi_wings=use_lv or frozen_lsv,
+                                 **({'wing_policy': wing_policy} if wing_policy else {}),
                                  wing_diagnostics=local_vol_wings)
-    if frozen_lsv and lsv_leverage is None:
-        lsv_leverage = frozen_leverage(underlyings, r_eff, _durations(dt, ts), lv_data, diagnostics=lsv_limits,
-            training_paths=RESIDUAL_TRAINING_PATHS if local_vol_anchor is not None else TRAINING_PATHS)
+    if frozen_lsv:
+        from .local_vol import _build_dividend_step_matrix
+        leverage_rates = r_eff if rates.step_fwd is None else rates.step_fwd
+        leverage_dividends = _build_dividend_step_matrix(underlyings, ts, dt)
+        leverage_intervals = _durations(dt, ts)
+        residual_leverage = local_vol_anchor is not None
+        training_paths = RESIDUAL_TRAINING_PATHS if residual_leverage else TRAINING_PATHS
+        if lsv_leverage is None:
+            lsv_leverage = frozen_leverage(underlyings, leverage_rates, leverage_intervals, lv_data,
+                diagnostics=lsv_limits, training_paths=training_paths, dividend_steps=leverage_dividends)
     if fx_lsv and lsv_leverage is None:
         from .lsv_leverage import own_measure_leverage
         lsv_leverage = own_measure_leverage(underlyings, r_eff if rates.step_fwd is None else rates.step_fwd,
@@ -282,11 +295,13 @@ def run_mc(script: CompiledScript,
                                     or any(g.shape != (ts, lv_data[1]) for g in lsv_leverage)):
         raise ValueError("Le levier LSV ne correspond pas à la grille de pricing.")
 
-    if frozen_lsv and local_vol_anchor is not None and qualify_lsv is not False:
+    if frozen_lsv and (residual_leverage or yield_curve or leverage_dividends is not None) and qualify_lsv is not False:
         from .lsv_leverage import qualify_residual_leverage
+        anchors = local_vol_anchor if residual_leverage else np.ones(n)
         lsv_calibration = qualify_residual_leverage(
-            script, user_params, underlyings, r_eff, _durations(dt, ts), lv_data,
-            lsv_leverage, local_vol_anchor)
+            script, user_params, underlyings, leverage_rates, leverage_intervals, lv_data,
+            lsv_leverage, anchors, dividend_steps=leverage_dividends, training_paths=training_paths,
+            control_seeds=RESIDUAL_CONTROL_SEEDS if residual_leverage else CONTROL_SEEDS)
 
     # Optional stochastic short rate: a single shared Gaussian factor (ABM when
     # a_r=0, Hull-White when a_r>0 — see _stochastic_rate_paths). sigma_r=0 is
@@ -470,25 +485,32 @@ def run_mc(script: CompiledScript,
     stop_times_base: list[float] | None = [] if script.has_stop else None
     flows_base: list | None = [] if per_path_flows else None
     labels_base = [] if per_path_flows and per_path_flow_labels else None
-    # One discount factor per distinct payment date, computed once on the same
-    # curve as the rest of the run. A payment date lands between two grid steps
-    # (or past the last one) — see _df_at_time.
+    # Exact payoff dates are separate from diffusion/observation grid nodes.
+    # Keep path discount interpolation only for simulated stochastic rates.
+    exact_payment_discount = deterministic_payment_discount
+    if not use_stoch_rate and exact_payment_discount is None:
+        exact_payment_discount = build_payment_discount(
+            r, yield_curve, dr=dr, funding_curve=funding_curve, funding_spread=funding_spread, ds=ds)
     # Le prix coté est le montant échangé à la value date, pas la PV au
     # fixing initial. P(0, value date) est le zéro-coupon d'aujourd'hui, donc
     # déterministe même sous taux stochastiques : on lit la courbe, jamais les
     # trajectoires.
-    pv_rebase = (1.0 / _df_at_time(df_arr, value_date_t, dt, ts, r_eff)
-                 if value_date_t else 1.0)
+    def payment_discount(df, t):
+        if exact_payment_discount is not None:
+            return exact_payment_discount(t)
+        return _df_at_time(df, t, dt, ts, r_eff)
+
+    pv_rebase = 1.0 / payment_discount(df_arr, value_date_t) if value_date_t else 1.0
 
     pay_times = {t for entries in pay_map.values() for t in entries if t is not None}
-    pay_df_base = {t: _df_at_time(df_base, t, dt, ts, r_eff) for t in pay_times}
+    pay_df_base = {t: payment_discount(df_base, t) for t in pay_times}
     # Sans date de paiement explicite, le remboursement est actualise a
     # l'horizon REEL du produit et non au pas de grille le plus proche : sur
     # une grille hebdomadaire, l'arrondi valait jusqu'a 3,5 jours, soit ~3 bps.
     # Invisible sur une maturite ronde (elle tombe pile sur un pas), systematique
     # des qu'un calendrier CONSTAT fixe la fin a une date quelconque.
     mat_t = maturity_payment_t if maturity_payment_t is not None else T
-    mat_pay_df_base = _df_at_time(df_base, mat_t, dt, ts, r_eff)
+    mat_pay_df_base = payment_discount(df_base, mat_t)
 
     payoffs_base, raw_base = evaluate_paths(script, S_base, ts, n, N_pairs, dt, r_eff,
                                           user_params, step_map, mat_events, flux_map,
@@ -587,9 +609,9 @@ def run_mc(script: CompiledScript,
                                               user_params, step_map, mat_events, flux_map_anti,
                                               record=True, df_arr=df_anti,
                                               pay_map=pay_map,
-                                              pay_df={t: _df_at_time(df_anti, t, dt, ts, r_eff)
+                                              pay_df={t: payment_discount(df_anti, t)
                                                       for t in pay_times},
-                                              mat_pay_df=_df_at_time(df_anti, mat_t, dt, ts, r_eff),
+                                              mat_pay_df=payment_discount(df_anti, mat_t),
                                               mat_pay_t=mat_t,
                                               pv_rebase=pv_rebase,
                                               stop_times_out=stop_times_anti,
@@ -609,6 +631,39 @@ def run_mc(script: CompiledScript,
                                               analysis_out=(anti_details := []) if analysis_out is not None else None)
         if analysis_out is not None:
             collect_analysis(S_anti, anti_details)
+
+    acquired_pv = 0.0
+    acquired = [flow for flow in acquired_cashflows if flow['payment_t'] > 1e-9 and flow['amount'] != 0.]
+    if acquired:
+        # A known receivable has a deterministic price now even when future
+        # optional payoffs are valued with stochastic rate trajectories.
+        discount_at_origin = exact_payment_discount or build_payment_discount(
+            r, yield_curve, dr=dr, funding_curve=funding_curve, funding_spread=funding_spread, ds=ds)
+        pvs = [flow['amount'] * discount_at_origin(flow['payment_t']) * pv_rebase for flow in acquired]
+        acquired_pv = sum(pvs)
+        amount = sum(flow['amount'] for flow in acquired)
+        payoffs_base = [pv + acquired_pv for pv in payoffs_base]
+        payoffs_anti = [pv + acquired_pv for pv in payoffs_anti]
+        raw_base = [raw + amount for raw in raw_base]
+        raw_anti = [raw + amount for raw in raw_anti]
+        if per_path_flows:
+            time_key = 'payment_t' if flows_at_payment else 'observation_t'
+            known = [(flow[time_key], flow['amount']) for flow in acquired]
+            for cohort in (flows_base, flows_anti):
+                for path in cohort or ():
+                    path.extend(known)
+        if per_path_flow_labels:
+            for cohort in (labels_base, labels_anti):
+                for labels in cohort or ():
+                    labels.extend(flow['lbl'] for flow in acquired)
+        for i, (flow, pv) in enumerate(zip(acquired, pvs, strict=True)):
+            observation, payment, label = flow['observation_t'], flow['payment_t'], flow['lbl']
+            key = f'{observation:.6f}|{label}|accrued-{i}|{payment}'
+            row = dict(t=observation, t_pay=payment, lbl=label, n=N_pairs,
+                       sum=N_pairs * flow['amount'], pv=N_pairs * pv)
+            flux_map[key] = row
+            if antithetic:
+                flux_map_anti[key] = dict(row)
 
     if _price_evaluator is not None:
         # Only receipt fields are consumed. Keep scalar addition order for
@@ -659,10 +714,12 @@ def run_mc(script: CompiledScript,
         **({"surface_context": {"policy": "ASOF_FORWARD_MONEYNESS_V1",
              "anchor_spot_over_contract_strike": list(local_vol_anchor),
              "variance_policy": "CONTEXT_V0_ASSUMPTION" if use_lsv else None,
-             "initial_variance": [u.get('v0', .04) for u in underlyings] if use_lsv else None},
-             "lsv_calibration": lsv_calibration} if local_vol_anchor is not None else {}),
+             "initial_variance": [u.get('v0', .04) for u in underlyings] if use_lsv else None}}
+           if local_vol_anchor is not None else {}),
+        **({"lsv_calibration": lsv_calibration} if local_vol_anchor is not None or lsv_calibration is not None else {}),
         "time_axis": _axis_metadata(TIME_AXIS_POLICY, T, ts, dt),
         "price": round(float(price), 6),
+        **({"acquired_pv": float(acquired_pv)} if acquired else {}),
         "ic95": [round(float(price - 1.96*se), 6), round(float(price + 1.96*se), 6)],
         "median": round(float(median), 6),
         "var5": round(float(var5), 6),

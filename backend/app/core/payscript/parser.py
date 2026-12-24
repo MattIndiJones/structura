@@ -37,6 +37,7 @@ import hashlib
 from dataclasses import dataclass
 from typing import Callable
 from .bindings import lower_source, effective_parameters, asset_values, average, monitoring_source
+from .batch_evaluation import compile_batch_program, payoff_ast
 
 from ..compute_budget import (
     MAX_EXPANDED_DATES,
@@ -823,7 +824,10 @@ def parse_script(code: str) -> CompiledScript:
             try:
                 ns = {}
                 exec(compile(fn_src, '<payscript>', 'exec'), exec_globals, ns)
-                events.append(CompiledEvent(type='AT_MATURITY', dates=[], fn=ns['_fn']))
+                function = ns['_fn']
+                function.payoff_ast = payoff_ast(body_code)
+                function.batch_program = compile_batch_program(body_code)
+                events.append(CompiledEvent(type='AT_MATURITY', dates=[], fn=function))
             except SyntaxError as e:
                 errors.append(f'AT MATURITY compile: {e}')
             continue
@@ -877,8 +881,11 @@ def parse_script(code: str) -> CompiledScript:
             try:
                 ns = {}
                 exec(compile(fn_src, '<payscript>', 'exec'), exec_globals, ns)
+                function = ns['_fn']
+                function.payoff_ast = payoff_ast(body_code)
+                function.batch_program = compile_batch_program(body_code)
                 events.append(CompiledEvent(
-                    type='AT', dates=dates, fn=ns['_fn'],
+                    type='AT', dates=dates, fn=function,
                     constat_ref=constat_ref, constat_qualifier=constat_qualifier,
                     # `AT 1, 2, 3:` — le calendrier du bloc EST sa liste de dates.
                     ranks=list(range(1, len(dates) + 1)) if dates else None))
@@ -928,6 +935,8 @@ def parse_script(code: str) -> CompiledScript:
         ns = {}
         exec(compile(init_src, '<payscript_init>', 'exec'), exec_globals, ns)
         init_fn = ns['_init']
+        init_fn.payoff_ast = payoff_ast('\n'.join(top_stmts))
+        init_fn.batch_program = compile_batch_program('\n'.join(top_stmts))
 
     # Détecté sur les lignes DÉCOMMENTÉES, exactement comme _compile_body le
     # fait : la recherche portait sur le texte brut, si bien qu'un

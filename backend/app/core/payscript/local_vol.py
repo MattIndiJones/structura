@@ -88,8 +88,8 @@ def _dupire_vol(K: float, T: float, sigma0: float, skew: float, curvature: float
     return sig
 
 
-def _validate_dividend_curve(curve: list, q_first_year: float) -> list[list[float]]:
-    """Validate the annual, declining yield-curve contract used by Structura.
+def _validate_dividend_curve(curve: list, q_at_origin: float | None = None) -> list[list[float]]:
+    """Validate continuously compounded forward yields at bucket end times.
 
     The HTTP schema catches malformed requests, but lifecycle and compute
     workflows also call the engine directly with dictionaries. Validation
@@ -97,7 +97,6 @@ def _validate_dividend_curve(curve: list, q_first_year: float) -> list[list[floa
     snapshot must fail visibly rather than produce a plausible price.
     """
     normalized: list[list[float]] = []
-    previous_q = math.inf
     previous_maturity = 0.0
     for node in curve:
         if not isinstance(node, (list, tuple)) or len(node) != 2:
@@ -112,16 +111,15 @@ def _validate_dividend_curve(curve: list, q_first_year: float) -> list[list[floa
             )
         if rate < 0.0:
             raise ValueError("Un rendement de dividende ne peut pas être négatif.")
-        if rate > previous_q + 1e-12:
-            raise ValueError("La courbe de dividende dégressive doit être non croissante.")
+        if rate > 2.0:
+            raise ValueError("Un rendement de dividende ne peut pas dépasser 200 %.")
         normalized.append([maturity, rate])
         previous_maturity = maturity
-        previous_q = rate
 
-    if normalized and abs(normalized[0][1] - float(q_first_year)) > 1e-12:
+    if normalized and q_at_origin is not None and abs(normalized[0][1] - float(q_at_origin)) > 1e-12:
         raise ValueError(
             "Le premier bucket de la courbe de dividende doit être égal à q "
-            "(hypothèse de première année)."
+            "(rendement de départ)."
         )
     return normalized
 
@@ -138,7 +136,8 @@ def _build_dividend_step_matrix(underlyings, ts: int, dt: float) -> np.ndarray |
     if not any(raw_curves):
         return None
 
-    times = _times(dt, ts)[1:]
+    axis = _times(dt, ts)
+    starts, ends_of_steps = axis[:-1], axis[1:]
     q_steps = np.empty((ts, len(underlyings)), dtype=np.float64)
     for asset_index, (u, raw_curve) in enumerate(zip(underlyings, raw_curves)):
         q_flat = float(u.get("q", 0.02))
@@ -148,17 +147,25 @@ def _build_dividend_step_matrix(underlyings, ts: int, dt: float) -> np.ndarray |
         curve = _validate_dividend_curve(raw_curve, q_flat)
         ends = np.asarray([node[0] for node in curve], dtype=np.float64)
         rates = np.asarray([node[1] for node in curve], dtype=np.float64)
-        bucket_index = np.searchsorted(ends, times, side="left")
-        q_steps[:, asset_index] = rates[np.minimum(bucket_index, len(rates) - 1)]
+        bucket_index = np.searchsorted(ends, ends_of_steps - 1e-12, side="left")
+        step_yields = rates[np.minimum(bucket_index, len(rates) - 1)]
+        # Grid construction normally inserts every breakpoint. Other callers
+        # can supply an independent grid. Integrate across every crossed end.
+        for boundary, before, after in zip(ends[:-1], rates[:-1], rates[1:]):
+            crosses = (starts < boundary - 1e-12) & (ends_of_steps > boundary + 1e-12)
+            step_yields[crosses] += ((before - after) * (boundary - starts[crosses])
+                                      / (ends_of_steps[crosses] - starts[crosses]))
+        q_steps[:, asset_index] = step_yields
     return q_steps
 
 
 _SSVI_LOCAL_VOL_LIMIT = 3.
-_SSVI_PROTECTED_LOG_FORWARD = (math.log(.20), math.log(1.80))
+_SSVI_PROTECTED_FORWARD = (.20, 1.80)
+_SSVI_PROTECTED_LOG_FORWARD = tuple(math.log(moneyness) for moneyness in _SSVI_PROTECTED_FORWARD)
 
 
-def _extend_ssvi_local_vol_wings(row, log_forward):
-    """Bound only contiguous outer runs above the numerical limit."""
+def _extend_ssvi_local_vol_wings(row, log_forward, *, wing_policy="cap", details=None):
+    """Replace only contiguous outer runs above the numerical limit."""
     valid = np.flatnonzero(row <= _SSVI_LOCAL_VOL_LIMIT)
     if not len(valid):
         return None
@@ -170,23 +177,38 @@ def _extend_ssvi_local_vol_wings(row, log_forward):
     if (first and log_forward[first] > lower) or (last < len(row) - 1 and log_forward[last] < upper):
         return None
     wings = {}
-    if first:
-        row[:first] = _SSVI_LOCAL_VOL_LIMIT
-        wings["left"] = math.exp(log_forward[first - 1])
-    if last < len(row) - 1:
-        row[last + 1:] = _SSVI_LOCAL_VOL_LIMIT
-        wings["right"] = math.exp(log_forward[last + 1])
+    for side, trusted, exterior, boundary in (
+        ("left", first, row[:first], first - 1),
+        ("right", last, row[last + 1:], last + 1),
+    ):
+        if not len(exterior):
+            continue
+        applied = _SSVI_LOCAL_VOL_LIMIT if wing_policy == "cap" else float(row[trusted])
+        wings[side] = math.exp(log_forward[boundary])
+        if details is not None:
+            details[side] = dict(substituted_nodes=len(exterior), raw_peak=float(np.max(exterior)),
+                                 applied_vol=applied, trusted_boundary_forward=math.exp(log_forward[trusted]))
+        exterior[:] = applied
     return wings
 
 
 def _build_lv_grid(underlyings, rates: "_RateTerm", ts: int, dt: float, nK: int = 50,
-                   *, allow_ssvi_wings=False, wing_diagnostics=None):
+                   *, allow_ssvi_wings=False, wing_diagnostics=None, wing_policy=None):
     """Precompute local vol grid (ts, nK) for each underlying asset.
 
     Takes the run's rate term rather than a scalar so the Black-Scholes prices
     the Dupire inversion is built on are discounted at the same curve that
     discounts the payoff — the calibration is the third place a rate enters a
-    pricing run, and it used to be the one nobody wired to the curve."""
+    pricing run, and it used to be the one nobody wired to the curve.
+
+    An explicit ``edge`` policy holds the closest trusted SSVI local volatility
+    constant beyond the boundary of each contiguous admissible row. With no
+    explicit policy, callers keep their historical numerical cap or rejection.
+    Edge diagnostics use decimal annual volatilities and a zero-based step index.
+    """
+    if wing_policy not in (None, "cap", "edge"):
+        raise ValueError("Convention d’aile Local Vol SSVI inconnue.")
+    policy = wing_policy or ("cap" if allow_ssvi_wings else None)
     has_surface = any(u.get('vol_surface') for u in underlyings)
     if has_surface:
         nK = max(nK, 300)
@@ -225,11 +247,17 @@ def _build_lv_grid(underlyings, rates: "_RateTerm", ts: int, dt: float, nK: int 
                 row = surface.local_vol(log_forward, t)
                 if not np.all(np.isfinite(row)) or np.any(row <= 0):
                     raise ValueError('Surface Local Vol/LSV : volatilité locale non finie ou non positive.')
-                if allow_ssvi_wings and np.any(row > _SSVI_LOCAL_VOL_LIMIT):
-                    wings = _extend_ssvi_local_vol_wings(row, log_forward)
+                if policy is not None and np.any(row > _SSVI_LOCAL_VOL_LIMIT):
+                    details = {} if policy == "edge" and wing_diagnostics is not None else None
+                    wings = _extend_ssvi_local_vol_wings(row, log_forward, wing_policy=policy, details=details)
                     if wings is not None:
                         for side, boundary in wings.items():
-                            wing_steps.setdefault(side, []).append(dict(t=t, boundary_forward=boundary))
+                            step_info = dict(t=t, boundary_forward=boundary)
+                            if details is not None:
+                                wing = details[side]
+                                step_info.update(wing, step_index=step,
+                                                 trusted_boundary_spot=wing["trusted_boundary_forward"] * math.exp(carry))
+                            wing_steps.setdefault(side, []).append(step_info)
                 grid[step] = row
             if np.any(grid > _SSVI_LOCAL_VOL_LIMIT):
                 step, node = np.unravel_index(np.argmax(grid), grid.shape)
@@ -241,10 +269,13 @@ def _build_lv_grid(underlyings, rates: "_RateTerm", ts: int, dt: float, nK: int 
                 )
             if wing_diagnostics is not None:
                 for side, steps in wing_steps.items():
-                    wing_diagnostics.append(dict(
+                    diagnostics = dict(
                         underlying_index=asset_index,
                         underlying=u.get("name") or u.get("ticker") or f"S{asset_index + 1}",
-                        side=side, limit=_SSVI_LOCAL_VOL_LIMIT, steps=steps))
+                        side=side, limit=_SSVI_LOCAL_VOL_LIMIT, steps=steps)
+                    if policy == "edge":
+                        diagnostics.update(policy=policy, protected_forward_range=list(_SSVI_PROTECTED_FORWARD))
+                    wing_diagnostics.append(diagnostics)
             grids.append(grid)
             continue
         sig0 = u.get("sigma", 0.20)

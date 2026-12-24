@@ -90,7 +90,7 @@ POOL_ANALYSES = {
 POOL_CONCURRENCY = 1
 # A backtest over years of history, a candidate comparison, a solver or a
 # grid can legitimately run longer than a price: their deadline is longer.
-LONG_RUNNING = frozenset({"backtest", "backtest_compare", "solve", "grid", "mtf", "mtf_compare", "scenarios"})
+LONG_RUNNING = frozenset({"backtest", "backtest_compare", "solve", "grid", "mtf", "mtf_compare", "mtf_drilldown", "scenarios"})
 LONG_TIMEOUT_SECONDS = 1800.0
 
 
@@ -529,7 +529,13 @@ class InteractiveRunner:
                 if job.status == "running":
                     job.scenario_progress = progress
 
+        def report_phase(phase: str) -> None:
+            with self._lock:
+                if job.status == "running":
+                    job.phase = phase
+
         scenario_token = scenario_progress_sink.set(report if job.kind == "scenarios" else None)
+        phase_token = progress_sink.set(report_phase if job.kind == "mtf_compare" else None)
         try:
             outcome = self._pool_target(job.kind, job.request)
         except BaseException as error:                             # noqa: BLE001 — must answer
@@ -538,6 +544,7 @@ class InteractiveRunner:
                            traceback=traceback.format_exc())
         finally:
             scenario_progress_sink.reset(scenario_token)
+            progress_sink.reset(phase_token)
             ambient_cancel.reset(token)
         with self._lock:
             # The slot frees only once the pool is really stopped.

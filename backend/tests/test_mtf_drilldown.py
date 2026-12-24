@@ -19,6 +19,7 @@ from backend.app.core.payscript.parser import parse_script
 from backend.app.core.payscript.engine import (
     run_mc, run_mark_to_future, run_mtf_drilldown, _simulate_mtf_outer, SY,
 )
+from backend.app.core.payscript.mtf_drilldown import _mtf_flux_rows, mtf_drilldown_budget
 from backend.tests.engine_patch import patch_engine
 
 
@@ -38,6 +39,128 @@ def _ul(**kw):
 
 C1 = [[1.0]]
 REFERENCE_PATHS = 8_000
+
+
+def test_conditional_summed_cash_zero_keeps_its_payment_discount():
+    flux = {"signed": {"t": .25, "t_pay": .50, "lbl": "Signed", "n": 2, "sum": 0., "pv": 0.}}
+    flat = _mtf_flux_rows(flux, 2, .75, r=.06)[0]
+    curve = _mtf_flux_rows(flux, 2, .75, r=.06, discount=lambda t, p: math.exp(-.09 * p + .04 * t))[0]
+
+    assert flat["e_amount"] == flat["pv"] == curve["pv"] == 0.
+    assert flat["df"] == pytest.approx(math.exp(-.06 * .50), abs=5e-7)
+    assert curve["payment_t"] == 1.25
+    assert curve["df"] == pytest.approx(math.exp(-.09 * 1.25 + .04 * .75), abs=5e-7)
+
+
+@pytest.mark.parametrize('mark, settled_cash', [(.1, 5.), (.25, 13.)])
+def test_dated_drilldown_includes_carried_payments_in_final_scenario_once(mark, settled_cash):
+    script = parse_script('AT MATURITY:\n  PAY 1')
+    r = .03
+    states = {'spot_mult': [.91]}
+    flows = [
+        dict(observation_t=-.25, payment_t=0., amount=.05, lbl='Coupon payé à l’origine'),
+        dict(observation_t=-.20, payment_t=.25, amount=.08, lbl='Coupon acquis'),
+    ]
+    options = dict(initial_flows=flows, state=states, n_outer=4, n_inner=8,
+                   mtm_dates=[.1, .25, .5, .6], maturity_payment_t=.6, aligned_grid=True)
+    fan = run_mark_to_future(script, _ul(), C1, r, .5, 100., **options)
+    detail = run_mtf_drilldown(script, _ul(), C1, r, .5, 100., mark, [0], **options)
+    scenario = detail['scenarios'][0]
+    assert scenario['mtf'] == pytest.approx(fan['results'][detail['k']]['pvs'][0], abs=5.1e-5)
+    assert scenario['sum_pv'] == pytest.approx(scenario['mtf'], abs=1e-5)
+    assert scenario['realized_cash'] == pytest.approx(settled_cash)
+    assert scenario['path']['wof'][0] == scenario['path']['assets'][0][0] == .91
+    market = scenario['market_state']
+    assert market['remaining_maturity_years'] == pytest.approx(.5-mark)
+    assert market['maturity_payment_discount_factor'] == pytest.approx(math.exp(-r*(.6-mark)))
+    assert market['next_interval']['risk_free_forward_rate'] == r
+    asset = market['assets'][0]
+    assert asset['spot_ratio_to_fixing'] == pytest.approx(scenario['spots_t0'][0], abs=5.1e-7)
+    assert asset['spot_ratio_to_valuation'] == pytest.approx(asset['spot_ratio_to_fixing']/.91)
+    assert asset['dividend_forward_rate'] == .019
+    assert asset['volatility'] == .2
+    assert asset['volatility_kind'] == 'constant'
+    final = scenario['final']
+    assert final['total_undiscounted'] == 108.
+    assert final['pv_at_0'] == pytest.approx(8*math.exp(-r*.25) + 100*math.exp(-r*.6), abs=5.1e-7)
+    assert final['flows'] == [dict(t=.25, v=8.), dict(t=.6, v=100.)]
+
+
+def test_expired_drilldown_uses_the_exact_mark_and_keeps_maturity_distinct_from_recall():
+    script = parse_script('AT MATURITY:\n  PAY 1')
+    r = .03
+    flows = [
+        dict(observation_t=-.25, payment_t=-.01, amount=.05, lbl='Coupon versé'),
+        dict(observation_t=-.20, payment_t=.25, amount=.08, lbl='Capital acquis'),
+    ]
+    options = dict(initial_flows=flows, initial_terminated=True, aligned_grid=True,
+                   n_outer=4, n_inner=8, mtm_dates=[.1, .25])
+    fan = run_mark_to_future(script, _ul(), C1, r, -.2, 8., **options)
+    detail = run_mtf_drilldown(script, _ul(), C1, r, -.2, 8., .25 - 2e-7, [0],
+                               initial_recalled=False, initial_stop_t=-.2, **options)
+    scenario = detail['scenarios'][0]
+    assert detail['t'] == .25
+    assert scenario['mtf'] == fan['results'][1]['pvs'][0] == 0.
+    assert scenario['status'] == 'SETTLED'
+    assert scenario['future_flows'] == []
+    assert scenario['realized_cash'] == 13.
+    assert scenario['market_state']['assets'] == []
+    assert scenario['final'] == dict(stop_t=-.2, recalled=False, total_undiscounted=8.,
+                                    pv_at_0=pytest.approx(8*math.exp(-r*.25)),
+                                    flows=[dict(t=.25, v=8.)])
+
+
+def test_drilldown_budget_includes_inner_chunks_only_before_maturity():
+    script = parse_script('AT MATURITY:\n  PAY 1')
+    common = dict(n_outer=200, n_inner=500, scenario_ids=[0, 100], aligned_grid=True)
+    active = mtf_drilldown_budget(script, .5, _ul(), 'constant', [.25, .5, .6], .25, **common)
+    matured = mtf_drilldown_budget(script, .5, _ul(), 'constant', [.25, .5, .6], .6, **common)
+    assert active.steps == matured.steps
+    assert active.work_units > matured.work_units
+    assert matured.paths == 200 and matured.repricings == 1
+    assert mtf_drilldown_budget(script, -.2, _ul(), 'constant', [.6], .6,
+                                initial_terminated=True, **common) is None
+
+
+def test_curved_drilldown_reconciles_origin_claim_and_conditional_flows():
+    script = parse_script('AT MATURITY:\n  PAY 1')
+    r = .03
+    curve = [[.25, .01], [.5, .07], [.9, .02]]
+    flows = [dict(observation_t=-.1, payment_t=.5, amount=.08, lbl='Coupon acquis')]
+    options = dict(initial_flows=flows, n_outer=4, n_inner=8, mtm_dates=[.25, .5, .9],
+                   maturity_payment_t=.9, aligned_grid=True, yield_curve=curve,
+                   allow_deterministic_curves=True)
+    fan = run_mark_to_future(script, _ul(), C1, r, .9, 100., **options)
+    detail = run_mtf_drilldown(script, _ul(), C1, r, .9, 100., .25, [0], **options)
+    scenario = detail['scenarios'][0]
+    expected_pv = 8*math.exp(-.5*.07) + 100*math.exp(-.9*.02)
+    assert scenario['final']['pv_at_0'] == pytest.approx(expected_pv, abs=5.1e-7)
+    assert scenario['mtf'] == pytest.approx(expected_pv/math.exp(-.25*.01), abs=1e-5)
+    assert scenario['mtf'] == pytest.approx(fan['results'][0]['pvs'][0], abs=5.1e-5)
+    assert scenario['sum_pv'] == pytest.approx(scenario['mtf'], abs=1e-5)
+
+
+def test_physical_drilldown_replays_outer_drift_with_the_same_risk_neutral_mark():
+    script = parse_script('AT MATURITY:\n  PAY S[1]')
+    common = dict(n_outer=20, n_inner=400, mtm_dates=[.25, .75], aligned_grid=True)
+    physical = dict(convention='total_return', values=[.50])
+    fan = run_mark_to_future(script, _ul(q=0.), C1, .03, .75, 100.,
+                             physical_projection=physical, **common)
+    detail = run_mtf_drilldown(script, _ul(q=0.), C1, .03, .75, 100., .25, [0],
+                               physical_projection=physical, **common)
+    assert detail['projection_measure'] == 'P/Q'
+    assert detail['physical_projection']['values'] == [.50]
+    scenario = detail['scenarios'][0]
+    assert scenario['mtf'] == pytest.approx(fan['results'][0]['pvs'][0], abs=5.1e-5)
+    assert scenario['sum_pv'] == pytest.approx(scenario['mtf'], abs=1e-5)
+    assert scenario['mtf'] / (100*scenario['spots_t0'][0]) == pytest.approx(1., abs=.03)
+
+    q_fan = run_mark_to_future(script, _ul(q=0.), C1, .03, .75, 100., **common)
+    q_detail = run_mtf_drilldown(script, _ul(q=0.), C1, .03, .75, 100., .25, [0], **common)
+    assert q_detail['projection_measure'] == 'Q/Q'
+    assert scenario['spots_t0'][0] / q_detail['scenarios'][0]['spots_t0'][0] == pytest.approx(
+        math.exp((.50-.03)*.25), abs=1e-6)
+    assert q_detail['scenarios'][0]['mtf'] == pytest.approx(q_fan['results'][0]['pvs'][0], abs=5.1e-5)
 
 AUTOCALL = """
 PARAM CPN = 8%

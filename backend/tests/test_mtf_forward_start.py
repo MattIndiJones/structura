@@ -26,7 +26,7 @@ def test_nested_forward_start_uses_each_paths_fixing_and_keeps_market_coordinate
         return raw[:, None, :], None, None
 
     def inner(model, underlyings, rate, L, dt, n_inner, seed, k, start, end,
-              spot, factors, local_grid, step, step_vols):
+              spot, factors, local_grid, step, step_vols, *, market_terms=None):
         raw = np.repeat(spot[:, start:end], n_inner, axis=1)
         seen_starts.append(raw[0].tolist())
         paths = np.broadcast_to(raw, (len(dt) + 1, *raw.shape)).copy()

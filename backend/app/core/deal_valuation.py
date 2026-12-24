@@ -24,6 +24,7 @@ from ..services.market_data import (
 )
 from .simulation_grid import GridFrequency, snapshot_grid, grid_warning
 from .calibration import calibration_history_start, realized_market
+from .curve_origins import describe_booked_mtm_curves
 from .inlife_valuation import InLifeProduct, ValuationError, build_residual
 from .market_snapshot import snapshot_rate, snapshot_rate_is_default
 from .valuation_context import (
@@ -222,6 +223,7 @@ def mtm_core(
             "n_paths": 0, "elapsed_ms": 0.0,
             "market_used": {
                 "source": "known_settlement",
+                "curve_conventions": describe_booked_mtm_curves(market, today, manual_rate=body.r is not None),
                 "steps_per_year": effective_grid, "booked_steps_per_year": booked_grid,
                 "grid_warning": grid_warning(booked_grid, effective_grid),
                 "diffusion_required": False,
@@ -650,6 +652,9 @@ def mtm_core(
         # a MtM number can never be quoted without knowing what priced it.
         "market_used": {
             "surface_context": result.get("surface_context"),
+            "curve_conventions": describe_booked_mtm_curves(
+                market, today, manual_rate=body.r is not None, dividend_sources=dividend_sources,
+            ),
             "lsv_calibration": result.get("lsv_calibration"),
             "local_vol_wings": result.get("local_vol_wings"),
             "time_axis": result.get("time_axis"),

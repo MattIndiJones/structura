@@ -14,6 +14,7 @@ scenario bumps override only the requested fields.
 from __future__ import annotations
 
 from .simulation_grid import grid_frequency
+from .curve_origins import describe_request_curves
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -93,6 +94,7 @@ class ValuationContext:
     gbm_atm_curve: bool = False
     local_vol_anchor: list[float] | None = None
     steps_per_year: int = field(default_factory=grid_frequency)
+    curve_conventions: dict | None = None
     schema_version: int = SCHEMA_VERSION
 
     def __post_init__(self):
@@ -108,6 +110,8 @@ class ValuationContext:
             payload.pop('local_vol_anchor')
         if not self.gbm_atm_curve:
             payload.pop('gbm_atm_curve')
+        if self.curve_conventions is None:
+            payload.pop('curve_conventions')
         # Fail here, close to construction, rather than much later when a VaR
         # worker or JSON column tries to serialize a live object.
         canonical_json(payload)
@@ -137,6 +141,7 @@ def valuation_context_from_request(req, compiled, *, residual=None, paths=None):
     """One dated input boundary for the price and its derived analyses."""
     from .payscript.parser import analysis_origin, effective_T_max
     origin = residual.valuation if residual is not None else analysis_origin(req)
+    curve_conventions = describe_request_curves(req, origin)
     year_fraction = lambda day: ((day-origin).days/365.25 if residual is not None else
                                 round((day-origin).days/365.25, 6)) if day is not None else None
     curve = lambda values: (residual.sur_axe_residuel(values) if residual is not None else deepcopy(values or []))
@@ -150,14 +155,17 @@ def valuation_context_from_request(req, compiled, *, residual=None, paths=None):
             residual.residuel.norm_spots, pre_strike=residual.residuel.pre_strike)
             if residual is not None else None),
         antithetic=req.antithetic, user_params=deepcopy(residual.user_params if residual is not None else req.user_params),
-        yield_curve=curve(req.yield_curve), funding_curve=curve(req.funding_curve),
+        yield_curve=curve(req.yield_curve),
+        funding_curve=(residual.sur_axe_residuel(req.funding_curve, funding=True)
+                       if residual is not None else deepcopy(req.funding_curve or [])),
         funding_spread=req.funding_spread, sigma_r=req.sigma_r, a_r=req.a_r,
         barrier_monitoring=req.barrier_monitoring, maturity_payment_t=year_fraction(req.payment_date),
         value_date_t=0. if residual is not None else (year_fraction(req.value_date) or 0.),
         strike_set_t=residual.residuel.strike_set_t if residual is not None else None,
         state=deepcopy(residual.mc_kwargs) if residual is not None else {},
         script_text=residual.script_text if residual is not None else req.script,
-        constats=deepcopy(residual.constats if residual is not None else req.constats))
+        constats=deepcopy(residual.constats if residual is not None else req.constats),
+        curve_conventions=curve_conventions)
 
 
 def run_analysis(script, context: ValuationContext, kind: str, **options):
@@ -177,13 +185,14 @@ def run_analysis(script, context: ValuationContext, kind: str, **options):
 
 
 def validate_mtf_context(script, context: ValuationContext, *, payment_aware=False, aligned_grid=False,
-                         value_date_aware=False, forward_start_aware=False):
+                         value_date_aware=False, forward_start_aware=False, allow_deterministic_curves=False):
     """Refuse inputs the nested replay cannot preserve, before any MC work."""
     from .payscript.engine import _mtf_reject_unsupported
 
     _mtf_reject_unsupported(context.model, context.barrier_monitoring,
                             context.yield_curve, context.sigma_r,
-                            context.underlyings, aligned_grid=aligned_grid)
+                            context.underlyings, aligned_grid=aligned_grid,
+                            allow_deterministic_curves=allow_deterministic_curves)
     if context.funding_curve or context.funding_spread:
         raise ValueError(
             "Le funding (spread ou courbe) n'est pas encore supporté en "
@@ -212,7 +221,8 @@ def validate_mtf_context(script, context: ValuationContext, *, payment_aware=Fal
 
 def run_valuation(script, context: ValuationContext | dict, *,
                   per_path_flows=False, flows_at_payment=False, additional_grid_dates=(),
-                  lsv_leverage=None, path_simulator=None, _price_evaluator=None, **overrides):
+                  lsv_leverage=None, path_simulator=None, deterministic_payment_discount=None,
+                  mtf_wing_policy=None, acquired_cashflows=(), _price_evaluator=None, **overrides):
     """Run one valuation; ``overrides`` contains scenario/Greek bumps only."""
     from .payscript.engine import run_mc
 
@@ -295,6 +305,12 @@ def run_valuation(script, context: ValuationContext | dict, *,
         kwargs['gbm_atm_curve'] = True
     if lsv_leverage is not None:
         kwargs['lsv_leverage'] = lsv_leverage
+    if deterministic_payment_discount is not None:
+        kwargs['deterministic_payment_discount'] = deterministic_payment_discount
+    if mtf_wing_policy is not None:
+        kwargs['mtf_wing_policy'] = mtf_wing_policy
+    if acquired_cashflows:
+        kwargs['acquired_cashflows'] = acquired_cashflows
     if path_simulator is not None:
         # PRIIPs bootstrap: the simulator replaces the model's diffusion and
         # has no antithetic leg.
@@ -354,6 +370,8 @@ def pricing_input_payload(request) -> dict:
         payload = deepcopy(dict(request))
     payload.pop("compute_greeks", None)
     payload.pop("selected_greeks", None)
+    if payload.get("curve_origin") is None:
+        payload.pop("curve_origin", None)
     payload["seed"] = 42
     return payload
 
@@ -395,6 +413,7 @@ def market_snapshot_from_pricing_input(payload: dict) -> dict:
 
     return {
         "snapshot_version": SCHEMA_VERSION,
+        **({"curve_origin": deepcopy(payload["curve_origin"])} if payload.get("curve_origin") else {}),
         "r": float(payload.get("r") or 0.0) * 100.0,
         "T": tenor,
         "N": int(payload.get("N") or 20_000),
@@ -495,6 +514,23 @@ def funding_from_market_snapshot(market: dict, elapsed: float = 0.0) -> tuple[li
     return [], 0.0
 
 
+def residual_contract_flows(ctx, *, contractual_payment: bool) -> list[dict]:
+    """Put the replay ledger on the same origin clock as dated pricing."""
+    if ctx is None:
+        return []
+    flows = []
+    for flow in ctx.residuel.realized_flows:
+        observed = float(flow["t"])
+        settlement = float(flow.get("payment_t", observed)) - ctx.T_elapsed
+        if flow.get("payment_date"):
+            settlement = (date.fromisoformat(flow["payment_date"]) - ctx.valuation).days / 365.25
+        if contractual_payment and abs(observed - ctx.produit.tenor) < 1e-6:
+            settlement = ctx.payment_t
+        flows.append(dict(observation_t=observed - ctx.T_elapsed, payment_t=settlement,
+                          amount=float(flow["cf"]), lbl=flow.get("lbl", flow.get("label", "Flux constaté"))))
+    return flows
+
+
 def deterministic_cashflow_pv(
     amount: float,
     time_to_payment: float,
@@ -505,27 +541,16 @@ def deterministic_cashflow_pv(
     funding_spread: float = 0.0,
 ) -> float:
     """Present-value a known receivable on the engine's curve convention."""
-    t = max(0.0, float(time_to_payment))
+    from .payscript.rates import build_payment_discount
 
-    def zero_at(curve: list | None, fallback: float) -> float:
-        points = sorted(
-            (float(point[0]), float(point[1])) for point in (curve or [])
-            if len(point) >= 2 and float(point[0]) >= 0.0)
-        if not points:
-            return fallback
-        if t <= points[0][0]:
-            return points[0][1]
-        if t >= points[-1][0]:
-            return points[-1][1]
-        for (left_t, left_r), (right_t, right_r) in zip(points, points[1:]):
-            if left_t <= t <= right_t:
-                weight = (t - left_t) / (right_t - left_t)
-                return left_r + weight * (right_r - left_r)
-        return points[-1][1]
+    def valid_pillars(curve):
+        return [(float(point[0]), float(point[1])) for point in (curve or [])
+                if len(point) >= 2 and float(point[0]) >= 0.0]
 
-    risk_free = zero_at(yield_curve, float(r))
-    credit = zero_at(funding_curve, float(funding_spread))
-    return float(amount) * math.exp(-(risk_free + credit) * t)
+    discount = build_payment_discount(
+        float(r), valid_pillars(yield_curve), funding_curve=valid_pillars(funding_curve),
+        funding_spread=float(funding_spread))
+    return float(amount) * discount(max(0.0, float(time_to_payment)))
 
 
 def unsettled_cashflows_pv(context: dict, *, dr=0., ds=0.):

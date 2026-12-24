@@ -24,6 +24,7 @@ from ..db.models import User
 from ..services.common_market import resolve_pricing_spots
 from .auth import get_current_pricer
 from .inlife import ImpliedFundingRequest, InLifePricingRequest, prepare_booked_history
+from .pricing import prepare_mtf_comparison_history
 from .contracts import ContractRoute, returns
 from .responses import PricingJob
 
@@ -85,12 +86,12 @@ def submit_backtest_compare(req: BacktestCompareRequest, current: Pricer):
 
 @router.post("/mtf", status_code=202, responses=returns(PricingJob, status_code=202))
 def submit_mtf(req: MtfRequest, current: Pricer):
-    return _submit("mtf", req, current)
+    return _submit("mtf", prepare_booked_history(req, current), current)
 
 
 @router.post("/mtf-drilldown", status_code=202, responses=returns(PricingJob, status_code=202))
 def submit_mtf_drilldown(req: MtfDrilldownRequest, current: Pricer):
-    return _submit("mtf_drilldown", req, current)
+    return _submit("mtf_drilldown", prepare_booked_history(req, current), current)
 
 
 @router.post("/solve", status_code=202, responses=returns(PricingJob, status_code=202))
@@ -110,7 +111,7 @@ def submit_scenarios(req: ScenarioRequest, current: Pricer, continue_in_backgrou
 
 @router.post("/mtf-compare", status_code=202, responses=returns(PricingJob, status_code=202))
 def submit_mtf_compare(req: MtfComparisonRequest, current: Pricer):
-    return _submit("mtf_compare", req, current)
+    return _submit("mtf_compare", prepare_mtf_comparison_history(req, current), current)
 
 
 _GONE = "Calcul introuvable ou expiré."

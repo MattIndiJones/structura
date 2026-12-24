@@ -25,6 +25,22 @@ def _simulation_axis(horizon: float, script=None, extra_dates=(), *, steps_per_y
     return contract_axis(horizon, script, extra_dates, frequency=grid_frequency(steps_per_year))
 
 
+def equity_simulation_axis(horizon, script, *, underlyings=(), strike_set_t=None, additional_dates=(),
+                           steps_per_year=None):
+    """Keep fixing and dividend dates on the same axis in every Equity calculation."""
+    dividend_breaks = (node[0] for u in underlyings for node in (u.get("dividend_curve") or []))
+    return _simulation_axis(horizon, script, [strike_set_t, *additional_dates, *dividend_breaks],
+                            steps_per_year=steps_per_year)
+
+
+def aligned_pricing_knots(underlyings, rate_curve):
+    """Pillars where a deterministic market input changes on the unified axis."""
+    dates = {float(node[0]) for node in (rate_curve or [])}
+    for underlying in underlyings:
+        dates.update(float(node[0]) for node in ((underlying.get("vol_surface") or {}).get("atm_nodes") or []))
+    return tuple(sorted(dates))
+
+
 def _event_schedule(events, steps, dt, *, horizon=None, maturity_payment_t=None, date_tolerance=1e-6):
     """Order occurrences by contract time, then source order for simultaneity.
 
