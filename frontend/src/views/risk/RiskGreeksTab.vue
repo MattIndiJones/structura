@@ -1,6 +1,6 @@
 <template>
   <div class="text-[10px] text-slate-500 -mt-1">
-    Périmètre {{ pf.scopeLabel }}. Somme des Greeks calculés à la date d’analyse (nominal × sensibilité % × taux de change vers EUR), regroupés par sous-jacent. Créer un portefeuille ne lance aucun calcul.
+    Périmètre {{ pf.scopeLabel }}. Le calcul utilise les affectations actuelles des deals et le marché de la date d’analyse. Pour retrouver les positions et les risques figés d’un fonds, ouvrez son arrêté publié.
     <HelpTip text="La lecture de cet onglet ne lance aucun Monte Carlo. Recalculer produit et conserve un calcul daté pour chaque deal actif à la date choisie." />
   </div>
 

@@ -134,7 +134,7 @@ def test_secondary_profiles_cannot_compute_through_alternate_endpoints(access_ca
     assert login("front").post(path, json={}).status_code == 422
 
 
-def _rfq_with_evidence(session, user):
+def _rfq_with_evidence(session, user, *, otc=False):
     from backend.app.core.calendars import adjust
     maturity = adjust(date.today() + timedelta(days=1096), "EUR")
     params = _rfq_params(r=0.02, N=2000, T=round((maturity-date.today()).days / 365.25, 6),
@@ -143,7 +143,9 @@ def _rfq_with_evidence(session, user):
                           "roll_date": maturity.isoformat(), "frequency": "1Y", "stub": "short_last"}},
         underlyings=[{"name": "UL1", "ticker": "TK1", "ccy": "EUR", "sigma": 0.2, "q": 0.0, "spot0": 100.0}])
     created = rfq.create_rfq(rfq.RfqCreate(pilot_desk_id=11, kind="to_trade", name="C01 handoff",
-        transaction_format="EMTN", instrument_family="Note",
+        transaction_format="OTC" if otc else "EMTN", instrument_family="Option" if otc else "Note",
+        documentation_reference="Confirmation de recette" if otc else None,
+        template_type="Vanilla" if otc else "",
         script_snapshot="CONSTAT() OBS\nAT OBS:\n  PAY 0\nAT MATURITY:\n  PAY 1", params=params), user, session)
     composed = rfq.compose_rfq_pricing_input(created["id"], rfq.RfqPricingInput(expected_terms_version=1), user, session)
     calculated = inlife.price_in_life(inlife.InLifePricingRequest(**composed["pricing_input"]), user)
@@ -194,6 +196,53 @@ def test_front_colleague_operations_controller_handoff_and_revocation(access_cas
     grant.active = False; session.add(grant); session.commit()
     assert login("colleague").get(f"/api/products/{product_id}").status_code == 404
     assert login("colleague").get(f"/api/deals/{deal_id}").status_code == 404
+
+
+def test_rfq_otc_review_qualifies_and_rechecks_agreement_before_portfolio(access_case):
+    from backend.app.db.ccr_models import CCRMasterAgreement, CCRNettingSet
+    from backend.app.runtime import business_today
+
+    session, users, login, _ = access_case
+    front = users["front"]
+    created = _rfq_with_evidence(session, front, otc=True)
+    template = session.get(RfqRequest, created["id"]).template_type
+    scope = dict(entity_id=front.entity_id, updated_by=front.id, counterparty_id=1)
+    today = business_today()
+    common = dict(status="ACTIVE", effective_date=(today - timedelta(days=30)).isoformat())
+    valid = CCRMasterAgreement(**scope, payload_json=json.dumps(dict(common, agreement_id="Cadre en vigueur")))
+    expired = CCRMasterAgreement(**scope, payload_json=json.dumps(
+        dict(common, agreement_id="Cadre expiré", expiry_date=(today - timedelta(days=1)).isoformat())))
+    other_org = CCRMasterAgreement(**dict(scope, entity_id=2), payload_json=valid.payload_json)
+    session.add_all([valid, expired, other_org])
+    session.flush()
+    base = dict(active=True, product_scope=[template], currency="EUR")
+    eligible = CCRNettingSet(**scope, payload_json=json.dumps(
+        dict(base, netting_set_id="EUR actif", master_agreement_id=valid.id)))
+    rejected = CCRNettingSet(**scope, payload_json=json.dumps(
+        dict(base, netting_set_id="EUR expiré", master_agreement_id=expired.id)))
+    private = CCRNettingSet(**dict(scope, entity_id=2), payload_json=json.dumps(
+        dict(base, netting_set_id="Autre organisation", master_agreement_id=other_org.id)))
+    session.add_all([eligible, rejected, private])
+    session.commit()
+    path = f"/api/rfq/{created['id']}"
+    reviewed = login("ops").get(path + "/booking-review")
+    assert reviewed.status_code == 200, reviewed.text
+    sets = reviewed.json()["netting_sets"]
+    assert [(row["id"], row["agreement"]) for row in sets] == [
+        (eligible.id, "Cadre en vigueur"), (rejected.id, "Cadre expiré")]
+    assert sets[0]["reason"] is None
+    assert "non effectif" in sets[1]["reason"]
+    command = {"review_token": reviewed.json()["review_token"]}
+    refused = login("ops").post(path + "/book", json={**command, "ccr_netting_set_id": rejected.id})
+    assert refused.status_code == 422, refused.text
+    assert not session.exec(select(Deal)).all()
+    booked = login("ops").post(path + "/book", json={**command, "ccr_netting_set_id": eligible.id})
+    assert booked.status_code == 201, booked.text
+    deal_id = booked.json()["id"]
+    portfolio = login("front").post("/api/portfolios", json={"name": "Poche OTC"}).json()
+    assigned = login("ops").put(f"/api/deals/{deal_id}/portfolios", json={"portfolio_ids": [portfolio["id"]]})
+    assert assigned.status_code == 200, assigned.text
+    assert session.get(Deal, deal_id).ccr_netting_set_id == eligible.id
 
 
 def test_manual_refresh_only_processes_the_shared_visible_book(access_case, monkeypatch):

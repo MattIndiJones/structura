@@ -204,19 +204,33 @@
             </div>
 
             <!-- ── 5. Lancer ──────────────────────────────────────── -->
-            <div class="flex justify-end">
+            <div class="flex flex-wrap items-end justify-end gap-2">
+              <label class="text-xs">
+                <span class="label">Trajectoires du scan</span>
+                <select v-model.number="scanPathsRequested" class="select">
+                  <option :value="6000">6 000 · exploration</option>
+                  <option :value="8000">8 000 · proposition</option>
+                </select>
+              </label>
               <button class="btn-primary text-xs px-5" :disabled="scanLoading || !selectedTickers.length" @click="launchScan">
                 <span v-if="scanLoading" class="w-3 h-3 border border-white border-t-transparent rounded-full animate-spin inline-block mr-1"></span>
                 ▶ Lancer les prix
               </button>
             </div>
-            <div v-if="scanError" class="text-xs text-red-400">⚠ {{ scanError }}</div>
+            <div v-if="scanError" role="alert" class="text-xs text-red-400">⚠ {{ scanError }}</div>
 
             <!-- ── Résultats ───────────────────────────────────────── -->
-            <div v-if="scanResult" class="card overflow-x-auto">
+            <p v-if="scanChanged" role="status" class="text-xs text-amber-500">
+              Les hypothèses ont changé. Relancez le scan.
+            </p>
+            <div v-else-if="scanResult" class="card overflow-x-auto">
               <div class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">
                 Classement — {{ scanResult.results.length }} candidat(s) retenu(s)
               </div>
+              <p role="status" class="mb-2 text-xs text-slate-500">
+                {{ signedScanPaths == null ? 'Preuve de scan indisponible' : `${formatInt(signedScanPaths)} trajectoires` }}
+                <span v-if="!proposalEligible"> · Relancez un scan à 8 000 trajectoires pour générer une proposition.</span>
+              </p>
               <table v-if="scanResult.results.length" class="text-xs w-full border-collapse">
                 <thead>
                   <tr class="border-b border-slate-700">
@@ -260,23 +274,23 @@
                       <td class="py-1.5 pr-3 text-right font-mono text-slate-400">{{ r.full_coupon_pct.toFixed(1) }}%</td>
                       <td class="py-1.5 text-right whitespace-nowrap">
                         <button class="text-[10px] px-2 py-1 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded"
-                          @click="toggleProposal(r)">
+                          :disabled="!proposalEligible" :aria-expanded="proposalFor === r.ticker" @click="toggleProposal(r)">
                           {{ proposalFor === r.ticker ? '▲' : '📄' }} Proposition
                         </button>
                       </td>
                     </tr>
                     <tr v-if="proposalFor === r.ticker">
                       <td :colspan="resultColCount" class="py-3 px-2 bg-slate-900/50 border-b border-slate-800">
-                        <div v-if="proposalLoading" class="text-xs text-slate-500">Génération de la proposition…</div>
-                        <div v-else-if="proposalError" class="text-xs text-red-400">⚠ {{ proposalError }}</div>
+                        <div v-if="proposalLoading" role="status" class="text-xs text-slate-500">Génération de la proposition…</div>
+                        <div v-else-if="proposalError" role="alert" class="text-xs text-red-400">⚠ {{ proposalError }}</div>
                         <div v-else-if="proposalData" class="flex flex-col gap-3">
                           <div class="flex flex-wrap items-center justify-between gap-2">
                             <div class="text-xs text-slate-400">
-                              {{ proposalData.param_desc }} <span class="font-mono text-slate-200">{{ displayParam(proposalData.candidate.solved_param) }}</span>
+                              {{ proposalData.param_desc }} <span class="font-mono text-slate-200">{{ displayParam(proposalData.candidate.solved_param, proposalData.param_is_pct) }}</span>
                               · value date <span class="font-mono text-slate-200">{{ proposalData.value_date }}</span>
                               · échéance <span class="font-mono text-slate-200">{{ proposalData.maturity_date }}</span>
                             </div>
-                            <button v-if="!proposalArchiveId" class="btn-secondary text-[10px] px-2 py-1" :disabled="pdfLoading" @click="freezeProposal">
+                            <button v-if="!proposalArchiveId" class="btn-secondary text-[10px] px-2 py-1" :disabled="pdfLoading || !proposalEligible || !proposalData.preview" @click="freezeProposal">
                               Figer la proposition
                             </button>
                             <span v-else class="text-xs text-green-400">Proposition figée</span>
@@ -306,7 +320,7 @@
                               <label class="label mb-0.5">Montant investi (%)</label>
                               <input v-model.number="btForm.invest_pct" type="number" step="10" class="input text-xs py-1 w-24" />
                             </div>
-                            <button class="btn-secondary text-[10px] px-2 py-1" :disabled="proposalLoading" @click="fetchProposal(r)">
+                            <button class="btn-secondary text-[10px] px-2 py-1" :disabled="proposalLoading || !proposalEligible" @click="fetchProposal(r)">
                               🔄 Relancer le backtest
                             </button>
                           </div>
@@ -422,21 +436,22 @@ const form = reactive({
 })
 
 async function onSelectDeal() {
-  proposalRequestVersion++
-  proposalData.value = null
-  proposalArchiveId.value = null
+  const selection = ++dealSelectionVersion
+  scanRequestVersion++
+  resetProposal()
   proposalArchives.value = []
-  proposalFor.value = null
   deal.value = null
   form.param_name = ''
   advancedMode.value = false
   Object.keys(overrides).forEach(k => delete overrides[k])
   scanResult.value = null
+  scanLoading.value = false
+  scanConflict.value = false
   scanError.value = ''
   if (!selectedDealId.value) return
   const dealId = selectedDealId.value
   const selected = await dealsStore.selectDeal(dealId)
-  if (selectedDealId.value !== dealId) return
+  if (selection !== dealSelectionVersion || !selected) return
   deal.value = selected
   loadProposalArchives(dealId)
   form.T_years = deal.value.T
@@ -468,10 +483,8 @@ function prefillBounds() {
   form.hi_display = +(d > 0 ? d * 1.5 : d + 1).toFixed(4)
 }
 
-function displayParam(storedVal) {
-  const t = activeParam.value
-  if (!t) return storedVal
-  return toDisplay(t, storedVal).toFixed(4) + (t.is_pct ? '%' : '')
+function displayParam(storedVal, isPercent = activeParam.value?.is_pct) {
+  return (storedVal * (isPercent ? 100 : 1)).toFixed(4) + (isPercent ? '%' : '')
 }
 
 const metricDefs = [
@@ -518,6 +531,11 @@ function deselectGroupTickers(group) {
 const scanLoading = ref(false)
 const scanError = ref('')
 const scanResult = ref(null)
+const scanPathsRequested = ref(8000)
+const scanKey = ref('')
+const scanConflict = ref(false)
+let dealSelectionVersion = 0
+let scanRequestVersion = 0
 
 function buildParamOverrides() {
   if (!advancedMode.value) return {}
@@ -527,41 +545,61 @@ function buildParamOverrides() {
   ]))
 }
 
+const scanRequest = computed(() => {
+  const t = activeParam.value
+  if (!t) return null
+  return {
+    candidates: selectedTickers.value.map(tk => ({ ticker: tk })),
+    param_name: form.param_name,
+    target_price: form.target_price_pct / 100,
+    lo: toStored(t, form.lo_display),
+    hi: toStored(t, form.hi_display),
+    T: form.T_years,
+    N: scanPathsRequested.value,
+    vol_period: '1y',
+    filters: visibleMetricDefs.value
+      .filter(m => filters[m.key].active)
+      .map(m => ({ metric: m.key, threshold: filters[m.key].threshold, direction: filters[m.key].direction })),
+    param_overrides: buildParamOverrides(),
+    model: form.model || null,
+  }
+})
+const scanChanged = computed(() => scanResult.value && scanKey.value !== JSON.stringify(scanRequest.value))
+const signedScanPaths = computed(() => scanResult.value?.study_preview?.claims?.request?.N)
+const proposalEligible = computed(() => !scanChanged.value && !scanConflict.value
+  && typeof signedScanPaths.value === 'number' && signedScanPaths.value >= 8000)
+
+function requestError(data, fallback) {
+  const detail = data?.detail
+  const message = Array.isArray(detail) ? detail.map(issue => issue?.msg).filter(Boolean).join(' · ') : detail
+  return typeof message === 'string' && message ? message : fallback
+}
+
 async function launchScan() {
-  proposalRequestVersion++
-  proposalData.value = null
-  proposalArchiveId.value = null
+  if (!deal.value || !scanRequest.value || scanLoading.value || !selectedTickers.value.length) return
+  const dealId = deal.value.id
+  const version = ++scanRequestVersion
+  const payload = JSON.stringify(scanRequest.value)
+  resetProposal()
   scanLoading.value = true
   scanError.value = ''
+  scanConflict.value = false
   scanResult.value = null
-  proposalFor.value = null
+  scanKey.value = payload
   try {
-    const t = activeParam.value
-    const payload = {
-      candidates: selectedTickers.value.map(tk => ({ ticker: tk })),
-      param_name: form.param_name,
-      target_price: form.target_price_pct / 100,
-      lo: toStored(t, form.lo_display),
-      hi: toStored(t, form.hi_display),
-      T: form.T_years,
-      filters: visibleMetricDefs.value
-        .filter(m => filters[m.key].active)
-        .map(m => ({ metric: m.key, threshold: filters[m.key].threshold, direction: filters[m.key].direction })),
-      param_overrides: buildParamOverrides(),
-      model: form.model || null,
-    }
-    const res = await apiFetch(`/api/deals/${deal.value.id}/reinvest/scan`, {
+    const res = await apiFetch(`/api/deals/${dealId}/reinvest/scan`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: payload,
     })
     const data = await res.json()
-    if (!res.ok) throw new Error(data.detail || 'Erreur scan')
+    if (version !== scanRequestVersion) return
+    if (!res.ok) throw new Error(requestError(data, 'Erreur scan'))
     scanResult.value = data
   } catch (e) {
-    scanError.value = e.message
+    if (version === scanRequestVersion) scanError.value = e.message
   } finally {
-    scanLoading.value = false
+    if (version === scanRequestVersion) scanLoading.value = false
   }
 }
 
@@ -575,22 +613,16 @@ const resultColCount = computed(() =>
 // proposalFor). Réinitialisés à l'ouverture d'une nouvelle proposition.
 const btForm = reactive({ start: '2015-01-01', freq: 21, invest_pct: 100 })
 
-function buildProposalPayload(row) {
-  const t = activeParam.value
+function buildProposalPayload(study, row) {
+  const { param_name, target_price, lo, hi, T, N, model, vol_period, param_overrides } = study.claims.request
   return {
     ticker: row.ticker,
     name: row.name,
-    param_name: form.param_name,
-    target_price: form.target_price_pct / 100,
-    lo: toStored(t, form.lo_display),
-    hi: toStored(t, form.hi_display),
-    T: form.T_years,
-    param_overrides: buildParamOverrides(),
-    model: form.model || null,
+    param_name, target_price, lo, hi, T, N, model, vol_period, param_overrides,
     backtest_start: btForm.start,
     backtest_freq: btForm.freq,
     backtest_invest_pct: btForm.invest_pct,
-    study_preview: scanResult.value?.study_preview || null,
+    study_preview: study,
     parent_archive_id: proposalArchiveId.value,
   }
 }
@@ -603,19 +635,30 @@ const proposalArchiveId = ref(null)
 const proposalArchives = ref([])
 let proposalRequestVersion = 0
 
+function resetProposal() {
+  proposalRequestVersion++
+  proposalFor.value = null
+  proposalData.value = null
+  proposalArchiveId.value = null
+  proposalLoading.value = false
+  proposalError.value = ''
+}
+
 async function loadProposalArchives(dealId) {
+  const selection = dealSelectionVersion
   try {
     const res = await apiFetch(`/api/deals/${dealId}/archives`)
     const data = await res.json()
     if (!res.ok) throw new Error(data.detail || 'Erreur de chargement des archives')
-    if (deal.value?.id === dealId) proposalArchives.value = data.filter(row => row.kind === 'REINVEST')
+    if (selection === dealSelectionVersion) proposalArchives.value = data.filter(row => row.kind === 'REINVEST')
   } catch (e) {
-    if (deal.value?.id === dealId) proposalError.value = e.message
+    if (selection === dealSelectionVersion) proposalError.value = e.message
   }
 }
 
 function openArchivedProposal(archive) {
   proposalRequestVersion++
+  proposalLoading.value = false
   proposalData.value = archive.data.proposal
   proposalArchiveId.value = archive.archive_id
   proposalFor.value = archive.data.proposal.candidate.ticker
@@ -627,20 +670,25 @@ let proposalChart = null
 let proposalWindowsChart = null
 
 async function fetchProposal(row) {
+  const study = scanResult.value?.study_preview
+  if (!deal.value || !study || !proposalEligible.value) return
   const version = ++proposalRequestVersion
   const dealId = deal.value.id
   proposalLoading.value = true
   proposalError.value = ''
   proposalData.value = null
   try {
-    const res = await apiFetch(`/api/deals/${deal.value.id}/reinvest/proposal`, {
+    const res = await apiFetch(`/api/deals/${dealId}/reinvest/proposal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildProposalPayload(row)),
+      body: JSON.stringify(buildProposalPayload(study, row)),
     })
     const data = await res.json()
     if (version !== proposalRequestVersion || deal.value?.id !== dealId) return
-    if (!res.ok) throw new Error(data.detail || 'Erreur proposition')
+    if (!res.ok) {
+      if (res.status === 409) scanConflict.value = true
+      throw new Error(requestError(data, 'Erreur proposition'))
+    }
     proposalData.value = data
     proposalArchiveId.value = null
   } catch (e) {
@@ -651,7 +699,11 @@ async function fetchProposal(row) {
 }
 
 function toggleProposal(row) {
-  if (proposalFor.value === row.ticker) { proposalFor.value = null; return }
+  if (proposalFor.value === row.ticker) {
+    resetProposal()
+    return
+  }
+  if (!proposalEligible.value) return
   proposalFor.value = row.ticker
   Object.assign(btForm, { start: '2015-01-01', freq: 21, invest_pct: 100 })
   fetchProposal(row)
@@ -743,7 +795,7 @@ watch(proposalData, async () => {
 
 const pdfLoading = ref(false)
 async function freezeProposal() {
-  if (!proposalData.value?.preview) return
+  if (!proposalData.value?.preview || !proposalEligible.value || proposalArchiveId.value || pdfLoading.value) return
   const preview = proposalData.value.preview
   const dealId = deal.value.id
   pdfLoading.value = true

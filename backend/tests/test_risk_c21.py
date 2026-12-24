@@ -119,7 +119,6 @@ def test_var_launch_refuses_incomplete_factors_before_enqueue(monkeypatch):
     monkeypatch.setattr(var, "build_deal_scenario_base", lambda d,*a: dict(deal_id=d.id, reference=d.reference,
         nominal=d.nominal, mtm_before=1, tickers=[f"TK{d.id}"],
         base={"corr":[[1]], "T_remaining":1, "engine_uls":[{"sigma":.2}], "n_paths":1000}))
-    monkeypatch.setattr(var, "fx_rate_to", lambda *a: 1)
     monkeypatch.setattr(var, "load_hist_prices", lambda *a,**kw: {"dates": [str(i) for i in range(70)],
         "prices": {"TK1": [100+np.sin(i) for i in range(70)]}})
     monkeypatch.setattr(var, "enqueue_batch", lambda *a,**kw: pytest.fail("No incomplete batch"))
@@ -261,7 +260,6 @@ def test_var_http_production_uat_and_c01_visibility_are_preserved(scope_client, 
     monkeypatch.setattr(var, 'build_deal_scenario_base', lambda d,*a: {
         'deal_id':d.id, 'reference':d.reference, 'nominal':d.nominal, 'mtm_before':1,
         'tickers':[], 'base':{'settlement_claim':True}})
-    monkeypatch.setattr(var, 'fx_rate_to', lambda *a:1.)
     prod = client.post('/api/portfolios/var-global', json={'method':'historical'})
     assert prod.status_code == 202, prod.text
     assert [d['deal_id'] for d in recorded[-1]['requested_deals']] == [deals[0].id]

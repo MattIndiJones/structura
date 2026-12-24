@@ -8,8 +8,8 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 from sqlmodel import Session, select
 
-from ..api import credit_pricer, rates_pricer
 from ..core.ccr.service import enforce_otc_documentation, records
+from ..core.instance_signing import receipt_signing_secret
 from ..core.product.credit_pilot import benchmark_terms, case_cutoff
 from ..core.product.models import CDSTerms, CLNTerms, FRNTerms, IRSTerms, Product, TradeIntent
 from ..core.product.rates_pilot import pilot_cases, pilot_terms
@@ -19,6 +19,8 @@ from .exotic_product_booking import ExoticBookingRequest
 from .native_calculation_archive import (
     CREDIT_CALCULATION_KIND, RATES_CALCULATION_KIND, stage_native_calculation,
 )
+from .native_credit_calculation import CreditPriceRequest, price_native_credit
+from .native_rates_calculation import RatesPriceRequest, price_native_rates
 from .native_template_booking import (
     native_booking_capability, stage_template_booking, template_booking_preview,
 )
@@ -139,12 +141,18 @@ def _price(spec: NativeUatSpec, target: User, session: Session, product: Product
         fields = {"product_id": product.product_id, "expected_revision": product.revision,
                   "expected_terms_version": product.terms_version}
     if isinstance(spec.terms, (FRNTerms, IRSTerms)):
-        price = rates_pricer.calculate_rates(
-            rates_pricer.RatesPriceRequest(case=_RATES_CASE, **fields), target, session)
-        return price, RATES_CALCULATION_KIND
-    price = credit_pricer.calculate_credit(
-        credit_pricer.CreditPriceRequest(case=_CREDIT_CASE, **fields), target, session)
-    return price, CREDIT_CALCULATION_KIND
+        request = RatesPriceRequest(case=_RATES_CASE, **fields)
+        price, kind = price_native_rates, RATES_CALCULATION_KIND
+        errors, error_code = (ValueError,), "RATES_INPUT_INVALID"
+    else:
+        request = CreditPriceRequest(case=_CREDIT_CASE, **fields)
+        price, kind = price_native_credit, CREDIT_CALCULATION_KIND
+        errors, error_code = (ValueError, ArithmeticError), "CREDIT_INPUT_INVALID"
+    try:
+        return price(request, target, session, secret_for_receipt=receipt_signing_secret), kind
+    except errors as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 422),
+                            detail={"code": getattr(exc, "code", error_code), "message": str(exc)}) from exc
 
 
 def _draft(spec: NativeUatSpec, name: str) -> Product:
@@ -167,7 +175,7 @@ def stage_native_uat_deal(spec: NativeUatSpec, target: User, batch: UatGeneratio
     price, kind = _price(spec, target, session, product)
     product, calculation_id = stage_native_calculation(
         session, product, target, price.receipt, kind=kind, reason="Conservation du prix natif UAT.")
-    secret = rates_pricer.receipt_signing_secret()
+    secret = receipt_signing_secret()
     preview = template_booking_preview(session, target, product, calculation_id, secret=secret)
     if not preview.supported:
         raise HTTPException(422, " ".join(preview.diagnostics))

@@ -343,6 +343,8 @@
                   <td class="py-2 pr-3 tabular-nums whitespace-nowrap">
                     {{ formaterDate(t.trade_date) }}
                     <span v-if="t.imported" class="badge badge-muted ml-1">imp.</span>
+                    <div v-if="t.matched_import" class="text-xs">Import rapproché · {{ t.matched_import.reference }} (#{{ t.matched_import.id }})</div>
+                    <div v-if="t.reconciliation_issue" class="text-xs">À rapprocher · {{ t.reconciliation_issue }}</div>
                   </td>
                   <td class="py-2 pr-3">{{ t.mandate_name || 'Non rattaché' }}</td>
                   <td class="py-2 pr-3">

@@ -38,6 +38,10 @@
                   </li>
                 </ul>
                 <span v-else>{{ row.shocks ? 'Aucun choc spot ou vol' : 'Chocs indisponibles' }}</span>
+                <div v-for="(pct, currency) in row.fx_pct" :key="currency">
+                  {{ currency }}/EUR <SensitiveValue>{{ formatNumber(pct) }} %</SensitiveValue>
+                  · P&amp;L change <SensitiveValue>{{ formatNumber(row.fx_delta_eur) }} EUR</SensitiveValue>
+                </div>
               </td>
             </tr>
           </tbody>

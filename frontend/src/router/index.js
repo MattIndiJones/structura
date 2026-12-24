@@ -104,6 +104,16 @@ const routes = [
     meta: { title: 'Historique des MtM' },
   },
   {
+    path: '/fonds/:fundId(\\d+)?',
+    component: () => import('../views/InterfaceReactView.vue'),
+    meta: { title: 'Fonds', public: true },
+  },
+  {
+    path: '/pricing/equity/spot',
+    component: () => import('../views/InterfaceReactView.vue'),
+    meta: { title: 'Actions au comptant', public: true },
+  },
+  {
     path: '/risk',
     component: () => import('../views/RiskManagementView.vue'),
     meta: { title: 'Risk Management' },

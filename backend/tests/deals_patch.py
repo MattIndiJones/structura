@@ -8,6 +8,7 @@ silently reach the real dependency (a Yahoo download, an audit write...).
 `patch_deals` restores the former semantics.
 """
 from backend.app.api import deals
+from backend.app.services import deal_contract
 
 
 def _calibration_from(load_prices):
@@ -25,7 +26,7 @@ def _calibration_from(load_prices):
 
 def _set(monkeypatch, name, value):
     monkeypatch.setattr(deals, name, value, raising=False)
-    for module in deals.SUBMODULES:
+    for module in (*deals.SUBMODULES, deal_contract):
         if name in vars(module):
             monkeypatch.setattr(module, name, value)
 
@@ -33,7 +34,7 @@ def _set(monkeypatch, name, value):
 def patch_deals(monkeypatch, name, value):
     """Replace `name` on the package and in every submodule that binds it."""
     monkeypatch.setattr(deals, name, value)
-    for module in deals.SUBMODULES:
+    for module in (*deals.SUBMODULES, deal_contract):
         if name in vars(module):
             monkeypatch.setattr(module, name, value)
     if name == "load_hist_prices":

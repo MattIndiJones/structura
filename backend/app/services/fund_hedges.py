@@ -2,17 +2,69 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
 from math import floor, fsum, isclose
 
 from sqlmodel import Session, select
 
 from ..db.fund_models import FundPublication, FundRun
 from ..db.models import ValuationRun
-from .fund_marks import json_dict, mark_context, number
+from .fund_marks import dated, json_dict, mark_context, number
 
 
 DELTA_UNIT = "+1 % spot"
 MAX_HEDGE_UNITS = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class _CashProjection:
+    balance: Decimal | None
+    minimum: Decimal | None = None
+    minimum_date: date | None = None
+
+    def evidence(self, currency, settlement_date):
+        return {
+            "currency": currency, "settlement_date": settlement_date.isoformat(),
+            "minimum_balance": float(self.minimum) if self.minimum is not None else None,
+            "minimum_date": self.minimum_date.isoformat() if self.minimum_date is not None else None,
+        }
+
+
+def _cash_projection(row, as_of):
+    """Rebuild the spendable cash ladder from the archived local obligations."""
+    if row is None:
+        return _CashProjection(Decimal(0), Decimal(0), as_of)
+    if (raw_balance := number(row.get("balance"))) is None:
+        return _CashProjection(None)
+    balance = Decimal(str(raw_balance))
+    obligations = row.get("obligations")
+    if not isinstance(obligations, list):
+        return _CashProjection(balance)
+
+    debits, credits = defaultdict(Decimal), defaultdict(Decimal)
+    for item in obligations:
+        if (not isinstance(item, dict) or item.get("portfolio_id") != row["portfolio_id"]
+                or item.get("currency") != row["currency"] or (value := number(item.get("amount"))) is None):
+            return _CashProjection(balance)
+        amount = Decimal(str(value))
+        due = dated(item.get("due_date"))
+        if amount < 0:
+            debits[max(as_of, due) if due else as_of] += amount
+        elif due and due > as_of:
+            credits[due] += amount
+
+    current = minimum = balance
+    minimum_date = as_of
+    for day in sorted(debits.keys() | credits.keys()):
+        # A dated receipt can support later payments. Without intraday
+        # settlement evidence it cannot cover debits due on the same day.
+        current += debits[day]
+        if current < minimum:
+            minimum, minimum_date = current, day
+        current += credits[day]
+    return _CashProjection(balance, minimum, minimum_date)
 
 
 def _positive(value):
@@ -86,7 +138,8 @@ class HedgeBasis:
 
     def __init__(self, session: Session, publication: FundPublication, run: FundRun):
         self.snapshot = json_dict(run.result_json)
-        self.day = publication.as_of_date.isoformat()
+        self.as_of = publication.as_of_date
+        self.day = self.as_of.isoformat()
         self.currency = self.snapshot.get("currency")
         if not self.currency or self.snapshot.get("as_of") != self.day:
             raise ValueError("L’arrêté ne contient pas une photographie de fonds exploitable.")
@@ -102,6 +155,7 @@ class HedgeBasis:
                       if row.get("measure") == "delta" and row.get("unit") == DELTA_UNIT}
         self.position_pockets = defaultdict(set)
         self.spot_positions = {}
+        self.cash_rows = {(row["portfolio_id"], row["currency"]): row for row in self.snapshot.get("cash", [])}
         for row in self.positions:
             self.position_pockets[row["position_key"]].add(row["portfolio_id"])
             if row.get("kind") == "EQUITY":
@@ -160,14 +214,7 @@ class HedgeBasis:
         return "COMPLETE", fsum(values), fsum(map(abs, values)), rows
 
     def _cash(self, portfolio_id, currency):
-        row = next((r for r in self.snapshot.get("cash", [])
-                    if r["portfolio_id"] == portfolio_id and r["currency"] == currency), None)
-        if row is None:
-            return 0.0, 0.0
-        balance, projected = number(row.get("balance")), number(row.get("projected"))
-        if balance is None or projected is None:
-            return balance, 0.0
-        return balance, max(0.0, min(balance, projected))
+        return _cash_projection(self.cash_rows.get((portfolio_id, currency)), self.as_of)
 
     def _held(self, portfolio_id, ticker, currency):
         row = self.spot_positions.get((portfolio_id, ticker)) or {}
@@ -175,13 +222,15 @@ class HedgeBasis:
             return 0.0
         return _positive(row.get("quantity")) or 0.0
 
-    def _capacity(self, portfolio_id, ticker, hedge_type, side, quote, fee_bps=0):
+    def _capacity(self, portfolio_id, ticker, hedge_type, side, quote, cash, fee_bps=0):
         if hedge_type == "overlay":
             return MAX_HEDGE_UNITS
         if side == "SELL":
             return min(MAX_HEDGE_UNITS, floor(self._held(portfolio_id, ticker, quote["currency"])))
-        _, available = self._cash(portfolio_id, quote["currency"])
-        return min(MAX_HEDGE_UNITS, floor(available / (quote["spot"] * (1 + fee_bps / 10_000))))
+        if cash.minimum is None or cash.minimum <= 0:
+            return 0
+        cost = Decimal(str(quote["spot"])) * (1 + Decimal(str(fee_bps)) / 10_000)
+        return min(MAX_HEDGE_UNITS, floor(cash.minimum / cost))
 
     def candidate(self, portfolio_id, ticker, hedge_type):
         factor = self.delta[ticker]
@@ -189,10 +238,11 @@ class HedgeBasis:
         _, pocket_net, _, _ = self._delta_base(ticker, portfolio_id)
         quote = (self.direct_quotes if hedge_type == "spot" else self.quotes).get(ticker)
         side = ("SELL" if net > 0 else "BUY") if net else None
+        cash = self._cash(portfolio_id, quote["currency"]) if quote and hedge_type == "spot" else None
         delta_per_unit = quote["spot"] * quote["fx_to_fund"] / 100 if quote is not None else None
         usage = ("UAT_ONLY" if quote and quote["synthetic"] else
                  "ANALYSIS_ONLY" if hedge_type == "overlay" else "SPOT_SIMULATION")
-        cap = self._capacity(portfolio_id, ticker, hedge_type, side, quote) if quote and side else 0
+        cap = self._capacity(portfolio_id, ticker, hedge_type, side, quote, cash) if quote and side else 0
         target = abs(net) / delta_per_unit if net is not None and delta_per_unit is not None else None
         units = min(cap, floor(target)) if target is not None else None
         if net is None:
@@ -201,11 +251,18 @@ class HedgeBasis:
             status = "UNAVAILABLE"
             reason = ("Cotation au comptant datée et concordante indisponible dans cet arrêté."
                       if hedge_type == "spot" else "Sous-jacent actions, date de cours ou change incompatibles ou indisponibles.")
+        elif side == "BUY" and cash is not None and cash.minimum is None:
+            status, reason = "UNAVAILABLE", "Échéancier de trésorerie indisponible dans cet arrêté."
         elif not side or target < 1:
             status, reason = "CONSTRAINED", "Le delta résiduel est inférieur à une unité entière."
         elif cap < floor(target):
-            status, reason = ("CONSTRAINED", "Vente limitée aux titres détenus dans ce portefeuille."
-                              if side == "SELL" else "Quantité plafonnée par le financement disponible ou la limite du simulateur.")
+            if hedge_type == "overlay":
+                reason = "Quantité plafonnée par la limite du simulateur."
+            elif side == "SELL":
+                reason = "Vente limitée aux titres détenus dans ce portefeuille."
+            else:
+                reason = "Achat limité par le solde de trésorerie le plus bas de l’échéancier."
+            status = "CONSTRAINED"
         else:
             status, reason = "AVAILABLE", None
         residual = None if units is None else net + units * delta_per_unit * (-1 if side == "SELL" else 1)
@@ -215,6 +272,7 @@ class HedgeBasis:
             "usage": usage, "reason": reason, "quote": quote, "net_delta": net, "portfolio_net_delta": pocket_net,
             "delta_per_unit": delta_per_unit, "continuous_units": target, "default_units": units,
             "max_units": cap, "held_shares": self._held(portfolio_id, ticker, quote["currency"]) if quote else 0.0,
+            "cash_capacity": cash.evidence(quote["currency"], self.as_of) if cash is not None else None,
             "residual_delta": residual, "rounding": "TOWARD_ZERO",
         }
 
@@ -277,26 +335,36 @@ class HedgeBasis:
         quote = candidate["quote"]
         if quote is None:
             raise ValueError(candidate["reason"])
-        cap = self._capacity(portfolio_id, ticker, hedge_type, side, quote, fee_bps)
+        cash = self._cash(portfolio_id, quote["currency"]) if hedge_type == "spot" else None
+        cap = self._capacity(portfolio_id, ticker, hedge_type, side, quote, cash, fee_bps)
         if units > cap:
-            if side == "SELL" and hedge_type == "spot":
+            if hedge_type == "overlay":
+                raise ValueError("Quantité supérieure au plafond de la couverture théorique.")
+            if side == "SELL":
                 raise ValueError("Vente au comptant supérieure au nombre de titres détenus dans ce portefeuille.")
-            raise ValueError("Le montant simulé dépasse la trésorerie disponible, frais initiaux inclus.")
+            if cash.minimum is None:
+                raise ValueError("Échéancier de trésorerie indisponible dans cet arrêté.")
+            raise ValueError(f"Achat au comptant limité à {cap} titre(s), frais inclus, "
+                             f"d’après le minimum de trésorerie du {cash.minimum_date:%d/%m/%Y}.")
         sign = -1 if side == "SELL" else 1
         local_notional = units * quote["spot"]
         notional = local_notional * quote["fx_to_fund"]
         fees = notional * fee_bps / 10_000
         financing = 0.0 if (hedge_type == "spot" and side == "SELL") else notional * funding_bps / 10_000 * horizon_days / 365
-        balance = cash_after = cash_currency = None
-        if hedge_type == "spot":
+        balance = cash_after = cash_currency = cash_evidence = None
+        if cash is not None:
             cash_currency = quote["currency"]
-            balance, _ = self._cash(portfolio_id, cash_currency)
-            if balance is not None:
-                cash_after = balance - sign * local_notional - local_notional * fee_bps / 10_000
+            cash_evidence = cash.evidence(cash_currency, self.as_of)
+            gross = Decimal(str(quote["spot"])) * units
+            change = -sign * gross - gross * Decimal(str(fee_bps)) / 10_000
+            if cash.balance is not None:
+                balance, cash_after = float(cash.balance), float(cash.balance + change)
+            cash_evidence["minimum_balance_after"] = float(cash.minimum + change) if cash.minimum is not None else None
         trade = {"portfolio_id": portfolio_id, "ticker": ticker, "hedge_type": hedge_type, "side": side,
                  "units": units, "signed_units": sign * units, "unit_delta": candidate["delta_per_unit"],
                  "notional": notional, "currency": self.currency, "fees": fees, "financing": financing,
                  "total_cost": fees + financing, "cash_before": balance, "cash_after": cash_after,
+                 "cash_capacity": cash_evidence,
                  "cash_currency": cash_currency, "fee_bps": fee_bps, "funding_bps": funding_bps,
                  "horizon_days": horizon_days}
         return {"context": self.context, "candidate": candidate, "trade": trade,

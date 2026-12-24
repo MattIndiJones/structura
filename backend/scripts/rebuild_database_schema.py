@@ -72,7 +72,7 @@ def rebuild(source: Path, *, apply: bool = False) -> dict:
         engine = create_engine(f"sqlite:///{target}")
         SQLModel.metadata.create_all(engine)
         engine.dispose()
-        src = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+        src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         dst = sqlite3.connect(target)
         try:
             dst.execute("PRAGMA foreign_keys=OFF")

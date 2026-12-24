@@ -12,7 +12,7 @@ from sqlmodel import SQLModel, Session, create_engine, select
 from backend.app.api.auth import _make_token
 from backend.app.api.funds import router
 from backend.app.db.database import get_session
-from backend.app.db.models import Deal, DealPortfolioMembership, Portfolio, User
+from backend.app.db.models import Deal, DealEvent, DealPortfolioMembership, Portfolio, User
 from backend.tests.integrity_fixtures import ensure_uat_batch, ensure_users
 
 
@@ -20,6 +20,8 @@ DAY = "2026-03-20"
 OWNER = SimpleNamespace(id=1, entity_id=1, role="organization_admin")
 FOREIGN = SimpleNamespace(id=2, entity_id=2, role="organization_admin")
 FRONT = SimpleNamespace(id=3, entity_id=1, role="user")
+OPERATIONS = SimpleNamespace(id=4, entity_id=1, role="ops_maker")
+CONTROLLER = SimpleNamespace(id=5, entity_id=1, role="checker")
 
 
 @dataclass
@@ -34,7 +36,7 @@ def desk(tmp_path):
     engine = create_engine(f"sqlite:///{(tmp_path / 'fonds-test.db').as_posix()}")
     SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
-        ensure_users(session, OWNER, FOREIGN, FRONT)
+        ensure_users(session, OWNER, FOREIGN, FRONT, OPERATIONS, CONTROLLER)
         for id_, name, actor in ((1, "Structurés", OWNER), (2, "Actions", OWNER),
                                  (3, "Crédit", OWNER), (4, "Externe", FOREIGN)):
             session.add(Portfolio(id=id_, name=name, entity_id=actor.entity_id, user_id=actor.id))
@@ -50,7 +52,7 @@ def desk(tmp_path):
         session.add(DealPortfolioMembership(deal_id=1, portfolio_id=2))
         session.commit()
         headers = {}
-        for actor in (OWNER, FOREIGN, FRONT):
+        for actor in (OWNER, FOREIGN, FRONT, OPERATIONS, CONTROLLER):
             user = session.get(User, actor.id)
             token = _make_token(user.id, user.role, user.entity_id, auth_version=user.auth_version)
             headers[actor.id] = {"Authorization": "Bearer " + token}
@@ -194,6 +196,56 @@ def test_equity_execution_external_mark_and_partial_cash_are_distinct(desk):
     assert sum(row["amount"] for row in detail["cash_movements"]) == 2200
 
 
+def test_recalled_note_with_two_payments_reconciles_cash_claims_and_pnl(desk):
+    client = desk.client
+    path = fund_path(create_fund(client))
+    opening(client, path, 1, 150_000)
+    json_response(client.post(path + "/allocations", json={
+        "deal_id": 1, "portfolio_id": 1, "effective_date": DAY,
+    }))
+    with Session(desk.engine) as session:
+        deal = session.get(Deal, 1)
+        deal.status = "callé"
+        deal.maturity_date = "2027-03-22"
+        deal.settlement_date = "2026-03-23"
+        deal.settlement_amount = 1.08
+        session.add(DealEvent(deal_id=1, event_date=DAY, t_years=.5, status="callé"))
+        session.commit()
+
+    def settle(kind, day, amount, reference):
+        body = {"portfolio_id": 1, "deal_id": 1, "currency": "EUR", "amount": amount,
+                "value_date": day, "kind": kind, "reference": reference, "request_key": reference}
+        receipt = json_response(client.post(path + "/settlements", json=body))
+        assert json_response(client.post(path + "/settlements", json=body)) == receipt
+
+    def close(day, confirmed, outstanding):
+        run = json_response(client.post(path + "/runs", json={"as_of": day, "mode": "close"}))
+        assert run["status"] == "COMPLETE", run
+        snapshot = run["result"]
+        row, = [cash for cash in snapshot["cash"] if cash["portfolio_id"] == 1]
+        assert row["balance"] == pytest.approx(confirmed)
+        assert snapshot["positions"] == []
+        assert sum(flow["amount"] for flow in row["obligations"] if flow["kind"] == "REDEMPTION") == pytest.approx(outstanding)
+        assert snapshot["totals"]["nav"] == pytest.approx(160_000)
+        return run
+
+    settle("SETTLEMENT", DAY, -98_000, "receipt-opening")
+    before = close(DAY, 52_000, 108_000)
+    first = json_response(client.post(f"{path}/runs/{before['id']}/publish"))
+    archive_path = f"{path}/publications/{first['id']}"
+    archived = json_response(client.get(archive_path), 200)
+
+    settle("REDEMPTION", "2026-03-23", 45_000, "receipt-redemption-one")
+    part = close("2026-03-23", 97_000, 63_000)
+    assert part["result"]["totals"]["pnl"] == pytest.approx(0)
+    json_response(client.post(f"{path}/runs/{part['id']}/publish"))
+
+    settle("REDEMPTION", "2026-03-24", 63_000, "receipt-redemption-two")
+    after = close("2026-03-24", 160_000, 0)
+    assert after["result"]["totals"]["pnl"] == pytest.approx(0)
+    assert json_response(client.get(archive_path), 200) == archived
+
+
 def test_fund_publication_revision_keeps_the_first_report_unchanged(desk):
     client, headers = desk.client, desk.headers
     path = fund_path(create_fund(client))
@@ -240,6 +292,47 @@ def test_fund_publication_revision_keeps_the_first_report_unchanged(desk):
     assert json_response(client.get(f"{path}/runs/{first['id']}"), 200)["result"] == first["result"]
     assert client.get(report_url).content == report.content
     assert client.get(report_url, params={"format": "pdf"}).content == pdf.content
+
+
+def test_fund_archive_reporting_and_write_rights_across_profiles(desk, monkeypatch):
+    from backend.app.api import fund_access, funds
+
+    client, headers = desk.client, desk.headers
+    path = fund_path(create_fund(client))
+    opening(client, path, 1, 100_000)
+    scope = {"as_of": DAY, "mode": "close"}
+    first = json_response(client.post(path + "/runs", json=scope, headers=headers[FRONT.id]))
+    publish = f"{path}/runs/{first['id']}/publish"
+    assert client.post(publish, headers=headers[FRONT.id]).status_code == 403
+    assert client.post(publish, headers=headers[OPERATIONS.id]).status_code == 403
+    archived = json_response(client.post(publish, headers=headers[CONTROLLER.id]))
+    report = f"{path}/publications/{archived['id']}/report"
+    csv = client.get(report)
+    assert csv.status_code == 200 and b"100000" in csv.content
+    for actor in (FRONT, OPERATIONS, CONTROLLER):
+        assert client.get(report, headers=headers[actor.id]).content == csv.content
+    assert client.get(report, headers=headers[FOREIGN.id]).status_code == 404
+
+    allocation = {"deal_id": 1, "portfolio_id": 1, "effective_date": DAY}
+    deposit = {"portfolio_id": 1, "currency": "EUR", "amount": 2000, "value_date": DAY,
+               "kind": "DEPOSIT", "reference": "Correction de recette", "request_key": "rectification"}
+    assert client.post(path + "/allocations", headers=headers[CONTROLLER.id], json=allocation).status_code == 403
+    assert client.post(path + "/cash", headers=headers[FRONT.id], json=deposit).status_code == 403
+    assert client.post(path + "/cash", headers=headers[CONTROLLER.id], json=deposit).status_code == 403
+    json_response(client.post(path + "/cash", headers=headers[OPERATIONS.id], json=deposit))
+    second = json_response(client.post(path + "/runs", json=scope))
+    revision = json_response(client.post(f"{path}/runs/{second['id']}/publish"))
+    assert revision["supersedes_id"] == archived["id"]
+    assert client.get(report).content == csv.content
+
+    # Exercise the route-level consultation guards independently of session bootstrapping.
+    monkeypatch.setattr(fund_access, "consultation_mode", lambda: True)
+    monkeypatch.setattr(funds, "consultation_mode", lambda: True)
+    assert client.get(report).content == csv.content
+    assert client.post(path + "/allocations", json=allocation).status_code == 403
+    assert client.post(path + "/cash", json=deposit).status_code == 403
+    assert client.post(path + "/runs", json=scope).status_code == 403
+    assert client.post(f"{path}/runs/{second['id']}/publish").status_code == 403
 
 
 def test_fund_limit_and_decision_are_frozen_at_publication(desk):

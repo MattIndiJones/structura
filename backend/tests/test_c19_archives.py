@@ -6,6 +6,7 @@ import json
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -16,6 +17,7 @@ from backend.tests.test_rfq_desk_access import desk_case, _create
 from backend.app.api import deals
 from backend.app.core import valuation_notes
 from backend.app.core.compute.pricers.var_scenario import price_var_scenario_job
+from backend.app.core.schemas import ReinvestProposalRequest, ReinvestScanRequest
 from backend.app.core.valuation_runs import replay_valuation_run, calculation_identity
 from backend.app.db.archive_integrity import migrate
 from backend.app.db.models import DealEvent, OptimizerResearch, ArchivedDocument, RfqRequest, RfqQuote
@@ -222,6 +224,61 @@ def proposal_data(vol=.1):
 def proposal_request(**extra):
     return deals.ReinvestProposalRequest(ticker="TK1",param_name="Coupon",target_price=1.,
                                          lo=0.,hi=1.,**extra)
+
+
+def test_reinvestment_path_floors_and_legacy_study_conflict(book):
+    session, user, deal = book
+    terms = {"param_name": "Coupon", "target_price": 1.0, "lo": 0.0, "hi": 1.0}
+    with pytest.raises(ValidationError, match="6000"):
+        ReinvestScanRequest(candidates=[{"ticker": "TK1"}], N=5999, **terms)
+    with pytest.raises(ValidationError, match="8000"):
+        proposal_request(N=7999)
+    for paths in (1000, 6000):
+        study = archives.sign_preview({"results": [proposal_data()["candidate"]], "excluded": []},
+                                      {**terms, "N": paths}, deal, user, purpose="STUDY")
+        with pytest.raises(HTTPException, match="8 000") as refusal:
+            deals.reinvest_proposal_endpoint(deal.id, proposal_request(study_preview=study), user, session)
+        assert refusal.value.status_code == 409
+    old_proposal = archives.sign_preview(proposal_data(), {"N": 7999}, deal, user)
+    with pytest.raises(HTTPException, match="8 000") as refusal:
+        deals.freeze_reinvest_proposal(deal.id, archives.ProposalFreeze(preview=old_proposal), user, session)
+    assert refusal.value.status_code == 409
+
+
+def test_reinvestment_uses_signed_simulations_through_archive_and_pdf(book, monkeypatch):
+    session, user, deal = book
+    deal.script_snapshot = "PARAM COUPON=5%\nAT MATURITY:\n  PAY 1 + COUPON"
+    session.commit()
+    monkeypatch.setattr("backend.app.services.market_data.load_hist_vol",
+                        lambda *_args, **_kwargs: {"vols": {"TK1": 0.2}, "div_yields": {"TK1": 0.01}})
+    dates = [(date.today() - timedelta(days=offset)).isoformat() for offset in range(900, -1, -1)]
+    patch_deals(monkeypatch, "load_hist_prices", lambda *_args: {"dates": dates, "prices": {"TK1": [100.0] * len(dates)}})
+    terms = {"param_name": "COUPON", "target_price": 1.0, "lo": 0.0, "hi": 1.0}
+    scan = ReinvestScanRequest(candidates=[{"ticker": "TK1", "name": "Sous-jacent de recette"}],
+                               model="constant", N=9000, **terms)
+    result = deals.reinvest_scan_endpoint(deal.id, scan, user, session)
+    assert not result["excluded"], result["excluded"]
+    candidate, = result["results"]
+    assert candidate["price"] == pytest.approx(1.0, abs=1e-4)
+    assert candidate["estimator"]["requested_draws"] == 9000
+    token = result["study_preview"]
+    rejected = ReinvestProposalRequest(ticker="TK1", N=8000, study_preview=token, **terms)
+    with pytest.raises(HTTPException, match="hypothèses") as refusal:
+        deals.reinvest_proposal_endpoint(deal.id, rejected, user, session)
+    assert refusal.value.status_code == 409
+    proposal = deals.reinvest_proposal_endpoint(
+        deal.id, ReinvestProposalRequest(ticker="TK1", study_preview=token, **terms), user, session,
+    )
+    assert proposal["candidate"] == candidate
+    assert proposal["backtest"]["stats"]["n_windows"] > 0
+    assert proposal["preview"]["claims"]["request"]["N"] == 9000
+    assert proposal["preview"]["claims"]["request"]["model"] == "constant"
+    frozen = deals.freeze_reinvest_proposal(deal.id, archives.ProposalFreeze(preview=proposal["preview"]), user, session)
+    pdf = deals.reinvest_proposal_pdf_endpoint(
+        deal.id, archives.DocumentSelection(archive_id=frozen["archive_id"]), user, session,
+    )
+    assert frozen["data"]["candidate"]["solved_param"] == candidate["solved_param"]
+    assert pdf.body.startswith(b"%PDF")
 
 
 def test_proposal_pdf_keeps_displayed_coupon_after_vol_changes_and_separate_successor(book,monkeypatch):

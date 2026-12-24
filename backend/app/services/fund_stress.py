@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from math import ceil, fsum, isclose
 from threading import BoundedSemaphore
 from time import monotonic
@@ -15,11 +16,13 @@ from ..core.compute.scenario_pool import ScenarioPoolError, run_scenario_pool
 from ..db.fund_models import FundPublication, FundRun
 from ..db.models import ValuationRun
 from .fund_marks import json_dict, mark_context, number
+from .fund_native_stress import native_archive_ids, native_capabilities, native_family, native_position_stress
 from .fund_stress_explain import explain_stress
 
 
 SPOT_RANGE = (-95, 100)
 VOL_RANGE = (-30, 50)
+FX_RANGE = (-95, 100)
 MAX_OVERRIDES = 50
 # A 50-line fund needs a baseline and a shocked replay per affected deal.
 _MAX_REPRICES = 120
@@ -61,8 +64,10 @@ class StressCapacityError(Exception):
 
 
 class StressScenario:
-    def __init__(self, spot_pct, vol_points, overrides, include_mono_shocks):
+    def __init__(self, spot_pct, vol_points, overrides, include_mono_shocks, *, fx_shocks=None,
+                 rates_curve_bps=0, credit_spread_bps=0):
         self.global_move = spot_pct, vol_points
+        self.fx_shocks = {currency: move for currency, move in (fx_shocks or {}).items() if move}
         self.overrides = {}
         for row in overrides:
             ticker = _ticker(row["ticker"])
@@ -73,6 +78,7 @@ class StressScenario:
             self.overrides[ticker] = {**row, "ticker": ticker}
         self.include_mono = include_mono_shocks
         self.active = any(self.global_move) or any(any(self.move(ticker)) for ticker in self.overrides)
+        self.native_moves = {"rates": rates_curve_bps, "credit": credit_spread_bps}
 
     def move(self, ticker):
         override = self.overrides.get(_ticker(ticker)) or {}
@@ -81,7 +87,10 @@ class StressScenario:
 
     def output(self):
         return {"spot_pct": self.global_move[0], "vol_points": self.global_move[1],
-                "overrides": list(self.overrides.values()), "include_mono_shocks": self.include_mono}
+                "overrides": list(self.overrides.values()), "include_mono_shocks": self.include_mono,
+                **({"fx_shocks": self.fx_shocks} if self.fx_shocks else {}),
+                **({"rates_curve_bps": self.native_moves["rates"]} if self.native_moves["rates"] else {}),
+                **({"credit_spread_bps": self.native_moves["credit"]} if self.native_moves["credit"] else {})}
 
 
 def _price_cell(payload):
@@ -226,6 +235,7 @@ class _GreekPlan:
     legs: dict
     archived_value: float
     signed_weight: float
+    fx_factor: float = 1.0
 
     def complete(self, prices):
         baseline = prices.get(self.base_cell)
@@ -242,7 +252,7 @@ class _GreekPlan:
             before, after = cells
             details.append(_greek_detail(
                 detail, _greek_values(prices, baseline, before, self.signed_weight),
-                _greek_values(prices, stressed, after, self.signed_weight),
+                _greek_values(prices, stressed, after, self.signed_weight * self.fx_factor),
                 "La valeur sous choc n’a pas pu être rejouée." if stressed is None else None,
             ))
         return details
@@ -282,7 +292,8 @@ def _unchanged(row, scenario, reason=None):
 def _position_row(position, scenario):
     evidence = position.get("internal_evidence") or {}
     details = [_detail(item, scenario.move(item.get("ticker"))) for item in _rows(position, "underlyings")]
-    return {**{k: position.get(k) for k in ("position_key", "kind", "instrument", "reference", "name", "portfolio_id", "deal_id")},
+    return {**{k: position.get(k) for k in ("position_key", "kind", "instrument", "reference", "name",
+                                            "portfolio_id", "deal_id", "currency")},
             "archive_id": evidence.get("run_id"), "status": None, "reason": None,
             "base_mtm": number(position.get("mtm")), "stressed_mtm": None, "pnl": None,
             "interaction_pnl": None, "model": None, "market_provider": evidence.get("provider"), "underlyings": details}
@@ -315,6 +326,11 @@ class FundStress:
             raise ValueError("L’arrêté choisi ne contient pas une photographie exploitable.")
         self.portfolios = [{"id": row["id"], "name": row["name"]} for row in _rows(self.snapshot, "portfolios")]
         self.positions = self.snapshot["positions"]
+        try:
+            cutoff = datetime.fromisoformat(self.snapshot.get("market_cutoff") or "")
+            self.market_cutoff = cutoff if cutoff.tzinfo else None
+        except ValueError:
+            self.market_cutoff = None
         self.context = {"fund_id": run.fund_id, "run_id": run.id, "as_of": self.as_of,
                         "currency": self.currency, "portfolio_id": run.portfolio_id,
                         "publication_id": publication.id if publication else None,
@@ -336,8 +352,19 @@ class FundStress:
     def capabilities(self):
         return {"context": self.context, "portfolios": self.portfolios,
                 "underlyings": sorted(self._underlyings().values(), key=lambda row: row["ticker"]),
+                "native_risk": native_capabilities(self.positions),
+                "fx_currencies": [
+                    {"currency": currency, "rate": self._fx(currency)}
+                    for currency in self._foreign_currencies()
+                ] if isinstance(self.snapshot.get("cash"), list) else [],
                 "bounds": {"spot_pct": dict(zip(("min", "max"), SPOT_RANGE)),
-                           "vol_points": dict(zip(("min", "max"), VOL_RANGE))}}
+                           "vol_points": dict(zip(("min", "max"), VOL_RANGE)),
+                           "fx_pct": dict(zip(("min", "max"), FX_RANGE))}}
+
+    def _foreign_currencies(self):
+        exposures = [*self.positions, *_rows(self.snapshot, "cash")]
+        return sorted({row["currency"] for row in exposures if row.get("currency")
+                       and row["currency"] != self.currency})
 
     def _fx(self, currency):
         if currency == self.currency:
@@ -456,10 +483,51 @@ class FundStress:
         unknown = set(scenario.overrides) - self._underlyings().keys()
         if unknown:
             raise ValueError(f"Sous-jacent absent de cet arrêté : {', '.join(sorted(unknown))}.")
+        families = {native_family(position) for position in self.positions}
+        if scenario.native_moves["rates"] and "rates" not in families:
+            raise ValueError("Aucune position de taux FRN ou IRS dans cet arrêté.")
+        if scenario.native_moves["credit"] and "credit" not in families:
+            raise ValueError("Aucune position de crédit CDS ou CLN dans cet arrêté.")
+        if scenario.fx_shocks and not isinstance(self.snapshot.get("cash"), list):
+            raise ValueError("Ventilation des devises de trésorerie absente de cet arrêté.")
+        unknown_fx = set(scenario.fx_shocks) - set(self._foreign_currencies())
+        if unknown_fx:
+            raise ValueError(f"Devise étrangère absente de cet arrêté : {', '.join(sorted(unknown_fx))}.")
+
+    def _apply_fx(self, row, scenario):
+        currency = row["currency"]
+        if scenario.fx_shocks and not currency:
+            return _unavailable(row, "Devise de la position absente de cet arrêté.")
+        move = scenario.fx_shocks.get(currency)
+        if move is None:
+            return row
+        row.update(fx_pct=move, fx_pnl=None, pnl_before_fx=row["pnl"])
+        if self._fx(currency) is None:
+            return _unavailable(row, "Change de l’arrêté indisponible ou non qualifié.")
+        if row["stressed_mtm"] is not None:
+            fx_pnl = row["stressed_mtm"] * move / 100
+            row.update(status="REPRICED", fx_pnl=fx_pnl, pnl=row["pnl"] + fx_pnl,
+                       stressed_mtm=row["stressed_mtm"] + fx_pnl)
+        return row
+
+    def _cash_fx(self, scenario):
+        rows = []
+        for cash in _rows(self.snapshot, "cash"):
+            currency = cash.get("currency")
+            move = scenario.fx_shocks.get(currency)
+            if move is None:
+                continue
+            value = number(cash.get("nav_amount"))
+            rate = self._fx(currency)
+            rows.append({"portfolio_id": cash["portfolio_id"], "currency": currency, "base_nav": value,
+                         "pnl": value * move / 100 if value is not None and rate is not None else None})
+        return rows
 
     def prepare(self, session: Session, scenario: StressScenario):
         self._validate_overrides(scenario)
         ids = {(p.get("internal_evidence") or {}).get("run_id") for p in self.positions} - {None} if scenario.active else set()
+        ids.update(archive_id for position in self.positions if scenario.native_moves.get(native_family(position))
+                   for archive_id in native_archive_ids(position))
         archives = {row.id: row for row in session.exec(select(ValuationRun).where(ValuationRun.id.in_(ids)))} if ids else {}
         jobs = _Jobs()
         prepared = []
@@ -467,6 +535,11 @@ class FundStress:
             row = _position_row(position, scenario)
             if position.get("kind") == "EQUITY":
                 prepared.append(_equity(position, row, scenario))
+            elif (family := native_family(position)) is not None and scenario.native_moves[family]:
+                row["native_scenario"] = native_position_stress(
+                    position, archives, self.as_of, self.market_cutoff, family, scenario.native_moves[family],
+                )
+                prepared.append(_unavailable(row, "Valeur interne officielle indisponible pour cette position."))
             else:
                 archive = archives.get(row["archive_id"])
                 prepared.append(self._structured(position, row, archive, scenario, jobs))
@@ -481,9 +554,14 @@ class FundStress:
         row = _position_row(position, scenario)
         jobs = _Jobs(_GREEK_LIMIT)
         if position.get("kind") == "EQUITY":
-            return jobs.cells, _equity(position, row, scenario)
+            return jobs.cells, self._apply_fx(_equity(position, row, scenario), scenario)
+        fx_move = scenario.fx_shocks.get(row["currency"])
+        if fx_move is not None and self._fx(row["currency"]) is None:
+            return jobs.cells, _unavailable(row, "Change de l’arrêté indisponible ou non qualifié.")
         archive = session.get(ValuationRun, row["archive_id"]) if row["archive_id"] is not None else None
         plan = self._structured(position, row, archive, scenario, jobs, greeks=True)
+        if isinstance(plan, _GreekPlan) and fx_move is not None:
+            plan.fx_factor = 1 + fx_move / 100
         return jobs.cells, plan
 
     def position_greeks(self, scenario, cells, plan):
@@ -516,28 +594,41 @@ class FundStress:
     def run(self, scenario, cells, prepared):
         prices = _run_cells(cells)
         rows = [item.complete(prices) if isinstance(item, _Plan) else item for item in prepared]
+        rows = [self._apply_fx(row, scenario) for row in rows] if scenario.fx_shocks else rows
+        cash_fx = self._cash_fx(scenario) if scenario.fx_shocks else []
+        cash_by_portfolio = defaultdict(list)
+        for row in cash_fx:
+            cash_by_portfolio[row["portfolio_id"]].append(row)
         by_portfolio = defaultdict(list)
         for row in rows:
             by_portfolio[row["portfolio_id"]].append(row)
         nav = number((self.snapshot.get("totals") or {}).get("nav"))
         pockets = [{"portfolio_id": item["id"], "name": item["name"],
-                    **_totals(by_portfolio[item["id"]], self._pocket_nav(item["id"]))} for item in self.portfolios]
-        totals = _totals(rows, nav)
-        explain = explain_stress(rows, _rows(self.snapshot, "risk_by_factor"), totals["pnl"])
+                    **_totals(by_portfolio[item["id"]], self._pocket_nav(item["id"]),
+                              cash_by_portfolio[item["id"]])} for item in self.portfolios]
+        totals = _totals(rows, nav, cash_fx)
+        fx_terms = [row.get("fx_pnl") for row in rows if "fx_pct" in row] + [row["pnl"] for row in cash_fx]
+        fx_pnl = fsum(fx_terms) if all(value is not None for value in fx_terms) else None
+        market_pnl = totals["pnl"] - fx_pnl if totals["pnl"] is not None and fx_pnl is not None else None
+        explain = explain_stress(rows, _rows(self.snapshot, "risk_by_factor"), market_pnl)
         return {"context": self.context, "scenario": scenario.output(), "totals": totals,
-                "portfolios": pockets, "positions": rows, "explain": explain}
+                "portfolios": pockets, "positions": rows, "explain": explain,
+                **({"fx_pnl": fx_pnl, "cash_fx": cash_fx} if scenario.fx_shocks else {})}
 
 
-def _totals(rows, nav):
+def _totals(rows, nav, cash=()):
     known = [row["pnl"] for row in rows if row["pnl"] is not None]
     missing = len(rows) - len(known)
-    partial = fsum(known) if known or not rows else None
-    gross_partial = fsum(map(abs, known)) if known or not rows else None
-    complete = not missing and nav is not None
-    status = ("NOT_APPLICABLE" if not rows and complete else "COMPLETE" if complete else
-              "PARTIAL" if known else "UNAVAILABLE")
+    cash_known = [row["pnl"] for row in cash if row["pnl"] is not None]
+    values = known + cash_known
+    partial = fsum(values) if values or not (rows or cash) else None
+    gross_partial = fsum(map(abs, values)) if values or not (rows or cash) else None
+    complete = not missing and len(cash_known) == len(cash) and nav is not None
+    status = ("NOT_APPLICABLE" if not (rows or cash) and complete else "COMPLETE" if complete else
+              "PARTIAL" if values else "UNAVAILABLE")
     pnl = partial if complete else None
     return {"status": status, "base_nav": nav, "stressed_nav": nav + pnl if complete else None,
             "pnl": pnl, "pnl_partial": partial, "gross_pnl": gross_partial if complete else None,
             "gross_pnl_partial": gross_partial, "pct_nav": pnl / nav * 100 if complete and nav > 0 else None,
-            "positions_count": len(rows), "covered_count": len(known), "missing_count": missing}
+            "positions_count": len(rows), "covered_count": len(known), "missing_count": missing,
+            **({"cash_count": len(cash), "cash_covered_count": len(cash_known)} if cash else {})}

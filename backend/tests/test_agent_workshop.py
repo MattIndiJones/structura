@@ -221,14 +221,15 @@ def test_lease_and_published_snapshot_are_independent(tmp_path,monkeypatch):
 
 
 def test_official_user_fixing_survives_missing_provider(monkeypatch):
-    event=SimpleNamespace(id=34,current_fixing_version_id=12,fixing_status=FixingStatus.VALIDATED.value,
+    deal = SimpleNamespace(maturity_date="2027-04-08")
+    event=SimpleNamespace(id=34,event_date="2026-04-08",current_fixing_version_id=12,fixing_status=FixingStatus.VALIDATED.value,
         spots_json='{"AAA":100}',data_category=DataCategory.FIXING_OFFICIAL.value)
     version=SimpleNamespace(id=12,status=FixingStatus.VALIDATED.value,capture_actor_type='USER')
     audit=[]
     session=SimpleNamespace(get=lambda model,key:version,add=audit.append)
     patch_deals(monkeypatch, "_auto_yahoo_event_values", lambda *args:({}, {}, [{'code':'MISSING'}],False))
     patch_deals(monkeypatch, "_auto_yahoo_exception", lambda *args,**kw:pytest.fail('An official fixing must not reopen'))
-    assert deals_api._auto_validate_yahoo_event(SimpleNamespace(),event,[],{},session,1)==(False,None)
+    assert deals_api._auto_validate_yahoo_event(deal,event,[],{},session,1)==(False,None)
     assert event.fixing_status==FixingStatus.VALIDATED.value
     assert event.current_fixing_version_id==12 and version.status==FixingStatus.VALIDATED.value
     assert len(audit)==1 and audit[0].action=='OFFICIAL_FIXING_SOURCE_UNAVAILABLE'

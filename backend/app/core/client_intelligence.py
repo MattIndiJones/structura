@@ -20,8 +20,9 @@ la maison qu'à l'historique de la personne. On n'en déduit rien.
 from __future__ import annotations
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date
+from math import isclose
 from typing import Optional, Sequence
 
 from sqlmodel import Session, select
@@ -97,7 +98,8 @@ class Transaction:
                  "reference", "barriers", "source_type", "source_id",
                  "data_origin", "transaction_format", "instrument_family",
                  "payoff_family", "payoff_description",
-                 "documentation_reference", "rfq_provenance")
+                 "documentation_reference", "rfq_provenance", "matched_import",
+                 "reconciliation_issue")
 
     def __init__(self, *, trade_date, maturity_date, reference_date, product_type,
                  currency, issuer, notional, underlyings, imported,
@@ -123,6 +125,8 @@ class Transaction:
         self.price_pct = price_pct
         self.traded_with_us = traded_with_us
         self.reference = reference
+        self.matched_import = None
+        self.reconciliation_issue = None
         self.barriers = barriers or []
         self.opportunity_id = opportunity_id
         # Porté pour permettre de tout charger d'un coup puis de regrouper en
@@ -294,18 +298,60 @@ def _normalise_transactions(
         [row.mandate_id for row in deals] + [row.mandate_id for row in histories],
     )
     levels_cache: dict = {}
-    return [
+    booked = [
         _depuis_deal(
             row, client_origin=client_origins.get(row.client_id, "native"),
             mandate_origin=mandate_origins.get(row.mandate_id),
             levels_cache=levels_cache)
         for row in deals
-    ] + [
+    ]
+    imported = [
         _depuis_historique(
             row, client_origin=client_origins.get(row.client_id, "imported"),
             mandate_origin=mandate_origins.get(row.mandate_id))
         for row in histories
     ]
+
+    def key(entity_id, transaction):
+        reference = (transaction.reference or "").strip()
+        if entity_id is None or transaction.client_id is None or not reference:
+            return None
+        return entity_id, transaction.client_id, reference
+
+    booking_by_reference = defaultdict(list)
+    for row, transaction in zip(deals, booked):
+        identity = key(row.entity_id, transaction)
+        if identity and transaction.analytically_eligible:
+            booking_by_reference[identity].append(transaction)
+    import_keys = [key(row.entity_id, transaction) for row, transaction in zip(histories, imported)]
+    import_counts = Counter(import_keys)
+    remaining = []
+    for identity, transaction in zip(import_keys, imported):
+        candidates = booking_by_reference.get(identity, ())
+        if not candidates or not transaction.analytically_eligible:
+            remaining.append(transaction)
+            continue
+        deal = candidates[0]
+        currency = currency_code(deal.currency)
+        same_economics = (
+            transaction.traded_with_us is not False
+            and _date_iso(deal.trade_date) is not None
+            and _date_iso(deal.trade_date) == _date_iso(transaction.trade_date)
+            and currency is not None and currency == currency_code(transaction.currency)
+            and deal.notional is not None and transaction.notional is not None
+            and isclose(deal.notional, transaction.notional, rel_tol=0, abs_tol=.005)
+            and deal.mandate_id == transaction.mandate_id
+            and deal.affiliation_id == transaction.affiliation_id
+        )
+        if len(candidates) == 1 and import_counts[identity] == 1 and same_economics:
+            deal.matched_import = {"id": transaction.source_id, "reference": transaction.reference}
+            continue
+        transaction.reconciliation_issue = (
+            "Référence présente plusieurs fois" if len(candidates) > 1 or import_counts[identity] > 1
+            else "Périmètre ou conditions différents du booking"
+        )
+        remaining.append(transaction)
+    return booked + remaining
 
 
 def eligible_transactions(
@@ -1685,6 +1731,8 @@ def client_intelligence(
             mandate_id=mandate_id, affiliation_id=affiliation_id, viewer=viewer),
         "transactions": sorted(({
             "source_type": row.source_type,
+            "matched_import": row.matched_import,
+            "reconciliation_issue": row.reconciliation_issue,
             "source_id": row.source_id,
             "reference": row.reference,
             "trade_date": row.trade_date,

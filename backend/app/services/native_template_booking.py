@@ -19,6 +19,7 @@ from .exotic_product_booking import (
     ExoticBookingRequest, begin_native_booking, require_current_unbooked_product, stage_frozen_deal,
 )
 from .native_calculation_archive import CREDIT_CALCULATION_KIND, RATES_CALCULATION_KIND, read_native_calculation
+from .native_credit_calculation import isda_result
 from .native_valuation_explain import native_explain_engine_fingerprint
 from .native_write_policy import native_writes_enabled
 from .product_receipts import verify_credit_receipt, verify_rates_receipt
@@ -120,9 +121,7 @@ def _replay(product, receipt, context):
 
     market = context.market.to_dict()
     if receipt["result"]["mode"] == "isda_converter":
-        from ..api.credit_pricer import _isda_result
-
-        return _isda_result(product, receipt["case"], NativeValuationContext.model_validate(market["prepared_context"]))[0]
+        return isda_result(product, receipt["case"], NativeValuationContext.model_validate(market["prepared_context"]))[0]
     return analytic_value(product, receipt["case"], case_cutoff(receipt["case"]), recovery=market["pricing_recovery_fraction"],
                           funding_bps=market["funding_bps"])[0]
 

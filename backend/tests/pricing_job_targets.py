@@ -39,3 +39,14 @@ def price_with_slow_shock(payload):
     if payload["spot_shock"] == .1:
         time.sleep(2.)
     return {"price": 1.}
+
+
+def mtf_reservation_probe(_kind, request):
+    """Run a controlled calculation in a real, disposable worker."""
+    if request == "hold":
+        time.sleep(30)
+    if request == "crash":
+        os._exit(3)
+    if request == "refuse":
+        return dict(ok=False, status_code=422, detail="Script invalide.")
+    return dict(ok=True, result=dict(request=request, pid=os.getpid()))

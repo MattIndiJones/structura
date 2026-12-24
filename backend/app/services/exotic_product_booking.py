@@ -15,6 +15,7 @@ from ..core.valuation_context import canonical_json, json_transport_fingerprint
 from ..core.workflow import FixingPolicy
 from ..db.models import Deal, DealContractVersion, Entity, ProductRecord, User
 from .booking_commands import booking_intent, stage_booking_command
+from .deal_contract import contract_snapshot, next_deal_reference
 from .exotic_product import booking_diagnostics, economic_value, read_exotic_calculation
 from .exotic_valuation import price_exotic_scenario, read_scenario, result_payload
 from .legal_identity import active_counterparty
@@ -139,8 +140,6 @@ def stage_exotic_booking(session: Session, user: User, product_id: int, body: Ex
 def stage_frozen_deal(session: Session, user: User, product: Product, body: ExoticBookingRequest, *,
                       key: str, digest: str, form: str, fair_value: float, evidence: dict,
                       uat_reference_prefix: str | None = None) -> tuple[Product, Deal]:
-    from ..api.deals.serializers import _contract_snapshot, _gen_ref
-
     product_id, terms, schedule = product.product_id, product.terms, product.native_schedule
     counterparty = active_counterparty(session, body.counterparty_id)
     nominal = product.intent.nominal
@@ -173,7 +172,7 @@ def stage_frozen_deal(session: Session, user: User, product: Product, body: Exot
     deal = Deal(
         id=next_audited_id(session, Deal, "DEAL"),
         reference=(next_reference(session, Deal, uat_reference_prefix) if uat_reference_prefix
-                   else _gen_ref(entity.name if entity else None, session)),
+                   else next_deal_reference(entity.name if entity else None, session)),
         uat_batch_id=record.uat_batch_id,
         product_id=product_id, product_terms_version=product.terms_version, entity_id=user.entity_id, user_id=user.id,
         counterparty_id=counterparty.id, contrepartie=counterparty.name, devise=terms.currency, sens=sign, nominal=nominal,
@@ -189,7 +188,7 @@ def stage_frozen_deal(session: Session, user: User, product: Product, body: Exot
     )
     session.add(deal)
     session.flush()
-    snapshot = _contract_snapshot(deal)
+    snapshot = contract_snapshot(deal)
     session.add(DealContractVersion(deal_id=deal.id, version=1, dedup_key=f"{deal.id}:1",
                                     snapshot_json=canonical_json(snapshot), created_by=user.id))
     intent = product.intent.model_copy(update={

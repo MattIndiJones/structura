@@ -44,6 +44,7 @@ from .calibration import realized_market
 
 VAR_VOL_WINDOW = 20
 PARAMETRIC_VOL_MODEL = "rolling-realized-vol-per-underlying-v1"
+FX_SCENARIO_MODEL = "joint-spot-fx-translation-v1"
 
 
 # ── 1. Pure-data deal context (residual leg) ─────────────────────────
@@ -166,6 +167,9 @@ class MarketScenario:
     vol_pts: dict = field(default_factory=dict)    # ticker -> vol shock, in points
     corr_delta: float = 0.0              # single global corr shock, in points (same convention as ShockRequest)
     dr_frac: float = 0.0                 # additive rate shock, as a fraction
+    fx_pct: dict[str, float] = field(default_factory=dict)  # reporting currency per unit of deal currency
+    start_date: str | None = None
+    end_date: str | None = None
 
 
 def apply_scenario_to_deal_base(deal_base: dict, scenario: MarketScenario) -> dict:
@@ -213,6 +217,14 @@ def _horizon_returns(prices: list[float], horizon_days: int) -> np.ndarray:
     return np.log(px[horizon_days:] / px[:-horizon_days])
 
 
+def fx_horizon_returns(fx_prices: dict[str, dict[str, float]], dates: list[str], horizon_days: int) -> dict[str, np.ndarray]:
+    """Keep the original session grid. A missing endpoint cannot become a longer or carried return."""
+    return {
+        currency: _horizon_returns([series.get(day, np.nan) for day in dates], horizon_days)
+        for currency, series in fx_prices.items()
+    }
+
+
 def _rolling_vol(returns: np.ndarray, window: int, horizon_days: int) -> np.ndarray:
     """Annualized realized vol, RMS convention (matches calibration.py /
     the engine's REALVOL) — one value per return, NaN until `window` returns
@@ -245,7 +257,8 @@ def _rolling_avg_corr(returns_matrix: np.ndarray, window: int) -> np.ndarray:
 
 def generate_historical_scenarios(
     prices: dict, dates: list[str], tickers: list[str], lookback_years: float = 5.0,
-    horizon_days: int = 1, vol_window: int = VAR_VOL_WINDOW,
+    horizon_days: int = 1, vol_window: int = VAR_VOL_WINDOW, *,
+    fx_returns: dict[str, np.ndarray] | None = None,
 ) -> list[MarketScenario]:
     """One scenario per historical trading day in the lookback window — the
     REAL day-over-day (or horizon_days-over-horizon_days, overlapping) move
@@ -255,12 +268,13 @@ def generate_historical_scenarios(
     same rolling window ending today — not a true implied-vol replay, which
     would need a vendor feed most family offices/small brokers don't have."""
     usable = _usable_tickers(prices, dates, tickers)
-    if not usable:
+    fx_returns = fx_returns or {}
+    if not usable and not fx_returns:
         return []
 
     returns = {tk: _horizon_returns(prices[tk], horizon_days) for tk in usable}
-    n_ret = min(len(r) for r in returns.values())
-    if n_ret < vol_window + 2:
+    n_ret = len(dates) - horizon_days
+    if n_ret < 1 or (usable and n_ret < vol_window + 2):
         return []
 
     vols = {tk: _rolling_vol(returns[tk][:n_ret], vol_window, horizon_days) for tk in usable}
@@ -274,11 +288,13 @@ def generate_historical_scenarios(
     # day.  Dividing the requested calendar lookback by the horizon silently
     # reduced a five-year 10-day VaR history to roughly six months.
     lookback_n = min(n_ret, round(lookback_years * 252))
-    start = max(vol_window - 1, n_ret - lookback_n)
+    start = max(vol_window - 1 if usable else 0, n_ret - lookback_n)
     baseline_corr = corr_roll[-1] if corr_roll is not None and not np.isnan(corr_roll[-1]) else None
 
     scenarios = []
     for i in range(start, n_ret):
+        if any(not np.isfinite(values[i]) for values in fx_returns.values()):
+            continue
         spot_pct = {tk: float((math.exp(returns[tk][i]) - 1.0) * 100.0) for tk in usable}
         vol_pts = {}
         for tk in usable:
@@ -289,10 +305,12 @@ def generate_historical_scenarios(
         if corr_roll is not None and baseline_corr is not None and not np.isnan(corr_roll[i]):
             corr_delta = float((corr_roll[i] - baseline_corr) * 100.0)
 
-        date_label = dates[i + horizon_days] if i + horizon_days < len(dates) else f"j-{n_ret - 1 - i}"
+        date_label = dates[i + horizon_days]
         scenarios.append(MarketScenario(
             key=f"hist:{date_label}", label=date_label, method="historical",
             spot_pct=spot_pct, vol_pts=vol_pts, corr_delta=corr_delta,
+            fx_pct={currency: float(math.expm1(values[i]) * 100.0) for currency, values in fx_returns.items()},
+            start_date=dates[i], end_date=date_label,
         ))
     return scenarios
 
@@ -346,6 +364,7 @@ def calibrate_comovement(
 def generate_parametric_scenarios(
     prices: dict, dates: list[str], tickers: list[str], n_scenarios: int = 2000,
     horizon_days: int = 1, seed: int = 42, *, lookback_years: float | None = None,
+    fx_returns: dict[str, np.ndarray] | None = None,
 ) -> list[MarketScenario]:
     """Draw correlated spot returns, then ticker-specific volatility shocks.
 
@@ -353,41 +372,62 @@ def generate_parametric_scenarios(
     cross-correlated residual drawn in annualized volatility units.
     """
     usable = _usable_tickers(prices, dates, tickers)
-    if not usable:
-        return []
-    try:
-        rm = realized_market(prices, usable, window_days=252)
-    except ValueError:
-        return []
-    comove = calibrate_comovement(prices, usable, horizon_days, lookback_years)
-    if comove is None:
+    fx_returns = fx_returns or {}
+    currencies = sorted(fx_returns)
+    if not usable and not currencies:
         return []
 
-    sigma = np.array([rm["sigma"][tk] for tk in usable]) / math.sqrt(252.0 / horizon_days)
-    corr = np.array(rm["corr"])
-    cov = np.outer(sigma, sigma) * corr
+    comove = calibrate_comovement(prices, usable, horizon_days, lookback_years) if usable else None
+    if usable and comove is None:
+        return []
+    if currencies:
+        joint = np.column_stack(
+            [_horizon_returns(prices[tk], horizon_days) for tk in usable] +
+            [fx_returns[currency] for currency in currencies]
+        )
+        # All factors use the same return horizon and calibration dates.
+        joint = joint[-parametric_return_window(lookback_years):]
+        joint = joint[np.isfinite(joint).all(axis=1)]
+        if len(joint) < 5:
+            return []
+        cov = np.atleast_2d(np.cov(joint, rowvar=False))
+    else:
+        try:
+            rm = realized_market(prices, usable, window_days=252)
+        except ValueError:
+            return []
+        sigma = np.array([rm["sigma"][tk] for tk in usable]) / math.sqrt(252.0 / horizon_days)
+        corr = np.array(rm["corr"])
+        cov = np.outer(sigma, sigma) * corr
 
     rng = np.random.default_rng(seed)
-    draws = rng.multivariate_normal(mean=np.zeros(len(usable)), cov=cov, size=n_scenarios)
+    draws = rng.multivariate_normal(mean=np.zeros(len(usable) + len(currencies)), cov=cov, size=n_scenarios)
     # Keep the spot stream and the prefixes of both streams stable as the sample grows.
-    vol_rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0])
-    vol_residuals = vol_rng.multivariate_normal(
-        mean=np.zeros(len(usable)), cov=comove.vol_residual_covariance, size=n_scenarios,
-        check_valid="raise",
-    )
-    vol_shocks = (draws * comove.vol_betas + vol_residuals) * 100.0
+    if comove is not None:
+        vol_rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0])
+        vol_residuals = vol_rng.multivariate_normal(
+            mean=np.zeros(len(usable)), cov=comove.vol_residual_covariance, size=n_scenarios,
+            check_valid="raise",
+        )
+        vol_shocks = (draws[:, :len(usable)] * comove.vol_betas + vol_residuals) * 100.0
 
     scenarios = []
     for i, row in enumerate(draws):
         spot_pct = {tk: float((math.exp(row[j]) - 1.0) * 100.0) for j, tk in enumerate(usable)}
-        corr_shock_pts = comove.corr_beta * float(row.mean()) * 100.0
+        corr_shock_pts = comove.corr_beta * float(row[:len(usable)].mean()) * 100.0 if comove is not None else 0.0
         scenarios.append(MarketScenario(
             key=f"param:{i:05d}", label=f"tirage #{i + 1}", method="parametric",
             spot_pct=spot_pct,
             vol_pts={tk: float(vol_shocks[i, j]) for j, tk in enumerate(usable)},
             corr_delta=corr_shock_pts,
+            fx_pct={currency: float(math.expm1(row[len(usable) + j]) * 100.0)
+                    for j, currency in enumerate(currencies)},
         ))
     return scenarios
+
+
+def parametric_return_window(lookback_years: float | None) -> int:
+    return min(252, max(1, round(lookback_years * 252))) if lookback_years is not None else 252
 
 
 # ── 3. Aggregation ─────────────────────────────────────────────────────

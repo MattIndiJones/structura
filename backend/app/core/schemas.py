@@ -655,6 +655,10 @@ class ReinvestMetricFilter(BaseModel):
     direction: str = Field(pattern="^(max|min)$")
 
 
+REINVEST_SCAN_MIN_PATHS = 6000
+REINVEST_PROPOSAL_MIN_PATHS = 8000
+
+
 class ReinvestScanRequest(BaseModel):
     """Flow B — scan a pool of candidate underlyings for the deal's own script:
     solve each candidate's coupon (or whichever PARAM) to par, price its risk
@@ -668,7 +672,7 @@ class ReinvestScanRequest(BaseModel):
     lo: float
     hi: float
     filters: List[ReinvestMetricFilter] = []
-    N: int = Field(default=6000, ge=1000, le=20000)
+    N: int = Field(default=REINVEST_SCAN_MIN_PATHS, ge=REINVEST_SCAN_MIN_PATHS, le=20000)
     model: Optional[str] = Field(default=None, pattern=f"^({'|'.join(MODELS)})$")
     vol_period: str = "1y"
     # Maturité du scan — None = tenor d'origine du deal (deal.T). Bissection
@@ -692,7 +696,7 @@ class ReinvestProposalRequest(BaseModel):
     hi: float
     T: Optional[float] = Field(default=None, gt=0.0, le=MAX_MATURITY_YEARS)
     param_overrides: Dict[str, Any] = {}
-    N: int = Field(default=8000, ge=1000, le=20000)
+    N: int = Field(default=REINVEST_PROPOSAL_MIN_PATHS, ge=REINVEST_PROPOSAL_MIN_PATHS, le=20000)
     model: Optional[str] = Field(default=None, pattern=f"^({'|'.join(MODELS)})$")
     vol_period: str = "1y"
     backtest_start: str = "2015-01-01"

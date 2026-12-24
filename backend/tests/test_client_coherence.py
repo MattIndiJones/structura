@@ -210,6 +210,36 @@ def test_un_rattachement_legitime_passe_toujours(app_client):
     assert reponse.json()["client_id"] == bank_a.id
 
 
+def test_une_reference_commune_rapproche_un_import_sans_doubler_le_nominal(app_client):
+    _importer(app_client)
+    session = app_client.session
+    bank = session.exec(select(Client).where(Client.name == "Bank A")).one()
+    mandate = app_client.post(f"/api/clients/{bank.id}/mandates", json={
+        "name": "Compte de recette", "mandate_type": "account",
+    }).json()
+    booked = app_client.post("/api/deals", json=_corps_deal(
+        client_id=bank.id, mandate_id=mandate["id"], commercial_reason="Recette rapprochement CRM"))
+    assert booked.status_code == 201, booked.text
+    booked = booked.json()
+    imported = ClientTradeHistory(entity_id=bank.entity_id, client_id=bank.id, mandate_id=mandate["id"],
+                                  external_ref=booked["reference"], trade_date=booked["trade_date"],
+                                  currency="EUR", notional=1_000_000)
+    session.add(imported)
+    session.commit()
+    rows = deals_of_client(session, bank.id, viewer=app_client.utilisateurs["alice"])
+    assert len(rows) == 3  # Two unrelated historical entries plus the booking.
+    linked = next(row for row in rows if not row.imported)
+    assert linked.matched_import == {"id": imported.id, "reference": booked["reference"]}
+    assert sum(row.notional for row in rows) == 3_000_000
+    imported.currency = "USD"
+    session.add(imported)
+    session.commit()
+    rows = deals_of_client(session, bank.id, viewer=app_client.utilisateurs["alice"])
+    assert len(rows) == 4
+    assert any(row.source_id == imported.id and row.imported
+               and row.reconciliation_issue for row in rows)
+
+
 # ── 5. Un mot, un seul sens ──────────────────────────────────────────
 
 def test_plusieurs_lignes_le_meme_jour_ne_contredisent_pas_les_deux_ecrans():

@@ -75,9 +75,10 @@ def _output(lines, totals, exact_pnl, *, neutral=False, any_impact=False):
 
 
 def _position_explain(position, risks):
-    exact = position["pnl"]
+    exact = position.get("pnl_before_fx", position["pnl"])
     stocks = position["underlyings"]
-    if position["status"] == "UNCHANGED":
+    if position["status"] == "UNCHANGED" or (position.get("fx_pnl") is not None
+            and exact == 0 and not any(stock["spot_pct"] or stock["vol_points"] for stock in stocks)):
         return _output([], _totals([]), exact, neutral=True)
     if position["kind"] == "EQUITY":
         # A cash equity moves linearly with its price in the archived FX.

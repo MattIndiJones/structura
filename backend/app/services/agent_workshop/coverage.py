@@ -91,7 +91,7 @@ def exercise(manager, tools):
         if len(payload['underlyings'])!=1:
             return {'not_applicable':True,'reason':'Le scan natif v1 est mono-actif.'}
         request = ReinvestScanRequest(candidates=[{'ticker':ul['ticker'],'name':ul['name']}],param_name='COUPON',
-                                      target_price=1,lo=0,hi=.30,N=1000,model='constant')
+                                      target_price=1,lo=0,hi=.30,model='constant')
         result = post(f"/api/deals/{deal['deal_id']}/reinvest/scan",request.model_dump())
         return {'scan':result,'scope':'Une alternative ; aucun nouvel RFQ ni booking hors calendrier.'}
     def valuations():

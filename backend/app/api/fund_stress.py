@@ -8,13 +8,17 @@ from sqlmodel import select
 from .fund_access import Current, Database, read_fund
 from .fund_contracts import FundInput
 from ..db.fund_models import FundPublication, FundRun
-from ..services.fund_stress import MAX_OVERRIDES, SPOT_RANGE, VOL_RANGE, FundStress, StressCapacityError, StressScenario
+from ..services.fund_native_stress import NATIVE_BPS_RANGE
+from ..services.fund_stress import FX_RANGE, MAX_OVERRIDES, SPOT_RANGE, VOL_RANGE, FundStress, StressCapacityError, StressScenario
 
 
 router = APIRouter(prefix="/api/funds", tags=["funds"])
 
 SpotPct = Annotated[float, Field(ge=SPOT_RANGE[0], le=SPOT_RANGE[1])]
 VolPoints = Annotated[float, Field(ge=VOL_RANGE[0], le=VOL_RANGE[1])]
+FxPct = Annotated[float, Field(ge=FX_RANGE[0], le=FX_RANGE[1])]
+FxCurrency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
+NativeBps = Annotated[float, Field(ge=NATIVE_BPS_RANGE[0], le=NATIVE_BPS_RANGE[1])]
 
 
 class UnderlyingStress(FundInput):
@@ -28,6 +32,9 @@ class StressRequest(FundInput):
     vol_points: VolPoints = 0
     overrides: Annotated[list[UnderlyingStress], Field(max_length=MAX_OVERRIDES)] = Field(default_factory=list)
     include_mono_shocks: bool = False
+    fx_shocks: Annotated[dict[FxCurrency, FxPct], Field(max_length=MAX_OVERRIDES)] = Field(default_factory=dict)
+    rates_curve_bps: NativeBps = 0
+    credit_spread_bps: NativeBps = 0
 
 
 class PositionGreeksRequest(StressRequest):
